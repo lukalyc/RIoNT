@@ -1827,13 +1827,13 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
     app.settings_table_scroll = scroll;
 
     let inner_w = inner.width as usize;
-    let (setting_w, value_w, control_w) = if inner_w >= 64 {
-        let sw = 24usize;
-        let cw = 24usize;
+    let (setting_w, value_w, control_w) = if inner_w >= 78 {
+        let sw = 26usize;
+        let cw = 26usize;
         let vw = inner_w.saturating_sub(sw + cw + 4);
         (sw, vw, cw)
     } else {
-        let sw = (inner_w / 2).clamp(10, 22);
+        let sw = (inner_w / 2).clamp(10, 24).min(inner_w);
         let vw = inner_w.saturating_sub(sw + 2);
         (sw, vw, 0usize)
     };
@@ -1959,13 +1959,13 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
                     .find(|p| p.id.eq_ignore_ascii_case(resolved_theme.name))
                     .map(|p| p.label)
                     .unwrap_or(resolved_theme.name);
-                let swatches = resolved_theme.swatches();
+                let swatches = th.swatches();
                 let ov_suffix = if th.overrides_applied > 0 {
                     format!(" (+{})", th.overrides_applied)
                 } else {
                     String::new()
                 };
-                let swatch_block_w = if value_w >= 12 { 8 } else { 0 };
+                let swatch_block_w = if value_w >= 16 { 8 } else { 0 };
                 let text_budget = value_w.saturating_sub(swatch_block_w);
                 let label_with_ov = if !ov_suffix.is_empty()
                     && preset_label.chars().count() + ov_suffix.chars().count() <= text_budget

@@ -3,7 +3,7 @@
 //! Single source of truth for saved robot targets (the Connection Picker's
 //! list), workspace presets, last-connected target, and the SSH settings
 //! used by `System: Restart Robot Code`. Edited in-app via the Settings
-//! palette commands or directly with `$EDITOR`.
+//! Table (`,`), Settings palette commands, or directly with `$EDITOR`.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -57,7 +57,7 @@ pub struct FieldSettings {
     pub width_m: f64,
     pub alliance: String,
     /// Built-in field map name (see field::BUILTIN_MAPS). Cycled by the
-    /// palette `Field: Cycle Map` command.
+    /// Settings Table (`,`) and palette `Field: Cycle Map` command.
     #[serde(default = "default_map")]
     pub map: String,
     /// External field JSON (PathPlanner format: fieldLength/fieldWidth/

@@ -181,6 +181,7 @@ impl App {
                 UiAction::None
             }
             Command::ThemeMenu => {
+                self.theme_return_to_settings = false;
                 self.open_theme_picker();
                 UiAction::None
             }

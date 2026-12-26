@@ -2,15 +2,13 @@
 
 use super::*;
 use crate::ui::theme::{Theme, THEME_PRESETS};
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 const TREE_WIDTH_MIN: u16 = 20;
 const TREE_WIDTH_MAX: u16 = 60;
-const TREE_WIDTH_DEFAULT: u16 = 35;
 
 const TREE_HEIGHT_MIN: u16 = 30;
 const TREE_HEIGHT_MAX: u16 = 85;
-const TREE_HEIGHT_DEFAULT: u16 = 70;
 
 const SPLIT_STEP: u16 = 5;
 
@@ -18,10 +16,6 @@ const ROBOT_DIM_MIN: f64 = 0.10;
 const ROBOT_DIM_MAX: f64 = 3.00;
 const ROBOT_DIM_DEFAULT: f64 = 0.9;
 const ROBOT_DIM_STEP: f64 = 0.05;
-
-const DEFAULT_FIELD_MAP: &str = "2026-rebuilt";
-const DEFAULT_SSH_USER: &str = "admin";
-const DEFAULT_RESTART_CMD: &str = "/usr/local/frc/bin/frcRunRobot.sh restart";
 
 /// Logical grouping headers displayed in the interactive settings table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +183,15 @@ fn parse_non_empty(raw: &str, err_msg: &str) -> Result<String, String> {
     }
 }
 
+fn parse_ssh_user(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_whitespace) {
+        Err("ssh user cannot contain spaces or start with '-'".into())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
 impl App {
     pub(super) fn open_settings_table(&mut self) {
         self.mode = Mode::SettingsTable;
@@ -243,6 +246,13 @@ impl App {
                     }
                 }
             }
+            return UiAction::None;
+        }
+
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
             return UiAction::None;
         }
 
@@ -452,14 +462,12 @@ impl App {
                 let v = parse_split_pct(&raw, TREE_WIDTH_MIN, TREE_WIDTH_MAX)?;
                 self.config.ui.tree_width_pct = v;
                 self.save_config_sync_err();
-                self.reload_ui_settings();
                 Ok(())
             }
             SettingsRow::TreeHeightPct => {
                 let v = parse_split_pct(&raw, TREE_HEIGHT_MIN, TREE_HEIGHT_MAX)?;
                 self.config.ui.tree_height_pct = v;
                 self.save_config_sync_err();
-                self.reload_ui_settings();
                 Ok(())
             }
             SettingsRow::RobotLengthM => {
@@ -486,7 +494,7 @@ impl App {
                 Ok(())
             }
             SettingsRow::SshUser => {
-                let v = parse_non_empty(&raw, "ssh user cannot be empty")?;
+                let v = parse_ssh_user(&raw)?;
                 self.config.system.ssh_user = v;
                 self.save_config_sync_err();
                 Ok(())
@@ -510,46 +518,53 @@ impl App {
     fn reset_settings_row(&mut self, row: SettingsRow) -> UiAction {
         match row {
             SettingsRow::Theme => {
-                self.config.ui.theme = "default".into();
-                self.theme = Theme::from_preset_with_overrides("default", &self.config.ui.colors).0;
+                let default_theme = crate::config::UiSettings::default().theme;
+                self.config.ui.theme = default_theme.clone();
+                self.theme =
+                    Theme::from_preset_with_overrides(&default_theme, &self.config.ui.colors).0;
                 self.bump_theme_gen();
                 self.save_config_sync_err();
                 UiAction::None
             }
             SettingsRow::TreeWidthPct => {
-                self.config.ui.tree_width_pct = TREE_WIDTH_DEFAULT;
+                self.config.ui.tree_width_pct = crate::config::UiSettings::default().tree_width_pct;
                 self.save_config_sync_err();
                 UiAction::None
             }
             SettingsRow::TreeHeightPct => {
-                self.config.ui.tree_height_pct = TREE_HEIGHT_DEFAULT;
+                self.config.ui.tree_height_pct =
+                    crate::config::UiSettings::default().tree_height_pct;
                 self.save_config_sync_err();
                 UiAction::None
             }
             SettingsRow::MouseSupport => {
-                self.config.ui.mouse = true;
+                let default_mouse = crate::config::UiSettings::default().mouse;
+                self.config.ui.mouse = default_mouse;
                 self.save_config_sync_err();
-                UiAction::SyncMouse(true)
+                UiAction::SyncMouse(default_mouse)
             }
             SettingsRow::FieldAlliance => {
-                self.config.field.alliance = "blue".into();
+                self.config.field.alliance = crate::config::FieldSettings::default().alliance;
                 self.save_config_sync_err();
                 UiAction::None
             }
             SettingsRow::FieldMap => {
-                self.config.field.map = DEFAULT_FIELD_MAP.into();
-                self.config.field.walls_file = None;
+                let defaults = crate::config::FieldSettings::default();
+                self.config.field.map = defaults.map;
+                self.config.field.walls_file = defaults.walls_file;
                 self.reload_field_map();
                 self.save_config_sync_err();
                 UiAction::None
             }
             SettingsRow::RobotLengthM => {
-                self.config.field.robot_length_m = ROBOT_DIM_DEFAULT;
+                self.config.field.robot_length_m =
+                    crate::config::FieldSettings::default().robot_length_m;
                 self.save_config_sync_err();
                 UiAction::None
             }
             SettingsRow::RobotWidthM => {
-                self.config.field.robot_width_m = ROBOT_DIM_DEFAULT;
+                self.config.field.robot_width_m =
+                    crate::config::FieldSettings::default().robot_width_m;
                 self.save_config_sync_err();
                 UiAction::None
             }
@@ -564,17 +579,18 @@ impl App {
                 UiAction::None
             }
             SettingsRow::ExternalEditor => {
-                self.config.system.editor = None;
+                self.config.system.editor = crate::config::SystemSettings::default().editor;
                 self.save_config_sync_err();
                 UiAction::None
             }
             SettingsRow::SshUser => {
-                self.config.system.ssh_user = DEFAULT_SSH_USER.into();
+                self.config.system.ssh_user = crate::config::SystemSettings::default().ssh_user;
                 self.save_config_sync_err();
                 UiAction::None
             }
             SettingsRow::RestartCmd => {
-                self.config.system.restart_cmd = DEFAULT_RESTART_CMD.into();
+                self.config.system.restart_cmd =
+                    crate::config::SystemSettings::default().restart_cmd;
                 self.save_config_sync_err();
                 UiAction::None
             }
@@ -586,7 +602,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
 
     struct TempConfig {
         dir: std::path::PathBuf,
@@ -656,7 +671,7 @@ mod tests {
         assert_eq!(parse_robot_dim("0.78"), Ok(0.78));
         assert_eq!(parse_robot_dim(" 1.25 m "), Ok(1.25));
         assert_eq!(parse_robot_dim("0.9M"), Ok(0.9));
-        for bad in ["", "0.09", "3.01", "NaN", "inf", "-0.5", "0.9mm"] {
+        for bad in ["", "0.09", "3.01", "NaN", "inf", "-inf", "-0.5", "0.9mm"] {
             assert_eq!(
                 parse_robot_dim(bad),
                 Err("enter a number between 0.10 and 3.00".into()),
@@ -751,5 +766,127 @@ mod tests {
         app.handle_settings_table(key(KeyCode::Char(' ')));
         assert!(app.hide_internal_topics);
         assert!(!cfg.path.exists());
+    }
+
+    #[test]
+    fn hide_internal_topics_bumps_gens_and_clamps_cursors() {
+        let mut app = App::new_test("127.0.0.1:5810".into());
+        app.apply_values(
+            vec![
+                (".meta/a".into(), NtValue::Boolean(true), 1),
+                ("Drive/a".into(), NtValue::Double(1.0), 2),
+            ],
+            std::time::Instant::now(),
+        );
+        app.watchlist = vec![
+            MatrixSource::Glob(".meta".into()),
+            MatrixSource::Topic("Drive/a".into()),
+        ];
+        app.tree_cursor = 1;
+        app.watchlist_cursor = 1;
+        let topo_before = app.topology_gen;
+        let watch_before = app.watchlist_gen;
+
+        app.open_settings_table();
+        app.settings_table_cursor = SETTINGS_ROWS
+            .iter()
+            .position(|r| *r == SettingsRow::HideInternalTopics)
+            .unwrap();
+        app.handle_settings_table(key(KeyCode::Char(' ')));
+
+        assert!(app.hide_internal_topics);
+        assert_ne!(app.topology_gen, topo_before);
+        assert_ne!(app.watchlist_gen, watch_before);
+        assert_eq!(app.tree_cursor, 0);
+        assert_eq!(app.watchlist_cursor, 0);
+    }
+
+    #[test]
+    fn ctrl_c_cancels_inline_edit_before_closing_and_ctrl_keys_ignored() {
+        let _cfg = TempConfig::new("ctrl-c");
+        let mut app = App::new_test("127.0.0.1:5810".into());
+        app.config.ui.tree_width_pct = 45;
+        app.open_settings_table();
+        app.settings_table_cursor = SETTINGS_ROWS
+            .iter()
+            .position(|r| *r == SettingsRow::TreeWidthPct)
+            .unwrap();
+
+        // Ctrl+R / Ctrl+L / Ctrl+Q must not reset, step, or close while browsing.
+        for c in ['r', 'l', 'q'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+            assert_eq!(app.mode, Mode::SettingsTable);
+            assert_eq!(app.config.ui.tree_width_pct, 45);
+        }
+
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.settings_table_editing);
+
+        // First Ctrl+C cancels inline edit only.
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.settings_table_editing);
+        assert_eq!(app.mode, Mode::SettingsTable);
+
+        // Second Ctrl+C closes the settings table.
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn ssh_user_validation_rejects_options_and_whitespace() {
+        assert_eq!(parse_ssh_user("  lvuser  "), Ok("lvuser".into()));
+        for bad in ["", "   ", "-oProxyCommand=x", "a b"] {
+            assert_eq!(
+                parse_ssh_user(bad),
+                Err("ssh user cannot contain spaces or start with '-'".into()),
+                "input={bad:?}"
+            );
+        }
+
+        let _cfg = TempConfig::new("ssh-user");
+        let mut app = App::new_test("127.0.0.1:5810".into());
+        app.open_settings_table();
+        app.settings_table_cursor = SETTINGS_ROWS
+            .iter()
+            .position(|r| *r == SettingsRow::SshUser)
+            .unwrap();
+        for bad in ["-oProxyCommand=x", "a b"] {
+            app.handle_settings_table(key(KeyCode::Enter));
+            app.settings_table_input.set(bad.into());
+            app.handle_settings_table(key(KeyCode::Enter));
+            assert!(app.settings_table_editing);
+            assert_eq!(
+                app.settings_table_error.as_deref(),
+                Some("ssh user cannot contain spaces or start with '-'")
+            );
+            assert_eq!(app.config.system.ssh_user, "admin");
+            app.handle_settings_table(key(KeyCode::Esc));
+        }
+    }
+
+    #[test]
+    fn untouched_select_all_enter_commits_numeric_row_without_theme_reload() {
+        let cfg = TempConfig::new("select-all-commit");
+        let mut app = App::new_test("127.0.0.1:5810".into());
+        app.open_settings_table();
+        app.settings_table_cursor = SETTINGS_ROWS
+            .iter()
+            .position(|r| *r == SettingsRow::TreeWidthPct)
+            .unwrap();
+        let theme_gen_before = app.theme_gen;
+        let toasts_before = app.toasts.len();
+
+        app.handle_settings_table(key(KeyCode::Enter));
+        assert!(app.settings_table_editing);
+        assert!(app.settings_table_input.select_all);
+        assert_eq!(app.settings_table_input.as_str(), "35");
+
+        app.handle_settings_table(key(KeyCode::Enter));
+        assert!(!app.settings_table_editing);
+        assert_eq!(app.settings_table_error, None);
+        assert_eq!(app.config.ui.tree_width_pct, 35);
+        assert_eq!(app.theme_gen, theme_gen_before);
+        assert_eq!(app.toasts.len(), toasts_before);
+        assert!(cfg.path.exists());
     }
 }

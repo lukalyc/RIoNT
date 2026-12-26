@@ -5307,6 +5307,54 @@ fn settings_table_edits_persists_resets_and_syncs_mouse() {
     assert_eq!(t.app.theme.name, "dracula");
     assert_eq!(read_saved_json(&cfg_path)["ui"]["theme"], "dracula");
 
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.mode, Mode::ThemePicker);
+    assert!(t.app.theme_return_to_settings);
+    t.type_str("nord");
+    assert_eq!(t.app.theme.name, "nord");
+    t.app
+        .handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(t.app.mode, Mode::SettingsTable);
+    assert!(!t.app.theme_return_to_settings);
+    assert_eq!(t.app.config.ui.theme, "dracula");
+    assert_eq!(t.app.theme.name, "dracula");
+
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.mode, Mode::ThemePicker);
+    assert!(t.app.theme_return_to_settings);
+    t.type_str("nord");
+    assert_eq!(t.app.theme.name, "nord");
+    let _ = t.render();
+    let picker_ov = t.app.layout.overlay_rect.expect("theme picker overlay");
+    assert!(
+        picker_ov.x > 0,
+        "expected margin outside picker: {picker_ov:?}"
+    );
+    t.app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::empty(),
+    });
+    assert_eq!(t.app.mode, Mode::SettingsTable);
+    assert!(!t.app.theme_return_to_settings);
+    assert_eq!(t.app.config.ui.theme, "dracula");
+    assert_eq!(t.app.theme.name, "dracula");
+
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.mode, Mode::ThemePicker);
+    assert!(t.app.theme_return_to_settings);
+    t.type_str("zzzzz");
+    assert!(t.app.theme_matches.is_empty());
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.mode, Mode::ThemePicker);
+    assert!(t.app.theme_return_to_settings);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.mode, Mode::SettingsTable);
+    assert!(!t.app.theme_return_to_settings);
+    assert_eq!(t.app.config.ui.theme, "dracula");
+    assert_eq!(t.app.theme.name, "dracula");
+
     t.key(KeyCode::Char('r'));
     assert_eq!(t.app.config.ui.theme, "default");
     assert_eq!(t.app.theme.name, "default");
@@ -5638,8 +5686,114 @@ fn settings_table_mouse_scroll_and_responsive_borders() {
     );
     assert_eq!(t.app.mode, Mode::Normal);
     assert!(!t.app.settings_table_editing);
+    let _ = t.render();
+    assert!(t.app.layout.settings_table_row_rects.is_empty());
 
-    // Narrow 40x12: intact borders and CONTROL column cleanly hidden.
+    // 90x20 scrolled + 120x36 full: long labels and control hints fit without ellipsis.
+    t.key(KeyCode::Char(','));
+    t.app.settings_table_cursor = row_idx(SettingsRow::ExternalEditor);
+    let scrolled_lines = t.render();
+    let scrolled_ov = t.app.layout.overlay_rect.expect("scrolled overlay");
+    assert_overlay_borders_intact(&scrolled_lines, scrolled_ov, 90);
+    let hide_line_90 = scrolled_lines
+        .iter()
+        .find(|l| l.contains("Hide Internal"))
+        .expect("Hide Internal row at 90x20");
+    assert!(
+        hide_line_90.contains("Hide Internal (session)"),
+        "{hide_line_90}"
+    );
+    assert!(!hide_line_90.contains('…'), "{hide_line_90}");
+    let editor_line_90 = scrolled_lines
+        .iter()
+        .find(|l| l.contains("External Editor"))
+        .expect("External Editor row at 90x20");
+    assert!(
+        editor_line_90.contains("Enter edit · blank=default"),
+        "{editor_line_90}"
+    );
+    assert!(!editor_line_90.contains('…'), "{editor_line_90}");
+
+    // Theme swatch dots reflect active ui.colors hex overrides after reload_ui_settings().
+    t.app
+        .config
+        .ui
+        .colors
+        .insert("amber".into(), "#123456".into());
+    assert!(!t.app.reload_ui_settings());
+    t.app.settings_table_cursor = row_idx(SettingsRow::Theme);
+    let ov_lines = t.render();
+    let ov_rect = t.app.layout.overlay_rect.expect("override overlay");
+    assert_overlay_borders_intact(&ov_lines, ov_rect, 90);
+    let theme_rect = row_rect(&t, row_idx(SettingsRow::Theme));
+    let buf = t.term.backend().buffer();
+    let bw = buf.area.width as usize;
+    let ov_dots: Vec<_> = (theme_rect.x as usize..(theme_rect.x + theme_rect.width) as usize)
+        .filter_map(|x| {
+            let cell = &buf.content[theme_rect.y as usize * bw + x];
+            (cell.symbol() == "●").then_some(cell)
+        })
+        .collect();
+    assert_eq!(ov_dots.len(), 4);
+    assert_eq!(ov_dots[0].fg, ratatui::style::Color::Rgb(0x12, 0x34, 0x56));
+    assert!(!ov_dots[0].modifier.contains(Modifier::REVERSED));
+    assert!(
+        ov_lines[theme_rect.y as usize].contains("(+1)"),
+        "{}",
+        ov_lines[theme_rect.y as usize]
+    );
+
+    // ANSI escape sanitization in SshUser value and settings_table_error.
+    t.app.config.system.ssh_user = "\x1b[31mlvuser".into();
+    t.app.settings_table_error = Some("\x1b[31mbad\x07err".into());
+    t.app.settings_table_cursor = row_idx(SettingsRow::SshUser);
+    let san_lines = t.render();
+    let san_ov = t.app.layout.overlay_rect.expect("sanitized overlay");
+    assert_overlay_borders_intact(&san_lines, san_ov, 90);
+    let san_full = san_lines.join("\n");
+    assert!(!san_full.contains('\x1b'), "{san_full}");
+    assert!(!san_full.contains('\x07'), "{san_full}");
+    assert!(san_full.contains("lvuser"), "{san_full}");
+    assert!(san_full.contains("baderr"), "{san_full}");
+
+    // 120x36: all rows visible without scrolling, long labels & hints untruncated.
+    let mut wide = Tui::with_size(120, 36);
+    wide.key(KeyCode::Char(','));
+    let wlines = wide.render();
+    let wov = wide.app.layout.overlay_rect.expect("wide overlay");
+    assert_overlay_borders_intact(&wlines, wov, 120);
+    let hide_line_120 = wlines
+        .iter()
+        .find(|l| l.contains("Hide Internal"))
+        .expect("Hide Internal row at 120x36");
+    assert!(
+        hide_line_120.contains("Hide Internal (session)"),
+        "{hide_line_120}"
+    );
+    assert!(!hide_line_120.contains('…'), "{hide_line_120}");
+    let editor_line_120 = wlines
+        .iter()
+        .find(|l| l.contains("External Editor"))
+        .expect("External Editor row at 120x36");
+    assert!(
+        editor_line_120.contains("Enter edit · blank=default"),
+        "{editor_line_120}"
+    );
+    assert!(!editor_line_120.contains('…'), "{editor_line_120}");
+
+    // 74x20: 2-column mode kicks in cleanly (no CONTROL header, Default untruncated).
+    let mut mid = Tui::with_size(74, 20);
+    mid.key(KeyCode::Char(','));
+    let mlines = mid.render();
+    let mov = mid.app.layout.overlay_rect.expect("74x20 overlay");
+    assert_overlay_borders_intact(&mlines, mov, 74);
+    let mfull = mlines.join("\n");
+    assert!(mfull.contains("SETTING"), "{mfull}");
+    assert!(mfull.contains("VALUE"), "{mfull}");
+    assert!(!mfull.contains("CONTROL"), "{mfull}");
+    assert!(mfull.contains("Default"), "{mfull}");
+
+    // Narrow 40x12: intact borders, CONTROL column hidden, and active error bar intact.
     let mut narrow = Tui::with_size(40, 12);
     narrow.key(KeyCode::Char(','));
     let nlines = narrow.render();
@@ -5649,6 +5803,17 @@ fn settings_table_mouse_scroll_and_responsive_borders() {
     assert!(nfull.contains("SETTING"), "{nfull}");
     assert!(nfull.contains("VALUE"), "{nfull}");
     assert!(!nfull.contains("CONTROL"), "{nfull}");
+    narrow.app.settings_table_cursor = row_idx(SettingsRow::TreeWidthPct);
+    narrow.key(KeyCode::Enter);
+    narrow.app.settings_table_input.set("99".into());
+    narrow.key(KeyCode::Enter);
+    assert!(narrow.app.settings_table_editing);
+    assert!(narrow.app.settings_table_error.is_some());
+    let nerr_lines = narrow.render();
+    let nerr_ov = narrow.app.layout.overlay_rect.expect("narrow error rect");
+    assert_overlay_borders_intact(&nerr_lines, nerr_ov, 40);
+    let nerr_full = nerr_lines.join("\n");
+    assert!(nerr_full.contains("enter an integer"), "{nerr_full}");
 
     // 0x0 render does not panic and clears overlay_rect / row rects.
     let mut zero = Tui::with_size(0, 0);
