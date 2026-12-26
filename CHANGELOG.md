@@ -13,10 +13,12 @@ it by `scripts/release.sh` when the batch is ready to ship.
 - **Automatic README screenshots on release and CI.** Every new release
   regenerates `docs/screenshot-*.png` from the built binary (skipping older or
   backport tags safely and opening a PR if `master` is protected), passing CI
-  runs upload screenshot previews, and `scripts/release.sh` updates them
-  locally on a best-effort basis when `pyntcore`, `pyte`, and Pillow are
-  installed.
-- Prebuilt Linux ARM64 (`aarch64-linux-gnu`, glibc 2.35+) release binaries and `install.sh` support for coprocessors like Raspberry Pi OS Bookworm (64-bit) and Jetson Orin JetPack 6.
+  runs upload `readme-screenshots-preview` artifacts, and `scripts/release.sh`
+  updates them locally on a best-effort basis when `pyntcore`, `pyte`, and
+  Pillow are installed.
+- **Linux ARM64 release binaries.** Prebuilt `aarch64-linux-gnu` (glibc 2.35+)
+  release archives and `scripts/install.sh` support for coprocessors like
+  Raspberry Pi OS Bookworm (64-bit) and Jetson Orin JetPack 6.
 - **NT 4.1 negotiation and active dead-link detection.** RIONT now negotiates
   the `v4.1.networktables.first.wpi.edu` subprotocol (falling back cleanly to
   NT 4.0) and actively probes idle links (WebSocket ping on 4.1, RTT echo
@@ -56,9 +58,7 @@ it by `scripts/release.sh` when the batch is ready to ship.
   `Settings: View Settings` now scales to fit your terminal with a pinned
   `j/k scroll  [Esc] close` footer (and `g`/`G` jumps) and shows the current
   link state, latest disconnect diagnostic (with age preserved on narrow
-  screens), and resolved theme/split/mouse/override summary; `Ctrl+C` now
-  closes `PickTarget`, `PickPreset`, and `SettingsView` like `Esc` instead of
-  quitting.
+  screens), and resolved theme, split, mouse, and color-override summary.
 - **Additive mouse support (opt-out via `ui.mouse: false`).** Click a pane to
   focus, click topic rows (or `[+]` / focused directory) to select and fold,
   click watchlist cards or top-right `[1]`–`[9]` preset pills, scroll with the
@@ -69,11 +69,12 @@ it by `scripts/release.sh` when the batch is ready to ship.
 - **Full-featured modal text editing, pre-filled values, and boolean shorthand.**
   All input prompts (search, value edit, connect, target/preset prompts, and
   palette) now support cursor movement (`Left`/`Right`/`Home`/`End`),
-  `Delete`, `Ctrl+A`/`E`/`U`/`K`/`W`, full-selection replacement on edit
-  (press `Enter` untouched on `e` to leave the value unchanged), and `Ctrl+C`
-  to cancel any modal without quitting. Editing pre-fills the topic's full
-  precision (no rounding on doubles) and boolean topics accept `t`/`f`, `1`/`0`,
-  `on`/`off`, and `yes`/`no`.
+  `Delete`, `Ctrl+A`/`E`/`U`/`K`/`W`, and full-selection replacement on edit
+  (press `Enter` untouched on `e` to leave the value unchanged). `Ctrl+C` now
+  closes any modal popup, picker, or Settings view like `Esc` instead of
+  quitting. Editing pre-fills the topic's full precision (no rounding on
+  doubles) and boolean topics accept `t`/`f`, `1`/`0`, `on`/`off`, and
+  `yes`/`no`.
 - **Interactive `SendableChooser` picker (`e`).** Press `e` on a WPILib
   `String Chooser` folder (marked `[chooser]` in the tree, with an `INSPECT`
   hint) or its `selected`/`active`/`default`/`options` topic to open a
@@ -85,11 +86,11 @@ it by `scripts/release.sh` when the batch is ready to ship.
   dump (up to 4,096 bytes for all raw payloads); press `y` to copy the raw
   value or `i`/`Esc`/`q` to close.
 - **Tree and clipboard palette commands.** Added `Copy Active Topic Value`,
-  `Tree: Collapse All`, `Tree: Expand All`, and `Tree: Toggle Internal Topics`.
-  Off by default; when enabled, the tree title shows `(internal hidden)` and
-  internal metadata topics (`/.schema/*`, `.type`, etc.) are hidden from the
+  `Tree: Collapse All`, `Tree: Expand All`, and `Tree: Toggle Internal Topics`
+  (off by default; when enabled, the tree title shows `(internal hidden)` and
+  internal metadata topics such as `/.schema/*` and `.type` are hidden from the
   tree, search, and glob expansion while remaining ingested for decoding and
-  choosers.
+  choosers).
 - **Watchlist reordering (`J`/`K`) and reveal-in-tree (`r`).** Press `J`/`K`
   in the watchlist to reorder pinned cards/groups (skipping empty globs and
   collapsed overlays) and press `r` to jump straight to the active card's topic
@@ -97,17 +98,15 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ### Changed
 
-- **Lower CPU usage and snappier rendering.** The event loop is now
-  dirty-driven with buffered terminal writes, static field-map geometry is
-  cached instead of redrawn from scratch every frame, topic tree/watchlist
-  layouts and struct schemas are cached, and very large strings/JSON,
-  double[]/int[] summaries (capped at 8 elements), and watchlist array cards
-  format only the visible prefix.
-- **Atomic, coalesced `config.json` saves.** Configuration writes now flush a
-  temporary file (`sync_all`) and atomically rename it into place (with a
-  non-atomic fallback if the destination is transiently locked on Windows);
-  routine pin/toggle saves coalesce on a background thread and flush before
-  suspending to `$EDITOR` or exiting.
+- **Lower CPU usage and snappier rendering.** RIONT now redraws only when input
+  or data changes with buffered terminal writes, caches static field-map
+  geometry and topic/watchlist layouts, and formats only the visible prefix of
+  very large strings, JSON, and watchlist array cards.
+- **Atomic, coalesced `config.json` saves.** Configuration writes now flush to
+  a temporary file and atomically rename it into place (falling back to a
+  direct write if the destination is transiently locked on Windows); routine
+  pin/toggle saves coalesce in the background and flush before suspending to
+  `$EDITOR` or exiting.
 - **Scroll-into-view topic tree.** Navigating the topic tree now shifts the
   viewport only when the cursor reaches the top or bottom edge instead of
   recentering on every step.
@@ -125,8 +124,8 @@ it by `scripts/release.sh` when the batch is ready to ship.
   stay visible, and the Add Robot Target prompt stacks input and errors cleanly
   on separate rows.
 - **Capped array inline display summaries.** Large `BooleanArray`,
-  `StringArray`, `DoubleArray`, and `IntArray` values now summarize only a
-  bounded prefix with a `… (+N)` tail so giant NT arrays stay snappy to inspect
+  `StringArray`, `DoubleArray`, and `IntArray` values now display up to 8
+  elements with a `… (+N)` tail so giant NT arrays stay snappy to inspect
   (press `i` for the full array).
 
 ### Fixed
@@ -138,15 +137,16 @@ it by `scripts/release.sh` when the batch is ready to ship.
 - **Panic logs fall back to the config directory.** If the launch directory is
   read-only, crash diagnostics are written to `~/.config/riont/riont-debug.log`
   instead of being discarded.
-- **Swerve module field order and reversed-wheel vector direction.** Decodes
-  `struct:SwerveModuleState[]` / `struct:SwerveModuleVelocity[]` in WPILib's
-  `(speed, angle)` order and flips drawn swerve vectors 180° for negative
-  wheel speeds in both blue- and red-alliance views.
+- **Swerve module field order and reversed-wheel vector direction.** Fixed
+  `struct:SwerveModuleState[]` to decode in WPILib's `(speed, angle)` order and
+  flip drawn swerve vectors 180° for negative wheel speeds in both blue- and
+  red-alliance views (the newly added `struct:SwerveModuleVelocity[]` uses the
+  same decoding and rendering).
 - **Narrow field-card legend overflow.** Multi-member overlay card legends now
   ellipsize to the card width instead of overflowing on `90x20` terminals.
 - **ANSI escape and control-character sanitization.** Rendered NT topic names,
-  values, schemas, diagnostics, and toasts now strip ANSI CSI/OSC sequences and
-  control characters so malformed strings cannot corrupt your terminal.
+  values, schemas, diagnostics, and toasts now strip terminal escape sequences
+  and control characters so malformed strings cannot corrupt your display.
 
 ## [0.9.2] - 2026-11-21
 

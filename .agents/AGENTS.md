@@ -18,7 +18,7 @@ bumped exactly once per release, by `scripts/release.sh` — never by hand
 in a feature commit, and never by an agent.
 
 The HUD reads the version at compile time (`env!("CARGO_PKG_VERSION")`
-in `src/ui/mod.rs`), so `Cargo.toml` is the single source of truth —
+in `src/ui/hud.rs`), so `Cargo.toml` is the single source of truth —
 never hardcode a version string anywhere else.
 
 ### 1. Every commit (during work)
@@ -48,14 +48,26 @@ Run `scripts/release.sh <patch|minor|major|x.y.z> "summary line"`. It:
    MINOR, choose MINOR.
 3. Rotates `## [Unreleased]` → `## [X.Y.Z] - <today>`, bumps `Cargo.toml`,
    refreshes `Cargo.lock`, updates the README headline/mockup version.
-4. Commits as `Version X.Y.Z: <summary>`, tags `vX.Y.Z`.
+4. Runs `cargo build --workspace` and `cargo test --workspace`, best-effort
+   regenerates `docs/screenshot-*.png` when `pyntcore`, `pyte`, and Pillow
+   are installed (in Python 3 or the `nt-tui-test` conda env), commits as
+   `Version X.Y.Z: <summary>`, and tags `vX.Y.Z`.
 
-Then `git push --follow-tags` — CI builds Windows (static CRT)/Linux/macOS
-release binaries, packages and verifies each archive with
+Then `git push --follow-tags` — CI builds **five platform archives**:
+Windows x86_64 (static CRT), Linux x86_64 + ARM64 (`aarch64-linux-gnu`),
+and macOS Intel + Apple Silicon, packages and verifies each archive with
 `scripts/package.py`, generates `SHA256SUMS.txt`, and attaches them to
-the GitHub release (`.github/workflows/release.yml`). The tagged commit is
-the binary people run; the HUD version on any screenshot therefore
-identifies its exact release.
+the GitHub release (`.github/workflows/release.yml`). After `binaries` and
+`release` finish, the `screenshots` job downloads the built Linux release
+binary, runs `scripts/screenshot.py --binary "$BIN" --out-dir docs`, and
+commits updated `docs/screenshot-*.png` files to `master` with `[skip ci]`
+— or opens/updates a `chore/screenshots-vX.Y.Z` PR if pushing to `master`
+is rejected (skipping tags not in `master`'s ancestry or older than
+`master`'s `Cargo.toml` version). Passing CI `e2e` runs also upload a
+`readme-screenshots-preview` artifact (7-day retention) so HUD/layout
+changes can be checked before cutting a release. The tagged commit is the
+binary people run; the HUD version on any screenshot therefore identifies
+its exact release.
 
 ### Agent invocation (non-interactive)
 
@@ -117,8 +129,9 @@ between seconds and minutes of feedback:
    if user-visible. UI-copy/geometry assertions belong in `cargo test`
    (TestBackend), not in the harness.
 4. Env setup: `conda create -n nt-tui-test python=3.11 &&
-   /home/<you>/anaconda3/envs/nt-tui-test/bin/pip install pyntcore pyte`,
-   then `conda run -n nt-tui-test python test/harness.py`.
+   /home/<you>/anaconda3/envs/nt-tui-test/bin/pip install pyntcore pyte pillow`,
+   then `conda run -n nt-tui-test python test/harness.py` (`pillow` is used
+   by `scripts/screenshot.py`).
 
 ### Rationale
 

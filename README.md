@@ -6,13 +6,14 @@ A keyboard-first NetworkTables (NT4) dashboard for FRC (with optional additive m
 
 ## Features
 
-- **Topic tree**
-- **Inspector dock (`INSPECT`)**
-- **Watchlist**
-- **Field visualization**
-- **Inline topic editing**
-- **Command palette**
-- **Topic presets**
+- **Topic tree** — browse live NT4 topics with folder child counts, glob-pin markers, optional hiding of internal metadata topics (`/.schema/*`, `.type`), and scroll-into-view navigation.
+- **Inspector dock (`INSPECT`) & full-value viewer (`i`)** — live metadata, dynamic WPILib struct decoding from `/.schema/struct:*` definitions (with schema-leaf and hex fallbacks), and a scrollable full-value/JSON/hex popup with clipboard copy (`y`).
+- **Watchlist** — pin topics or entire subtrees, reorder cards/groups (`J`/`K`), reveal any card in the tree (`r`), and persist your live view across sessions.
+- **Field visualization** — braille top-down field maps for `Pose2d`, `Pose3d` (with `z`), `Pose2d[]`, Limelight poses, and `.type`-gated `Field2d`, plus WPILib `SwerveModuleState[]` / `SwerveModuleVelocity[]` wheel vectors and composite overlay groups (`o`).
+- **Inline editing & `SendableChooser` picker** — full-precision pre-fill (untouched `Enter` is a no-op), boolean shorthands (`t`/`f`, `1`/`0`, `on`/`off`, `yes`/`no`), cursor editing in every modal, and a scrollable option picker for WPILib `String Chooser` topics/folders.
+- **Command palette & presets** — fuzzy action runner (`:` / `Ctrl-P`) and numbered preset slots (`1`–`9`) with undo (`u`).
+- **Resilient NT4 networking & cross-platform builds** — NT 4.1 negotiation with NT 4.0 fallback, active dead-link detection, reconnect stale-topic reconciliation, ANSI/control-character sanitization, and prebuilt binaries for Windows, macOS (Intel & Apple Silicon), and Linux (x86_64 & ARM64).
+- **Configurable UI & additive mouse** — config-only pane splits, built-in Okabe-Ito `"colorblind"` theme, `#RRGGBB` color overrides, and opt-out mouse support (`ui.mouse: false`).
 
 ## Installation
 
@@ -60,12 +61,17 @@ Download the matching archive from [GitHub Releases](https://github.com/lukalyc/
   grep -qF '$HOME/.local/bin' ~/.zshrc 2>/dev/null || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
   ```
   Open a **new** Terminal window and run `riont`.
-- **Linux** (`riont-<version>-x86_64-linux-gnu.tar.gz`):
+- **Linux x86_64** (`riont-<version>-x86_64-linux-gnu.tar.gz`):
   ```sh
   tar -xzf ~/Downloads/riont-*-x86_64-linux-gnu.tar.gz
   install -Dm755 riont-*/riont ~/.local/bin/riont
   ```
-  If `~/.local/bin` is not already on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` (or your shell profile), then open a **new** terminal and run `riont`.
+- **Linux ARM64** (`riont-<version>-aarch64-linux-gnu.tar.gz`, glibc 2.35+ — Raspberry Pi OS Bookworm 64-bit, Jetson Orin JetPack 6, ARM laptops):
+  ```sh
+  tar -xzf ~/Downloads/riont-*-aarch64-linux-gnu.tar.gz
+  install -Dm755 riont-*/riont ~/.local/bin/riont
+  ```
+  `install.sh` auto-detects `aarch64`/`arm64` (prebuilt ARM64 binaries begin after `v0.9.2`). For either Linux archive, if `~/.local/bin` is not already on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` (or your shell profile), then open a **new** terminal and run `riont`.
 
 ### Update, uninstall & source builds
 
@@ -82,18 +88,27 @@ Download the matching archive from [GitHub Releases](https://github.com/lukalyc/
 | `g` / `G` | top / bottom | first / last card |
 | `Space` | pin topic to watchlist (dir = whole subtree) | unpin active card |
 | `x` | — | dismiss active card |
+| `i` | full-value inspector modal (scroll, `y` copy, `i`/`Esc`/`q`/`Ctrl-C` close) | same |
+| `J` / `K` | — | reorder pinned cards / groups |
+| `r` | — | reveal active card's topic in tree |
 | `f` | — | enlarged field view (toggle) on a hovered field card |
 | `v` | — | toggle pose card between field map and compact numeric card |
 | `o` | — | overlay: merge field cards into one composite field |
-| `e` / Enter | edit value (bool/int/double/string) | edit active card |
+| `e` / `Enter` | edit value (bool/int/double/string) or open `SendableChooser` picker on chooser topics (`e` also works on chooser folders; `Enter` on folders still folds) | edit active card or open `SendableChooser` picker |
 | `Tab` | → watchlist | → tree |
 | `/` | fuzzy search; `Space` pins a match, `Enter` jumps to it | |
-| `c` / `Shift+C` | connection picker | |
+| `c` | connection picker | |
 | `:` / `Ctrl-P` | command palette | |
 | `1`-`9` | load workspace preset slot `1`–`9` | |
-| `p` | focus top-right preset bar (`j`/`k` move, `Space` save/overwrite, `Enter` load, `r` rename, `x` clear, `Esc` back) | |
+| `p` | focus top-right preset bar (`h`/`j`/`Left` and `l`/`k`/`Right` move, `Space` save/overwrite, `Enter` load or save if empty, `r` rename, `x` clear, `Esc` back) | |
 | `u` | restore previous watchlist (undo a preset load / clear) | same |
-| `q` / `Ctrl-C` | quit | |
+| `Ctrl-L` | force full terminal clear/redraw (normal mode) | same |
+| `q` | quit | |
+| `Ctrl-C` | closes active modal/overlay (only quits from main normal mode) | same |
+
+Inline edits pre-fill the topic's full precision (pressing `Enter` untouched is a no-op) and accept boolean shorthands (`t`/`f`, `1`/`0`, `on`/`off`, `yes`/`no`). All modal text inputs support cursor editing (`Left`/`Right`/`Home`/`End`, `Delete`, `Ctrl-A`/`E`/`U`/`K`/`W`), and `Ctrl-C` cancels any modal without quitting. In the `i` full-value inspector, scroll with `j`/`k`, `PgUp`/`PgDn`, or `g`/`G`, press `y` to copy the raw value, and close with `i`, `Esc`, `q`, or `Ctrl-C`.
+
+Mouse support is additive and enabled by default: click the tree or watchlist panes, topic rows (or `[+]` / focused directories to fold), watchlist cards, and top-right `[1]`–`[9]` preset pills; scroll with the wheel; and click outside any modal to dismiss it. Hold `Shift` (or `Option` on macOS) and drag to copy text in your terminal — or set `"mouse": false` under `"ui"` in `config.json` to disable mouse capture completely.
 
 ## Screenshots
 
@@ -114,10 +129,24 @@ rectangle footprint with a center orientation arrow (inside the frame);
 the footprint size comes from `config.json` (`field.robot_length_m` /
 `field.robot_width_m`, meters, defaults 0.9 × 0.9).
 
-- **Auto-detected, conservatively:** only exact Limelight pose topics
+- **Auto-detected, conservatively:** exact Limelight pose topics
   (`botpose`, `botpose_wpiblue`, `botpose_wpired`, `botpose_orb_*`, any
-  camera prefix) and WPILib `struct:Pose2d` topics. Lookalikes — target
-  poses, arbitrary `double[6]` arrays — stay ordinary value cards.
+  camera prefix), WPILib `struct:Pose2d`, `struct:Pose3d` (also showing
+  elevation `z` in `INSPECT`, collapsed numeric cards, and the enlarged field view),
+  `struct:Pose2d[]` (rendered as compact dots when more than 8 poses, without
+  swerve vectors), and `Field2d` `<prefix>/Robot` poses **only** when
+  `<prefix>/.type == "Field2d"` is advertised. Lookalikes — target poses,
+  arbitrary `double[6]` arrays — stay ordinary value cards.
+- **Swerve & chassis structs:** decodes `struct:SwerveModuleState[]` and
+  `struct:SwerveModuleVelocity[]` in WPILib's speed-first `(speed, angle)`
+  order and renders signed wheel vectors (flipped 180° for negative speeds in
+  both blue- and red-alliance views), alongside `struct:ChassisSpeeds` /
+  `struct:ChassisVelocities` and `struct:Twist2d`.
+- **Dynamic WPILib struct decoding:** schemas advertised on
+  `/.schema/struct:*` topics decode binary payloads into named `field = value`
+  rows in `INSPECT` (and the `i` modal, with extended hex dumps up to 4,096
+  bytes), falling back to schema leaves and raw hex when a schema is missing
+  or undecodable.
 - **Manual toggle (`v` / palette):** press `v` on any hovered pose card (or
   inside the enlarged `f` field view) to collapse it into a compact
   numeric card — and press `v` again to expand it back. The palette command
@@ -129,7 +158,14 @@ the footprint size comes from `config.json` (`field.robot_length_m` /
   estimate on a single field, with a per-topic legend. `o` again unmerges.
 - **Alliance color** follows the exact `FMSInfo/IsRedAlliance` topic
   (neutral cyan if topic not found). Flipping the field geometry is done via
-  user setting (`Field: Set Alliance Red/Blue`).
+  user setting (`Field: Set Alliance Blue` / `Field: Set Alliance Red`).
+- **Built-in `2026-rebuilt` map & `scripts/fetch_field.py`:** the embedded
+  `2026-rebuilt` map uses `16.541 × 8.069 m` field extents
+  (`fields/2026-rebuilt.json`, derived from the Choreo SVG whose outer wall
+  bounding box spans `16.941 × 8.120 m`). Generate or update maps with
+  `scripts/fetch_field.py --svg <file.svg> --spec <spec.json>` (local path or
+  URL providing `field-size`); dimension mismatches are rejected unless
+  `--force` is passed.
 
 ## Usage
 
@@ -201,6 +237,16 @@ is invalid or out of range):
   selection, hold `Shift` (or `Option` on macOS) to copy text — or set
   `"mouse": false` to disable mouse capture completely.
 
+### Palette & Settings view
+
+Recent command palette (`:` / `Ctrl-P`) additions include:
+
+- `Copy Active Topic Value` — copies the active topic's raw value to your clipboard.
+- `Tree: Collapse All` / `Tree: Expand All` — folds or expands every folder in the topic tree.
+- `Tree: Toggle Internal Topics` — hides or shows internal metadata topics (`/.schema/*`, `.type`, etc.) in the tree, search, and glob expansion while still ingesting them for struct decoding and choosers (session-only, off by default); when enabled, the tree header reads `TOPIC TREE (internal hidden)`.
+
+`Settings: View Settings` opens a scrollable popup (`j`/`k` scroll, `g`/`G` jump, `Esc`/`q`/`Enter`/`Ctrl-C` close) showing the config file path, active link state alongside the latest disconnect diagnostic (with age), and a resolved UI summary (`theme`, `split`, `mouse`, and color override counts).
+
 ## Development & releases
 
 - **Tests:** `cargo test --workspace` (in-process) and
@@ -208,8 +254,9 @@ is invalid or out of range):
 - **Changelog:** user-visible changes add a bullet under `## [Unreleased]`
   in `CHANGELOG.md` in the same commit. Versions move only at release time.
 - **Cutting a release:** `scripts/release.sh <patch|minor|major> "summary"`,
-  then `git push --follow-tags` — CI builds and attaches Windows/Linux/
-  macOS binaries to the GitHub release.
+  then `git push --follow-tags` — CI builds and attaches Windows, Linux
+  (x86_64 & ARM64), and macOS (Intel & Apple Silicon) binaries to the GitHub
+  release.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for building from source, the code
 layout, the NT4 protocol notes and the full testing/release walkthrough.
