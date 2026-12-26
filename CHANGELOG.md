@@ -135,8 +135,9 @@ it by `scripts/release.sh` when the batch is ready to ship.
 - **Warning confirmation before launching the external editor.** Running
   `Settings: Open Configuration` now shows a warning modal explaining that the
   editor will suspend RIONT until it closes (`y`/`Enter` to open, `e` to change
-  the editor, `n`/`Esc` to cancel). If neither `system.editor` nor
-  `$VISUAL`/`$EDITOR` is set, RIONT stays open and shows an error toast.
+  the editor, `n`/`Esc` to cancel). The previous hardcoded `notepad`/`vi`
+  fallback has been removed; if neither `system.editor` nor `$VISUAL`/`$EDITOR`
+  is set, RIONT stays open and shows an error toast.
 
 ### Fixed
 

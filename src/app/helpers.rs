@@ -144,6 +144,9 @@ pub fn parse_editor_command(raw: &str) -> Option<(String, Vec<String>)> {
     if trimmed.is_empty() {
         return None;
     }
+    if std::path::Path::new(trimmed).is_dir() {
+        return None;
+    }
     if std::path::Path::new(trimmed).is_file() {
         return Some((trimmed.to_string(), vec![]));
     }
@@ -179,7 +182,7 @@ pub fn parse_editor_command(raw: &str) -> Option<(String, Vec<String>)> {
     }
     let mut iter = tokens.into_iter();
     let program = iter.next()?;
-    if program.is_empty() {
+    if program.trim().is_empty() || std::path::Path::new(&program).is_dir() {
         return None;
     }
     Some((program, iter.collect()))
@@ -285,6 +288,10 @@ mod tests {
             resolve_editor_from(None, Some(""), Some("  code --wait ")),
             Some(("code --wait".into(), EditorSource::EnvEditor))
         );
+        assert_eq!(
+            resolve_editor_from(Some("   "), Some(" \t "), Some("nano")),
+            Some(("nano".into(), EditorSource::EnvEditor))
+        );
         assert_eq!(resolve_editor_from(None, None, None), None);
         assert_eq!(resolve_editor_from(Some(""), Some("  \t "), Some("")), None);
     }
@@ -298,6 +305,8 @@ mod tests {
         assert_eq!(parse_editor_command(r#""""#), None);
         assert_eq!(parse_editor_command("''"), None);
         assert_eq!(parse_editor_command(r#""" --wait"#), None);
+        assert_eq!(parse_editor_command(r#""   ""#), None);
+        assert_eq!(parse_editor_command(r#""   " --wait"#), None);
         assert_eq!(parse_editor_command(r#"code "unclosed"#), None);
         assert_eq!(parse_editor_command("'unclosed"), None);
 
@@ -307,11 +316,19 @@ mod tests {
             Some(("code".into(), vec!["--wait".into()]))
         );
         assert_eq!(
+            parse_editor_command(r#"code --arg="a b""#),
+            Some(("code".into(), vec!["--arg=a b".into()]))
+        );
+        assert_eq!(
             parse_editor_command(r#""C:\Program Files\VS Code\code.exe" --wait"#),
             Some((
                 r"C:\Program Files\VS Code\code.exe".into(),
                 vec!["--wait".into()]
             ))
+        );
+        assert_eq!(
+            parse_editor_command(r#""C:\Program Files\VS Code\" --wait"#),
+            Some((r"C:\Program Files\VS Code\".into(), vec!["--wait".into()]))
         );
         assert_eq!(
             parse_editor_command(r"'/Applications/My Editor/ed' --flag -n"),
@@ -325,15 +342,24 @@ mod tests {
             Some((r"C:\Tools\ed.exe".into(), vec!["--wait".into()]))
         );
 
-        let dir = std::env::temp_dir().join(format!("riont-editor-path-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let spaced_dir = dir.join("dir with spaces");
+        let sys_tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        assert_eq!(parse_editor_command(&sys_tmp), None);
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir =
+            TempDir(std::env::temp_dir().join(format!("riont-editor-path-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let spaced_dir = dir.0.join("dir with spaces");
         std::fs::create_dir_all(&spaced_dir).expect("create spaced dir");
+        assert_eq!(parse_editor_command(&spaced_dir.to_string_lossy()), None);
         let file = spaced_dir.join("my editor.sh");
         std::fs::write(&file, "#!/bin/sh\n").expect("write dummy editor");
         let raw = file.to_string_lossy().into_owned();
-        let parsed = parse_editor_command(&raw);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(parsed, Some((raw, vec![])));
+        assert_eq!(parse_editor_command(&raw), Some((raw, vec![])));
     }
 }

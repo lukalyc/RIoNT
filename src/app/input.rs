@@ -1108,8 +1108,21 @@ impl App {
                             self.prompt_input.clear();
                             self.prompt_error = None;
                         } else if parse_editor_command(&input).is_none() {
-                            self.prompt_error =
-                                Some("invalid editor command (check quotes)".into());
+                            let unquoted = input
+                                .strip_prefix('"')
+                                .and_then(|s| s.strip_suffix('"'))
+                                .or_else(|| {
+                                    input.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                                })
+                                .unwrap_or(&input);
+                            let msg = if std::path::Path::new(&input).is_dir()
+                                || std::path::Path::new(unquoted).is_dir()
+                            {
+                                "editor path is a directory, not an executable"
+                            } else {
+                                "invalid editor command (check quotes)"
+                            };
+                            self.prompt_error = Some(msg.into());
                             return UiAction::None;
                         } else {
                             self.config.system.editor = Some(input.clone());
@@ -1150,8 +1163,11 @@ impl App {
     }
 
     fn handle_confirm_open_editor(&mut self, key: KeyEvent) -> UiAction {
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter if no_ctrl_alt => {
                 self.mode = Mode::Normal;
                 if let Some((editor, _)) = self.pending_editor.take() {
                     return UiAction::OpenEditor {
@@ -1160,11 +1176,11 @@ impl App {
                     };
                 }
             }
-            KeyCode::Char('e') | KeyCode::Char('E') => {
+            KeyCode::Char('e') | KeyCode::Char('E') if no_ctrl_alt => {
                 self.pending_editor = None;
                 self.open_set_editor_prompt();
             }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if no_ctrl_alt => {
                 self.pending_editor = None;
                 self.mode = Mode::Normal;
             }

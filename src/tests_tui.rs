@@ -4515,6 +4515,67 @@ fn open_configuration_confirm_modal_renders_and_handles_keys_and_click() {
     assert_eq!(t.key(KeyCode::Char('e')), UiAction::None);
     assert_eq!(t.app.mode, Mode::Prompt);
     assert_eq!(t.app.prompt_kind, PromptKind::SetEditor);
+    assert_eq!(t.key(KeyCode::Esc), UiAction::None);
+
+    // Uppercase N, Y, E work, and Ctrl+Y does NOT launch the editor.
+    let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert_eq!(open_config(&mut t), UiAction::None);
+    assert_eq!(t.app.handle_key(ctrl_y), UiAction::None);
+    assert_eq!(t.app.mode, Mode::ConfirmOpenEditor);
+    assert_eq!(
+        t.app.pending_editor,
+        Some(("code --wait".into(), EditorSource::Config))
+    );
+    assert_eq!(t.key(KeyCode::Char('N')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert!(t.app.pending_editor.is_none());
+
+    let expected_path = crate::config::Config::path();
+    assert_eq!(open_config(&mut t), UiAction::None);
+    assert_eq!(
+        t.key(KeyCode::Char('Y')),
+        UiAction::OpenEditor {
+            path: expected_path,
+            editor: "code --wait".into(),
+        }
+    );
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert!(t.app.pending_editor.is_none());
+
+    assert_eq!(open_config(&mut t), UiAction::None);
+    assert_eq!(t.key(KeyCode::Char('E')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Prompt);
+    assert_eq!(t.app.prompt_kind, PromptKind::SetEditor);
+
+    // 0x0 render does not panic.
+    let mut zero = Tui::with_size(0, 0);
+    zero.app.config.system.editor = Some("code --wait".into());
+    assert_eq!(open_config(&mut zero), UiAction::None);
+    assert_eq!(zero.app.mode, Mode::ConfirmOpenEditor);
+    let _ = zero.render();
+
+    // Narrow 40x12 keeps borders intact and uses the compact footer.
+    let mut narrow = Tui::with_size(40, 12);
+    narrow.app.config.system.editor = Some("code --wait".into());
+    assert_eq!(open_config(&mut narrow), UiAction::None);
+    let nlines = narrow.render();
+    let nov = narrow
+        .app
+        .layout
+        .overlay_rect
+        .expect("narrow confirm overlay rect");
+    assert_overlay_borders_intact(&nlines, nov, 40);
+    let nfull = nlines.join("\n");
+    assert!(nfull.contains("y=open  e=editor  n/esc=cancel"), "{nfull}");
+    assert!(nfull.contains("n/esc=cancel"), "{nfull}");
+
+    // ANSI/control characters in editor command are sanitized in the modal.
+    let mut ansi_t = Tui::with_size(90, 20);
+    ansi_t.app.config.system.editor = Some("\x1b[31mvim".into());
+    assert_eq!(open_config(&mut ansi_t), UiAction::None);
+    let ansi_full = ansi_t.text();
+    assert!(!ansi_full.contains('\x1b'), "{ansi_full}");
+    assert!(ansi_full.contains("vim"), "{ansi_full}");
 
     // $VISUAL takes precedence over $EDITOR when system.editor is unset.
     let mut env_t = Tui::with_size(90, 20);
@@ -4546,8 +4607,14 @@ fn open_configuration_confirm_modal_renders_and_handles_keys_and_click() {
 #[test]
 fn set_external_editor_prompt_validates_saves_and_resets_to_default() {
     use crate::app::PromptKind;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    let open_config = |t: &mut Tui| -> UiAction {
+        t.key(KeyCode::Char(':'));
+        t.key(KeyCode::Enter)
+    };
     let mut t = Tui::with_size(90, 20);
     t.key(KeyCode::Char(':'));
     t.type_str("set editor");
@@ -4572,6 +4639,19 @@ fn set_external_editor_prompt_validates_saves_and_resets_to_default() {
     let err_lines = t.render();
     assert_overlay_borders_intact(&err_lines, ov, 90);
 
+    // Directory path stays open with an error mentioning "directory".
+    t.app.handle_key(ctrl_u);
+    let temp_dir = std::env::temp_dir().to_string_lossy().into_owned();
+    t.type_str(&temp_dir);
+    assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Prompt);
+    assert_eq!(t.app.prompt_kind, PromptKind::SetEditor);
+    let dir_err = t.app.prompt_error.as_deref().unwrap_or("");
+    assert!(
+        dir_err.to_ascii_lowercase().contains("directory"),
+        "{dir_err}"
+    );
+
     // Valid command saves to config.system.editor and persists to Config::path().
     t.app.handle_key(ctrl_u);
     t.type_str("/usr/bin/vim -u NONE");
@@ -4584,7 +4664,68 @@ fn set_external_editor_prompt_validates_saves_and_resets_to_default() {
     let saved = std::fs::read_to_string(crate::config::Config::path()).expect("saved config");
     assert!(saved.contains("/usr/bin/vim -u NONE"), "{saved}");
 
-    // Blank input clears config.system.editor back to None (system default).
+    // `e` in ConfirmOpenEditor pre-fills existing configured editor with select_all.
+    assert_eq!(open_config(&mut t), UiAction::None);
+    assert_eq!(t.app.mode, Mode::ConfirmOpenEditor);
+    assert_eq!(t.key(KeyCode::Char('e')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Prompt);
+    assert_eq!(t.app.prompt_kind, PromptKind::SetEditor);
+    assert_eq!(t.app.prompt_input.as_str(), "/usr/bin/vim -u NONE");
+    assert!(t.app.prompt_input.select_all);
+
+    // Esc, Ctrl+C, and click-outside cancel preserve config.system.editor and clear prompt_error.
+    t.type_str("\"bad");
+    assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+    assert!(t.app.prompt_error.is_some());
+    assert_eq!(t.key(KeyCode::Esc), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert!(t.app.prompt_error.is_none());
+    assert_eq!(
+        t.app.config.system.editor.as_deref(),
+        Some("/usr/bin/vim -u NONE")
+    );
+
+    t.key(KeyCode::Char(':'));
+    t.type_str("set editor");
+    t.key(KeyCode::Enter);
+    t.type_str("\"bad");
+    assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+    assert!(t.app.prompt_error.is_some());
+    assert_eq!(t.app.handle_key(ctrl_c), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert!(t.app.prompt_error.is_none());
+    assert_eq!(
+        t.app.config.system.editor.as_deref(),
+        Some("/usr/bin/vim -u NONE")
+    );
+
+    t.key(KeyCode::Char(':'));
+    t.type_str("set editor");
+    t.key(KeyCode::Enter);
+    t.type_str("\"bad");
+    assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+    assert!(t.app.prompt_error.is_some());
+    let _ = t.render();
+    let ov = t.app.layout.overlay_rect.expect("prompt overlay rect");
+    assert!(
+        ov.x > 0,
+        "expected margin to left of centered modal: {ov:?}"
+    );
+    let outside = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::empty(),
+    };
+    assert_eq!(t.app.handle_mouse(outside), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert!(t.app.prompt_error.is_none());
+    assert_eq!(
+        t.app.config.system.editor.as_deref(),
+        Some("/usr/bin/vim -u NONE")
+    );
+
+    // Blank input clears config.system.editor back to None (system default) on disk too.
     t.key(KeyCode::Char(':'));
     t.type_str("set editor");
     t.key(KeyCode::Enter);
@@ -4594,6 +4735,23 @@ fn set_external_editor_prompt_validates_saves_and_resets_to_default() {
     assert_eq!(t.key(KeyCode::Enter), UiAction::None);
     assert_eq!(t.app.mode, Mode::Normal);
     assert!(t.app.config.system.editor.is_none());
+    let reset_saved = std::fs::read_to_string(crate::config::Config::path()).expect("reset config");
+    let reset_json: serde_json::Value =
+        serde_json::from_str(&reset_saved).expect("valid reset json");
+    assert!(reset_json["system"]["editor"].is_null(), "{reset_saved}");
+    let reset_cfg: crate::config::Config =
+        serde_json::from_str(&reset_saved).expect("deserialized reset config");
+    assert!(reset_cfg.system.editor.is_none());
+
+    // `e` in ConfirmOpenEditor starts empty when system.editor is unset (falling back to $VISUAL).
+    t.app.env_editor_override = Some((Some("nvim".into()), None));
+    assert_eq!(open_config(&mut t), UiAction::None);
+    assert_eq!(t.app.mode, Mode::ConfirmOpenEditor);
+    assert_eq!(t.key(KeyCode::Char('e')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Prompt);
+    assert_eq!(t.app.prompt_kind, PromptKind::SetEditor);
+    assert!(t.app.prompt_input.is_empty());
+    assert!(!t.app.prompt_input.select_all);
 }
 
 #[test]
@@ -4619,6 +4777,15 @@ fn settings_view_displays_configured_editor_and_none_at_90x20() {
     // Very long configured editor right-ellipsizes cleanly without breaking borders.
     t.app.config.system.editor = Some(format!("/opt/editors/{}", "x".repeat(120)));
     let lines = t.render();
+    let ov = t.app.layout.overlay_rect.expect("settings overlay rect");
+    assert_overlay_borders_intact(&lines, ov, 90);
+
+    // ANSI control chars in config.system.editor are sanitized.
+    t.app.config.system.editor = Some("\x1b[31mvim".into());
+    let lines = t.render();
+    let full = lines.join("\n");
+    assert!(!full.contains('\x1b'), "{full}");
+    assert!(full.contains("editor=vim"), "{full}");
     let ov = t.app.layout.overlay_rect.expect("settings overlay rect");
     assert_overlay_borders_intact(&lines, ov, 90);
 

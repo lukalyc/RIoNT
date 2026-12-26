@@ -333,7 +333,7 @@ async fn async_main(
 
     let initial_mouse = loaded_cfg.ui.mouse;
 
-    let (mut terminal, mut key_rx, term_guard) = if headless {
+    let (mut terminal, mut key_rx, term_guard, key_tx_opt, mut reader_handle) = if headless {
         let (w, h) = std::env::var("RIONT_SIZE")
             .ok()
             .and_then(|s| {
@@ -411,7 +411,7 @@ async fn async_main(
                 }
             }
         });
-        (terminal, key_rx, None)
+        (terminal, key_rx, None, None, None)
     } else {
         trace!("before raw mode");
         enable_raw_mode()?;
@@ -427,35 +427,8 @@ async fn async_main(
         trace!("terminal ready");
         let (key_tx, key_rx) = tokio::sync::mpsc::unbounded_channel::<TermEvent>();
         // Keyboard/mouse events on a dedicated OS thread -> unbounded channel.
-        std::thread::spawn(move || loop {
-            match event::read() {
-                Ok(Event::Key(k)) => {
-                    // Only send press events (Windows sends release events too).
-                    if k.kind == KeyEventKind::Press && key_tx.send(TermEvent::Key(k)).is_err() {
-                        break;
-                    }
-                }
-                Ok(Event::Mouse(m)) => {
-                    if matches!(
-                        m.kind,
-                        MouseEventKind::Down(MouseButton::Left)
-                            | MouseEventKind::ScrollUp
-                            | MouseEventKind::ScrollDown
-                    ) && key_tx.send(TermEvent::Mouse(m)).is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(Event::Resize(_, _)) => {
-                    if key_tx.send(TermEvent::Resize).is_err() {
-                        break;
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        });
-        (terminal, key_rx, Some(guard))
+        let reader = spawn_term_reader(key_tx.clone());
+        (terminal, key_rx, Some(guard), Some(key_tx), Some(reader))
     };
 
     let mut app = App::from_loaded_config(target, loaded_cfg, loaded_err);
@@ -507,8 +480,15 @@ async fn async_main(
                         }
                         UiAction::OpenEditor { path, editor } => {
                             app.flush_config_saver();
+                            if let Some((stop, reader)) = reader_handle.take() {
+                                stop.store(true, Ordering::Release);
+                                let _ = reader.join();
+                            }
                             match run_editor(&path, &editor, &mut terminal, headless) {
-                                Err(e) => {
+                                Err(EditorError::TerminalBroken(e)) => {
+                                    break 'main Err(e);
+                                }
+                                Err(EditorError::Recoverable(e)) => {
                                     if !headless && INTERACTIVE_TTY.load(Ordering::SeqCst) {
                                         if let Err(me) = set_mouse_capture(app.config.ui.mouse) {
                                             break 'main Err(me.into());
@@ -566,6 +546,14 @@ async fn async_main(
                                                 ),
                                             );
                                         }
+                                    }
+                                }
+                            }
+                            if !headless {
+                                while key_rx.try_recv().is_ok() {}
+                                if INTERACTIVE_TTY.load(Ordering::SeqCst) {
+                                    if let Some(ref tx) = key_tx_opt {
+                                        reader_handle = Some(spawn_term_reader(tx.clone()));
                                     }
                                 }
                             }
@@ -642,11 +630,68 @@ async fn async_main(
     };
 
     // Teardown.
+    if let Some((stop, _)) = reader_handle.take() {
+        stop.store(true, Ordering::Release);
+    }
     app.flush_config_saver();
     handle.abort();
     let _ = terminal.backend_mut().flush();
     drop(term_guard);
     result
+}
+
+fn spawn_term_reader(
+    key_tx: tokio::sync::mpsc::UnboundedSender<TermEvent>,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            match event::poll(Duration::from_millis(50)) {
+                Ok(true) => {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match event::read() {
+                        Ok(Event::Key(k)) => {
+                            // Only send press events (Windows sends release events too).
+                            if k.kind == KeyEventKind::Press
+                                && key_tx.send(TermEvent::Key(k)).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(Event::Mouse(m)) => {
+                            if matches!(
+                                m.kind,
+                                MouseEventKind::Down(MouseButton::Left)
+                                    | MouseEventKind::ScrollUp
+                                    | MouseEventKind::ScrollDown
+                            ) && key_tx.send(TermEvent::Mouse(m)).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(Event::Resize(_, _)) => {
+                            if key_tx.send(TermEvent::Resize).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    (stop, handle)
+}
+
+enum EditorError {
+    Recoverable(anyhow::Error),
+    TerminalBroken(anyhow::Error),
 }
 
 /// Suspend the TUI, open `path` in `editor`, then restore the terminal.
@@ -656,32 +701,26 @@ fn run_editor<W: Write>(
     editor: &str,
     terminal: &mut Terminal<CrosstermBackend<W>>,
     headless: bool,
-) -> anyhow::Result<()> {
+) -> Result<(), EditorError> {
+    let (program, args) = crate::app::parse_editor_command(editor).ok_or_else(|| {
+        EditorError::Recoverable(anyhow::anyhow!("invalid editor command: {}", editor))
+    })?;
     if headless {
         return Ok(()); // test mode: no interactive editor
     }
-    let (program, args) = crate::app::parse_editor_command(editor)
-        .ok_or_else(|| anyhow::anyhow!("invalid editor command: {}", editor))?;
 
     let _ = terminal.backend_mut().flush();
-    set_mouse_capture(false)?;
-    let leave_res = stdout().execute(LeaveAlternateScreen).map(|_| ());
-    if leave_res.is_ok() {
-        INTERACTIVE_TTY.store(false, Ordering::SeqCst);
+    set_mouse_capture(false).map_err(|e| EditorError::Recoverable(e.into()))?;
+    if let Err(e) = disable_raw_mode() {
+        return Err(EditorError::Recoverable(e.into()));
     }
-    let raw_off_res = disable_raw_mode();
-    if let Err(e) = leave_res {
-        if raw_off_res.is_ok() {
-            let _ = enable_raw_mode();
+    if let Err(e) = stdout().execute(LeaveAlternateScreen) {
+        if enable_raw_mode().is_err() {
+            return Err(EditorError::TerminalBroken(e.into()));
         }
-        return Err(e.into());
+        return Err(EditorError::Recoverable(e.into()));
     }
-    if let Err(e) = raw_off_res {
-        if stdout().execute(EnterAlternateScreen).is_ok() {
-            INTERACTIVE_TTY.store(true, Ordering::SeqCst);
-        }
-        return Err(e.into());
-    }
+    INTERACTIVE_TTY.store(false, Ordering::SeqCst);
 
     let status = std::process::Command::new(&program)
         .args(&args)
@@ -700,13 +739,22 @@ fn run_editor<W: Write>(
         Ok(())
     };
     if let Err(e) = raw_on {
-        return Err(e.into());
+        return Err(EditorError::TerminalBroken(e.into()));
     }
     if let Err(e) = alt_on {
         let _ = disable_raw_mode();
-        return Err(e.into());
+        return Err(EditorError::TerminalBroken(e.into()));
     }
-    terminal.clear()?;
-    status?;
+    terminal
+        .clear()
+        .map_err(|e| EditorError::TerminalBroken(e.into()))?;
+    let exit = status.map_err(EditorError::Recoverable)?;
+    if !exit.success() {
+        return Err(EditorError::Recoverable(anyhow::anyhow!(
+            "{} exited with {}",
+            program,
+            exit
+        )));
+    }
     Ok(())
 }

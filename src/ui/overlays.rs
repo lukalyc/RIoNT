@@ -772,7 +772,9 @@ pub(super) fn draw_confirm_open_editor(f: &mut Frame, app: &mut App) {
         ) {
             lines.push(Line::from(bold(wrapped)));
         }
-        lines.push(Line::from(""));
+        if body_area.height >= 6 {
+            lines.push(Line::from(""));
+        }
 
         let editor_line = match &app.pending_editor {
             Some((cmd, source)) => {
@@ -780,7 +782,7 @@ pub(super) fn draw_confirm_open_editor(f: &mut Frame, app: &mut App) {
                 let clean_cmd = sanitize_inline(cmd);
                 let suffix = format!(" ({})", source.label());
                 let fixed_w = prefix.chars().count() + suffix.chars().count();
-                if inner_w < fixed_w {
+                if inner_w < fixed_w + 4 {
                     Line::from(dim(
                         ellipsize_right(&format!("{prefix}{clean_cmd}{suffix}"), inner_w),
                         th,
@@ -807,10 +809,12 @@ pub(super) fn draw_confirm_open_editor(f: &mut Frame, app: &mut App) {
     }
 
     if footer_area.height > 0 {
-        let footer = ellipsize_right(
-            "y/enter=open editor  e=change editor  n/esc=cancel",
-            footer_area.width as usize,
-        );
+        let footer_text = if footer_area.width < 50 {
+            "y=open  e=editor  n/esc=cancel"
+        } else {
+            "y/enter=open editor  e=change editor  n/esc=cancel"
+        };
+        let footer = ellipsize_right(footer_text, footer_area.width as usize);
         f.render_widget(Paragraph::new(Line::from(dim(footer, th))), footer_area);
     }
 }
@@ -1406,7 +1410,7 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
         lines.push(Line::from(""));
         lines.push(Line::from(dim(
             ellipsize_right(
-                "edit with 'Settings: Open Configuration' in the palette",
+                "edit with 'Settings: Set External Editor' / 'Settings: Open Configuration'",
                 inner_w,
             ),
             th,

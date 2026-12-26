@@ -619,6 +619,12 @@ mod tests {
                 .expect("config without system.editor must parse");
         assert_eq!(omitted.system.editor, None);
 
+        let explicit_null: Config = serde_json::from_str(
+            r#"{"system": {"ssh_user": "admin", "restart_cmd": "reboot", "editor": null}}"#,
+        )
+        .expect("config with null system.editor must parse");
+        assert_eq!(explicit_null.system.editor, None);
+
         let minimal: Config = serde_json::from_str("{}").expect("minimal config must parse");
         assert_eq!(minimal.system.editor, None);
 
