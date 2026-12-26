@@ -12,7 +12,15 @@
 //! are decoded — malformed or unknown payloads stay raw bytes and render
 //! as `<N bytes>` rather than being guessed at.
 
+use crate::schema::{parse_wpilib_schema, WpilibField, WpilibType};
 use crate::store::NtValue;
+
+/// Decoded WPILib swerve module state: linear speed (m/s) + wheel angle (rad).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwerveModuleState {
+    pub speed_mps: f64,
+    pub angle_rad: f64,
+}
 
 /// Where a pose reading came from (drives later rendering decisions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +30,13 @@ pub enum PoseSource {
     Limelight,
     /// WPILib `struct:Pose2d`: 24-byte packed little-endian x, y, radians.
     Pose2dStruct,
+    /// WPILib `struct:Pose3d`: 56-byte packed little-endian x, y, z, qw, qx, qy, qz.
+    Pose3dStruct,
+    /// WPILib `struct:Pose2d[]`: packed sequence of 24-byte Pose2d values.
+    Pose2dArray,
+    /// WPILib `Field2d` widget `<prefix>/Robot` double[>=3] (x, y, deg) gated by
+    /// `<prefix>/.type == "Field2d"`.
+    Field2d,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,7 +86,43 @@ pub fn classify(topic_name: &str, type_str: Option<&str>, value: &NtValue) -> Op
             });
         }
     }
+    if type_str == Some("struct:Pose3d") {
+        if let NtValue::Pose3d {
+            x,
+            y,
+            qw,
+            qx,
+            qy,
+            qz,
+            ..
+        } = value
+        {
+            return Some(PoseReading {
+                x: *x,
+                y: *y,
+                radians: quaternion_to_yaw(*qw, *qx, *qy, *qz),
+                source: PoseSource::Pose3dStruct,
+            });
+        }
+    }
+    if type_str == Some("struct:Pose2d[]") {
+        if let NtValue::Pose2dArray(poses) = value {
+            if let Some(&(x, y, radians)) = poses.first() {
+                return Some(PoseReading {
+                    x,
+                    y,
+                    radians,
+                    source: PoseSource::Pose2dArray,
+                });
+            }
+        }
+    }
     None
+}
+
+/// Convert a quaternion `(w, x, y, z)` to planar yaw in radians (rotation about +Z).
+pub fn quaternion_to_yaw(qw: f64, qx: f64, qy: f64, qz: f64) -> f64 {
+    (2.0 * (qw * qz + qx * qy)).atan2(1.0 - 2.0 * (qy * qy + qz * qz))
 }
 
 /// Decode a WPILib `struct:Pose2d` binary payload (24-byte little-endian
@@ -97,19 +148,123 @@ pub fn decode_pose2d(bytes: &[u8], struct_schema: Option<&str>) -> Option<NtValu
     Some(NtValue::Pose2d { x, y, radians })
 }
 
-/// WPILib's own Pose2d schema reads
-/// `Pose2d{Translation2d{x:double, y:double}, Rotation2d{radians:double}}`.
-/// Accept only schemas declaring exactly those fields in that order.
+/// Decode a WPILib `struct:Pose3d` binary payload (56-byte little-endian
+/// x, y, z, qw, qx, qy, qz) into an `NtValue::Pose3d`. Exact 56-byte length is
+/// required and any non-finite field rejects the payload.
+pub fn decode_pose3d(bytes: &[u8], struct_schema: Option<&str>) -> Option<NtValue> {
+    if let Some(schema) = struct_schema {
+        if !schema_matches_pose3d(schema) {
+            return None;
+        }
+    }
+    if bytes.len() != 56 {
+        return None;
+    }
+    let x = f64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let y = f64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let z = f64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let qw = f64::from_le_bytes(bytes[24..32].try_into().ok()?);
+    let qx = f64::from_le_bytes(bytes[32..40].try_into().ok()?);
+    let qy = f64::from_le_bytes(bytes[40..48].try_into().ok()?);
+    let qz = f64::from_le_bytes(bytes[48..56].try_into().ok()?);
+    if ![x, y, z, qw, qx, qy, qz].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(NtValue::Pose3d {
+        x,
+        y,
+        z,
+        qw,
+        qx,
+        qy,
+        qz,
+    })
+}
+
+/// Upper bound on decoded `struct:Pose2d[]` entries.
+const MAX_POSE2D_ARRAY: usize = 1024;
+
+/// Decode a WPILib `struct:Pose2d[]` binary payload: zero or more 24-byte
+/// little-endian `(x, y, radians)` entries, capped at `MAX_POSE2D_ARRAY`.
+/// Empty payload (0 bytes) is a valid empty array; non-finite values reject
+/// the entire payload.
+pub fn decode_pose2d_array(bytes: &[u8]) -> Option<NtValue> {
+    if bytes.is_empty() {
+        return Some(NtValue::Pose2dArray(Vec::new()));
+    }
+    if !bytes.len().is_multiple_of(24) || bytes.len() / 24 > MAX_POSE2D_ARRAY {
+        return None;
+    }
+    let mut poses = Vec::with_capacity(bytes.len() / 24);
+    for chunk in bytes.as_chunks::<24>().0 {
+        let x = f64::from_le_bytes(chunk[0..8].try_into().ok()?);
+        let y = f64::from_le_bytes(chunk[8..16].try_into().ok()?);
+        let radians = f64::from_le_bytes(chunk[16..24].try_into().ok()?);
+        if !x.is_finite() || !y.is_finite() || !radians.is_finite() {
+            return None;
+        }
+        poses.push((x, y, radians));
+    }
+    Some(NtValue::Pose2dArray(poses))
+}
+
+/// WPILib's own Pose2d schema reads either legacy
+/// `Pose2d{Translation2d{x:double, y:double}, Rotation2d{radians:double}}` or
+/// WPILib semicolon IDL `Translation2d translation;Rotation2d rotation`.
 pub(crate) fn schema_matches_canonical(schema: &str) -> bool {
-    schema_declares_in_order(schema, &["x:double", "y:double", "radians:double"])
+    if schema_declares_in_order(schema, &["x:double", "y:double", "radians:double"]) {
+        return true;
+    }
+    parse_wpilib_schema(schema)
+        .is_some_and(|fields| fields_match_struct_types(&fields, &["Translation2d", "Rotation2d"]))
+}
+
+pub(crate) fn schema_matches_pose3d(schema: &str) -> bool {
+    if schema_declares_in_order(
+        schema,
+        &[
+            "x:double", "y:double", "z:double", "w:double", "x:double", "y:double", "z:double",
+        ],
+    ) {
+        return true;
+    }
+    parse_wpilib_schema(schema)
+        .is_some_and(|fields| fields_match_struct_types(&fields, &["Translation3d", "Rotation3d"]))
 }
 
 pub(crate) fn schema_matches_chassis_speeds(schema: &str) -> bool {
-    schema_declares_in_order(schema, &["vx:double", "vy:double", "omega:double"])
+    if schema_declares_in_order(schema, &["vx:double", "vy:double", "omega:double"]) {
+        return true;
+    }
+    parse_wpilib_schema(schema)
+        .is_some_and(|fields| fields_match_double_names(&fields, &["vx", "vy", "omega"]))
 }
 
 pub(crate) fn schema_matches_twist2d(schema: &str) -> bool {
-    schema_declares_in_order(schema, &["dx:double", "dy:double", "dtheta:double"])
+    if schema_declares_in_order(schema, &["dx:double", "dy:double", "dtheta:double"]) {
+        return true;
+    }
+    parse_wpilib_schema(schema)
+        .is_some_and(|fields| fields_match_double_names(&fields, &["dx", "dy", "dtheta"]))
+}
+
+fn fields_match_struct_types(fields: &[WpilibField], expected: &[&str]) -> bool {
+    fields.len() == expected.len()
+        && fields.iter().zip(expected).all(|(f, want)| {
+            f.array_len.is_none()
+                && f.bit_width.is_none()
+                && matches!(&f.ty, WpilibType::Struct(name) if name == want)
+        })
+}
+
+fn fields_match_double_names(fields: &[WpilibField], expected: &[&str]) -> bool {
+    fields.len() == expected.len()
+        && fields.iter().zip(expected).all(|(f, want)| {
+            f.array_len.is_none()
+                && f.bit_width.is_none()
+                && f.ty == WpilibType::Float64
+                && f.name == *want
+        })
 }
 
 /// True when every named field appears in `schema` in the given order
@@ -134,7 +289,7 @@ fn schema_declares_in_order(schema: &str, fields: &[&str]) -> bool {
 /// and NaN payloads are rejected as corrupt.
 pub fn decode_chassis_speeds(bytes: &[u8], struct_schema: Option<&str>) -> Option<NtValue> {
     if let Some(schema) = struct_schema {
-        if !schema_declares_in_order(schema, &["vx:double", "vy:double", "omega:double"]) {
+        if !schema_matches_chassis_speeds(schema) {
             return None;
         }
     }
@@ -147,7 +302,7 @@ pub fn decode_chassis_speeds(bytes: &[u8], struct_schema: Option<&str>) -> Optio
 /// paranoia as [`decode_pose2d`].
 pub fn decode_twist2d(bytes: &[u8], struct_schema: Option<&str>) -> Option<NtValue> {
     if let Some(schema) = struct_schema {
-        if !schema_declares_in_order(schema, &["dx:double", "dy:double", "dtheta:double"]) {
+        if !schema_matches_twist2d(schema) {
             return None;
         }
     }
@@ -170,13 +325,38 @@ fn decode_3_f64(bytes: &[u8]) -> Option<(f64, f64, f64)> {
     Some((a, b, c))
 }
 
-/// Decode a WPILib `struct:SwerveModuleStates` binary payload: N modules
+/// Decode a WPILib canonical `struct:SwerveModuleState[]` /
+/// `struct:SwerveModuleVelocity[]` binary payload: N modules of 16 bytes each,
+/// little-endian **`(speed_mps: f64, angle_rad: f64)`** (speed first per
+/// WPILib struct layout). Non-empty multiple of 16 capped at 8; non-finite
+/// payloads are rejected as corrupt.
+pub fn decode_swerve_module_states_wpilib(bytes: &[u8]) -> Option<NtValue> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(16) || bytes.len() / 16 > MAX_SWERVE_MODULES
+    {
+        return None;
+    }
+    let mut states = Vec::with_capacity(bytes.len() / 16);
+    for pair in bytes.as_chunks::<16>().0 {
+        let speed_mps = f64::from_le_bytes(pair[0..8].try_into().ok()?);
+        let angle_rad = f64::from_le_bytes(pair[8..16].try_into().ok()?);
+        if !speed_mps.is_finite() || !angle_rad.is_finite() {
+            return None;
+        }
+        states.push(SwerveModuleState {
+            speed_mps,
+            angle_rad,
+        });
+    }
+    Some(NtValue::SwerveModuleStates(states))
+}
+
+/// Decode a legacy `struct:SwerveModuleStates` binary payload: N modules
 /// of 16 bytes each, little-endian `(angle: f64 radians, speed: f64 m/s)`.
 /// N is the payload length / 16 — non-zero, a multiple of 16 and capped
 /// at 8 (a real swerve drive has 4; anything else is corrupt, refused
 /// rather than guessed at). No schema gate: the payload length alone
 /// fully determines N, and WPILib's per-module schema varies by season.
-/// NaN payloads are rejected as corrupt.
+/// Non-finite payloads are rejected as corrupt.
 pub fn decode_swerve_module_states(bytes: &[u8]) -> Option<NtValue> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(16) || bytes.len() / 16 > MAX_SWERVE_MODULES
     {
@@ -184,12 +364,15 @@ pub fn decode_swerve_module_states(bytes: &[u8]) -> Option<NtValue> {
     }
     let mut states = Vec::with_capacity(bytes.len() / 16);
     for pair in bytes.as_chunks::<16>().0 {
-        let angle = f64::from_le_bytes(pair[0..8].try_into().ok()?);
-        let speed = f64::from_le_bytes(pair[8..16].try_into().ok()?);
-        if angle.is_nan() || speed.is_nan() {
+        let angle_rad = f64::from_le_bytes(pair[0..8].try_into().ok()?);
+        let speed_mps = f64::from_le_bytes(pair[8..16].try_into().ok()?);
+        if !angle_rad.is_finite() || !speed_mps.is_finite() {
             return None;
         }
-        states.push((angle, speed));
+        states.push(SwerveModuleState {
+            speed_mps,
+            angle_rad,
+        });
     }
     Some(NtValue::SwerveModuleStates(states))
 }
@@ -374,7 +557,7 @@ mod tests {
 
     #[test]
     fn swerve_module_states_decode() {
-        // Two modules: (angle, speed) pairs.
+        // Legacy format: two modules as (angle, speed) pairs.
         let mut b = Vec::new();
         for (a, s) in [(0.25f64, 2.5f64), (-1.0, 4.0)] {
             b.extend_from_slice(&a.to_le_bytes());
@@ -383,8 +566,47 @@ mod tests {
         let v = decode_swerve_module_states(&b).unwrap();
         assert_eq!(
             v,
-            NtValue::SwerveModuleStates(vec![(0.25, 2.5), (-1.0, 4.0)])
+            NtValue::SwerveModuleStates(vec![
+                SwerveModuleState {
+                    speed_mps: 2.5,
+                    angle_rad: 0.25,
+                },
+                SwerveModuleState {
+                    speed_mps: 4.0,
+                    angle_rad: -1.0,
+                },
+            ])
         );
+    }
+
+    #[test]
+    fn swerve_module_states_wpilib_decodes_speed_first() {
+        let mut b = Vec::new();
+        for (speed, angle) in [(3.5f64, 0.75f64), (-1.25, 1.5)] {
+            b.extend_from_slice(&speed.to_le_bytes());
+            b.extend_from_slice(&angle.to_le_bytes());
+        }
+        let v = decode_swerve_module_states_wpilib(&b).unwrap();
+        assert_eq!(
+            v,
+            NtValue::SwerveModuleStates(vec![
+                SwerveModuleState {
+                    speed_mps: 3.5,
+                    angle_rad: 0.75,
+                },
+                SwerveModuleState {
+                    speed_mps: -1.25,
+                    angle_rad: 1.5,
+                },
+            ])
+        );
+        // Rejects empty, bad size, over 8 modules, NaN, and Inf.
+        assert!(decode_swerve_module_states_wpilib(&[]).is_none());
+        assert!(decode_swerve_module_states_wpilib(&[0u8; 24]).is_none());
+        assert!(decode_swerve_module_states_wpilib(&[0u8; 9 * 16]).is_none());
+        let mut inf_buf = vec![0u8; 16];
+        inf_buf[0..8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        assert!(decode_swerve_module_states_wpilib(&inf_buf).is_none());
     }
 
     #[test]
@@ -401,5 +623,79 @@ mod tests {
         assert!(decode_swerve_module_states(&b).is_none());
         // Exactly 8 modules (128 bytes) is the accepted maximum.
         assert!(decode_swerve_module_states(&[0u8; 8 * 16]).is_some());
+    }
+
+    #[test]
+    fn pose3d_decodes_classifies_and_rejects_bad_payloads() {
+        // 90 deg yaw about Z: q = (cos(pi/4), 0, 0, sin(pi/4)).
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let mut b = Vec::new();
+        for v in [2.0f64, 3.0, 0.5, s, 0.0, 0.0, s] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let val = decode_pose3d(&b, Some("Translation3d translation;Rotation3d rotation"))
+            .expect("decode pose3d");
+        let p = classify("odometry/pose3d", Some("struct:Pose3d"), &val).expect("classify");
+        assert_eq!(p.x, 2.0);
+        assert_eq!(p.y, 3.0);
+        assert!((p.radians - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert_eq!(p.source, PoseSource::Pose3dStruct);
+
+        // Wrong schema, wrong length, NaN, and Inf are all rejected.
+        assert!(decode_pose3d(&b, Some("Translation2d translation;Rotation2d rotation")).is_none());
+        assert!(decode_pose3d(&b[..55], None).is_none());
+        let mut extra = b.clone();
+        extra.push(0);
+        assert!(decode_pose3d(&extra, None).is_none());
+        let mut bad = b.clone();
+        bad[24..32].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(decode_pose3d(&bad, None).is_none());
+        bad[24..32].copy_from_slice(&f64::NEG_INFINITY.to_le_bytes());
+        assert!(decode_pose3d(&bad, None).is_none());
+    }
+
+    #[test]
+    fn pose2d_array_decodes_empty_and_multi_pose() {
+        let empty = decode_pose2d_array(&[]).expect("empty array valid");
+        assert_eq!(empty, NtValue::Pose2dArray(Vec::new()));
+        assert!(classify("path/poses", Some("struct:Pose2d[]"), &empty).is_none());
+
+        let mut b = pack3(1.0, 2.0, 0.5);
+        b.extend_from_slice(&pack3(3.0, 4.0, -0.5));
+        let val = decode_pose2d_array(&b).expect("two poses");
+        assert_eq!(
+            val,
+            NtValue::Pose2dArray(vec![(1.0, 2.0, 0.5), (3.0, 4.0, -0.5)])
+        );
+        let p = classify("path/poses", Some("struct:Pose2d[]"), &val).expect("classify");
+        assert_eq!(p.x, 1.0);
+        assert_eq!(p.y, 2.0);
+        assert_eq!(p.radians, 0.5);
+        assert_eq!(p.source, PoseSource::Pose2dArray);
+
+        // Non-multiple of 24, over cap, or non-finite rejected.
+        assert!(decode_pose2d_array(&[0u8; 25]).is_none());
+        assert!(decode_pose2d_array(&vec![0u8; (MAX_POSE2D_ARRAY + 1) * 24]).is_none());
+        assert!(decode_pose2d_array(&pack3(1.0, f64::NAN, 0.0)).is_none());
+        assert!(decode_pose2d_array(&pack3(1.0, f64::INFINITY, 0.0)).is_none());
+    }
+
+    #[test]
+    fn schema_matchers_accept_wpilib_semicolon_idl() {
+        assert!(schema_matches_canonical(
+            "Translation2d translation;Rotation2d rotation"
+        ));
+        assert!(schema_matches_pose3d(
+            "Translation3d translation;Rotation3d rotation"
+        ));
+        assert!(schema_matches_chassis_speeds(
+            "double vx;double vy;double omega"
+        ));
+        assert!(schema_matches_twist2d("double dx;double dy;double dtheta"));
+        assert!(!schema_matches_canonical("double x;double y"));
+        assert!(!schema_matches_chassis_speeds(
+            "double vx;double vy;double dtheta"
+        ));
+        assert!(!schema_matches_twist2d("double dx;double dy;double omega"));
     }
 }

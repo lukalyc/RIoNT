@@ -1137,7 +1137,31 @@ fn handle_text(
                 let raw = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let name = raw.strip_prefix('/').unwrap_or(raw).to_string();
                 let update = params.get("update");
+                let struct_schema = update
+                    .and_then(|u| u.get("structSchema"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
                 debug_msg!(debug_log, "properties name={}", name);
+                if let Some(new_schema) = struct_schema.as_ref() {
+                    let schema_changed = match topic_sig.get_mut(&name) {
+                        Some((_ty, prev_schema)) => {
+                            let changed = prev_schema.as_deref() != Some(new_schema.as_str());
+                            if changed {
+                                *prev_schema = Some(new_schema.clone());
+                            }
+                            changed
+                        }
+                        None => {
+                            topic_sig
+                                .insert(name.clone(), (String::new(), Some(new_schema.clone())));
+                            true
+                        }
+                    };
+                    if schema_changed {
+                        overflow_latest.remove(&name);
+                        buf_values.retain(|(n, _, _)| n != &name);
+                    }
+                }
                 updates
                     .send(NtUpdate::TopicMeta {
                         name,
@@ -1150,10 +1174,7 @@ fn handle_text(
                             .and_then(|u| u.get("retained"))
                             .and_then(|v| v.as_bool()),
                         type_str: None,
-                        struct_schema: update
-                            .and_then(|u| u.get("structSchema"))
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
+                        struct_schema,
                     })
                     .ok();
             }
@@ -1651,6 +1672,34 @@ fn to_msgpack(v: &NtValue) -> (&'static str, u64, Mv) {
             b.extend_from_slice(&radians.to_le_bytes());
             ("struct:Pose2d", DT_BINARY, Mv::Binary(b))
         }
+        NtValue::Pose3d {
+            x,
+            y,
+            z,
+            qw,
+            qx,
+            qy,
+            qz,
+        } => {
+            let mut b = Vec::with_capacity(56);
+            b.extend_from_slice(&x.to_le_bytes());
+            b.extend_from_slice(&y.to_le_bytes());
+            b.extend_from_slice(&z.to_le_bytes());
+            b.extend_from_slice(&qw.to_le_bytes());
+            b.extend_from_slice(&qx.to_le_bytes());
+            b.extend_from_slice(&qy.to_le_bytes());
+            b.extend_from_slice(&qz.to_le_bytes());
+            ("struct:Pose3d", DT_BINARY, Mv::Binary(b))
+        }
+        NtValue::Pose2dArray(poses) => {
+            let mut b = Vec::with_capacity(poses.len() * 24);
+            for (x, y, radians) in poses {
+                b.extend_from_slice(&x.to_le_bytes());
+                b.extend_from_slice(&y.to_le_bytes());
+                b.extend_from_slice(&radians.to_le_bytes());
+            }
+            ("struct:Pose2d[]", DT_BINARY, Mv::Binary(b))
+        }
         NtValue::ChassisSpeeds { vx, vy, omega } => {
             let mut b = Vec::with_capacity(24);
             b.extend_from_slice(&vx.to_le_bytes());
@@ -1667,11 +1716,11 @@ fn to_msgpack(v: &NtValue) -> (&'static str, u64, Mv) {
         }
         NtValue::SwerveModuleStates(states) => {
             let mut b = Vec::with_capacity(states.len() * 16);
-            for (angle, speed) in states {
-                b.extend_from_slice(&angle.to_le_bytes());
-                b.extend_from_slice(&speed.to_le_bytes());
+            for st in states {
+                b.extend_from_slice(&st.speed_mps.to_le_bytes());
+                b.extend_from_slice(&st.angle_rad.to_le_bytes());
             }
-            ("struct:SwerveModuleStates", DT_BINARY, Mv::Binary(b))
+            ("struct:SwerveModuleState[]", DT_BINARY, Mv::Binary(b))
         }
     }
 }
@@ -2623,5 +2672,103 @@ mod tests {
                 && p.value == NtValue::Str("auto".into())
         }));
         assert!(!pending.iter().any(|p| p.pubuid == 2));
+    }
+
+    #[test]
+    fn properties_struct_schema_change_purges_buffered_values() {
+        let (tx, _rx) = channel();
+        let mut topic_by_id = HashMap::new();
+        let mut topic_sig = HashMap::new();
+        let mut overflow_latest = HashMap::new();
+        let mut buf_values = Vec::new();
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/SmartDashboard/Pose","id":1,"type":"struct:Pose2d","properties":{"structSchema":"double x;"}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        overflow_latest.insert("SmartDashboard/Pose".into(), (NtValue::Raw(vec![1]), 10));
+        overflow_latest.insert("SmartDashboard/Keep".into(), (NtValue::Boolean(true), 10));
+        buf_values.push(("SmartDashboard/Pose".into(), NtValue::Raw(vec![2]), 20));
+
+        // Identical schema via properties preserves buffered values.
+        handle_text(
+            r#"[{"method":"properties","params":{"name":"/SmartDashboard/Pose","update":{"structSchema":"double x;"}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(overflow_latest.contains_key("SmartDashboard/Pose"));
+        assert!(buf_values
+            .iter()
+            .any(|(n, _, _)| n == "SmartDashboard/Pose"));
+
+        // Changed schema via properties updates topic_sig (preserving type) and purges buffers.
+        handle_text(
+            r#"[{"method":"properties","params":{"name":"/SmartDashboard/Pose","update":{"structSchema":"float x;"}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(
+            topic_sig.get("SmartDashboard/Pose"),
+            Some(&("struct:Pose2d".to_string(), Some("float x;".to_string())))
+        );
+        assert!(!overflow_latest.contains_key("SmartDashboard/Pose"));
+        assert!(buf_values
+            .iter()
+            .all(|(n, _, _)| n != "SmartDashboard/Pose"));
+        assert!(overflow_latest.contains_key("SmartDashboard/Keep"));
+    }
+
+    #[test]
+    fn to_msgpack_packs_pose3d_pose2d_array_and_wpilib_swerve() {
+        let (ty, dt, mv) = to_msgpack(&NtValue::Pose3d {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            qw: 1.0,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+        });
+        assert_eq!(ty, "struct:Pose3d");
+        assert_eq!(dt, DT_BINARY);
+        assert_eq!(mv.as_slice().map(|b| b.len()), Some(56));
+
+        let (ty, dt, mv) = to_msgpack(&NtValue::Pose2dArray(vec![(1.0, 2.0, 0.5)]));
+        assert_eq!(ty, "struct:Pose2d[]");
+        assert_eq!(dt, DT_BINARY);
+        assert_eq!(mv.as_slice().map(|b| b.len()), Some(24));
+
+        let (ty, dt, mv) = to_msgpack(&NtValue::SwerveModuleStates(vec![
+            riont_store::pose::SwerveModuleState {
+                speed_mps: 3.5,
+                angle_rad: 0.75,
+            },
+        ]));
+        assert_eq!(ty, "struct:SwerveModuleState[]");
+        assert_eq!(dt, DT_BINARY);
+        let bytes = mv.as_slice().expect("binary payload");
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(f64::from_le_bytes(bytes[0..8].try_into().unwrap()), 3.5);
+        assert_eq!(f64::from_le_bytes(bytes[8..16].try_into().unwrap()), 0.75);
     }
 }

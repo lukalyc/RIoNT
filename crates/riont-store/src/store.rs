@@ -20,12 +20,16 @@ pub enum NtType {
     Raw,
     /// Decoded WPILib `struct:Pose2d` (see pose::decode_pose2d).
     Pose2d,
+    /// Decoded WPILib `struct:Pose3d` (see pose::decode_pose3d).
+    Pose3d,
+    /// Decoded WPILib `struct:Pose2d[]` (see pose::decode_pose2d_array).
+    Pose2dArray,
     /// Decoded WPILib `struct:ChassisSpeeds` (see pose::decode_chassis_speeds).
     ChassisSpeeds,
     /// Decoded WPILib `struct:Twist2d` (see pose::decode_twist2d).
     Twist2d,
-    /// Decoded WPILib `struct:SwerveModuleStates`
-    /// (see pose::decode_swerve_module_states).
+    /// Decoded WPILib `struct:SwerveModuleStates` / `struct:SwerveModuleState[]`
+    /// (see pose::decode_swerve_module_states*).
     SwerveModuleStates,
     Unknown,
 }
@@ -44,9 +48,16 @@ impl NtType {
             "json" => NtType::Json,
             "raw" | "msgpack" => NtType::Raw,
             "struct:Pose2d" | "pose2d" => NtType::Pose2d,
-            "struct:ChassisSpeeds" | "chassis_speeds" => NtType::ChassisSpeeds,
+            "struct:Pose3d" | "pose3d" => NtType::Pose3d,
+            "struct:Pose2d[]" | "pose2d[]" => NtType::Pose2dArray,
+            "struct:ChassisSpeeds" | "struct:ChassisVelocities" | "chassis_speeds" => {
+                NtType::ChassisSpeeds
+            }
             "struct:Twist2d" | "twist2d" => NtType::Twist2d,
-            "struct:SwerveModuleStates" | "swerve_modules" => NtType::SwerveModuleStates,
+            "struct:SwerveModuleStates"
+            | "struct:SwerveModuleState[]"
+            | "struct:SwerveModuleVelocity[]"
+            | "swerve_modules" => NtType::SwerveModuleStates,
             _ => NtType::Unknown,
         }
     }
@@ -64,6 +75,8 @@ impl NtType {
             NtType::Json => "json",
             NtType::Raw => "raw",
             NtType::Pose2d => "pose2d",
+            NtType::Pose3d => "pose3d",
+            NtType::Pose2dArray => "pose2d[]",
             NtType::ChassisSpeeds => "chassis_speeds",
             NtType::Twist2d => "twist2d",
             NtType::SwerveModuleStates => "swerve_modules",
@@ -99,6 +112,18 @@ pub enum NtValue {
         y: f64,
         radians: f64,
     },
+    /// Decoded WPILib Pose3d: meters + quaternion `(w, x, y, z)`.
+    Pose3d {
+        x: f64,
+        y: f64,
+        z: f64,
+        qw: f64,
+        qx: f64,
+        qy: f64,
+        qz: f64,
+    },
+    /// Decoded WPILib Pose2d[]: `(x, y, radians)` per pose.
+    Pose2dArray(Vec<(f64, f64, f64)>),
     /// Decoded WPILib ChassisSpeeds: m/s body-frame velocities + rad/s.
     ChassisSpeeds {
         vx: f64,
@@ -111,9 +136,10 @@ pub enum NtValue {
         dy: f64,
         dtheta: f64,
     },
-    /// Decoded WPILib SwerveModuleStates: (angle_radians, speed_mps) per
-    /// module, in WPILib module order (FL, FR, RL, RR), capped at 8.
-    SwerveModuleStates(Vec<(f64, f64)>),
+    /// Decoded WPILib SwerveModuleStates / SwerveModuleState[]:
+    /// speed (m/s) + angle (radians) per module, in WPILib module order
+    /// (FL, FR, RL, RR), capped at 8.
+    SwerveModuleStates(Vec<crate::pose::SwerveModuleState>),
 }
 
 impl NtValue {
@@ -130,6 +156,8 @@ impl NtValue {
             NtValue::Json(_) => NtType::Json,
             NtValue::Raw(_) => NtType::Raw,
             NtValue::Pose2d { .. } => NtType::Pose2d,
+            NtValue::Pose3d { .. } => NtType::Pose3d,
+            NtValue::Pose2dArray(_) => NtType::Pose2dArray,
             NtValue::ChassisSpeeds { .. } => NtType::ChassisSpeeds,
             NtValue::Twist2d { .. } => NtType::Twist2d,
             NtValue::SwerveModuleStates(_) => NtType::SwerveModuleStates,
@@ -234,6 +262,35 @@ impl NtValue {
                 y,
                 radians.to_degrees()
             ),
+            NtValue::Pose3d {
+                x,
+                y,
+                z,
+                qw,
+                qx,
+                qy,
+                qz,
+            } => {
+                let yaw_deg = crate::pose::quaternion_to_yaw(*qw, *qx, *qy, *qz).to_degrees();
+                format!("({x:.2} m, {y:.2} m, z {z:.2} m, {yaw_deg:.1}\u{00b0})")
+            }
+            NtValue::Pose2dArray(poses) => match poses.as_slice() {
+                [] => "[]".into(),
+                [(x, y, r)] => {
+                    format!("[({x:.2} m, {y:.2} m, {:.1}\u{00b0})]", r.to_degrees())
+                }
+                [(x0, y0, r0), (x1, y1, r1)] => format!(
+                    "[({x0:.2} m, {y0:.2} m, {:.1}\u{00b0}), ({x1:.2} m, {y1:.2} m, {:.1}\u{00b0})]",
+                    r0.to_degrees(),
+                    r1.to_degrees()
+                ),
+                [(x0, y0, r0), (x1, y1, r1), ..] => format!(
+                    "[({x0:.2} m, {y0:.2} m, {:.1}\u{00b0}), ({x1:.2} m, {y1:.2} m, {:.1}\u{00b0}), \u{2026} {} poses]",
+                    r0.to_degrees(),
+                    r1.to_degrees(),
+                    poses.len()
+                ),
+            },
             NtValue::ChassisSpeeds { vx, vy, omega } => format!(
                 "vx {:.2} m/s  vy {:.2} m/s  \u{03c9} {:.2} rad/s",
                 vx, vy, omega
@@ -245,11 +302,11 @@ impl NtValue {
             NtValue::SwerveModuleStates(states) => {
                 let mut out = String::with_capacity(states.len() * 18 + 2);
                 out.push('[');
-                for (i, (a, s)) in states.iter().enumerate() {
+                for (i, st) in states.iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    let _ = write!(out, "{:.2}rad {:.2}m/s", a, s);
+                    let _ = write!(out, "{:.2}rad {:.2}m/s", st.angle_rad, st.speed_mps);
                 }
                 out.push(']');
                 out
@@ -383,7 +440,10 @@ impl TopicData {
             (Some(t @ "struct:Pose2d"), Some(s)) => {
                 Some((schema_sig(t, s), crate::pose::schema_matches_canonical(s)))
             }
-            (Some(t @ "struct:ChassisSpeeds"), Some(s)) => Some((
+            (Some(t @ "struct:Pose3d"), Some(s)) => {
+                Some((schema_sig(t, s), crate::pose::schema_matches_pose3d(s)))
+            }
+            (Some(t @ ("struct:ChassisSpeeds" | "struct:ChassisVelocities")), Some(s)) => Some((
                 schema_sig(t, s),
                 crate::pose::schema_matches_chassis_speeds(s),
             )),
@@ -407,7 +467,10 @@ impl TopicData {
         }
         match type_str {
             "struct:Pose2d" => crate::pose::schema_matches_canonical(s),
-            "struct:ChassisSpeeds" => crate::pose::schema_matches_chassis_speeds(s),
+            "struct:Pose3d" => crate::pose::schema_matches_pose3d(s),
+            "struct:ChassisSpeeds" | "struct:ChassisVelocities" => {
+                crate::pose::schema_matches_chassis_speeds(s)
+            }
             "struct:Twist2d" => crate::pose::schema_matches_twist2d(s),
             _ => true,
         }
@@ -423,16 +486,25 @@ impl TopicData {
             (NtValue::Raw(bytes), Some("struct:Pose2d")) if self.schema_ok_for("struct:Pose2d") => {
                 crate::pose::decode_pose2d(bytes, None)
             }
-            (NtValue::Raw(bytes), Some("struct:ChassisSpeeds"))
-                if self.schema_ok_for("struct:ChassisSpeeds") =>
-            {
-                crate::pose::decode_chassis_speeds(bytes, None)
+            (NtValue::Raw(bytes), Some("struct:Pose3d")) if self.schema_ok_for("struct:Pose3d") => {
+                crate::pose::decode_pose3d(bytes, None)
             }
+            (NtValue::Raw(bytes), Some("struct:Pose2d[]")) => {
+                crate::pose::decode_pose2d_array(bytes)
+            }
+            (
+                NtValue::Raw(bytes),
+                Some(t @ ("struct:ChassisSpeeds" | "struct:ChassisVelocities")),
+            ) if self.schema_ok_for(t) => crate::pose::decode_chassis_speeds(bytes, None),
             (NtValue::Raw(bytes), Some("struct:Twist2d"))
                 if self.schema_ok_for("struct:Twist2d") =>
             {
                 crate::pose::decode_twist2d(bytes, None)
             }
+            (
+                NtValue::Raw(bytes),
+                Some("struct:SwerveModuleState[]" | "struct:SwerveModuleVelocity[]"),
+            ) => crate::pose::decode_swerve_module_states_wpilib(bytes),
             (NtValue::Raw(bytes), Some("struct:SwerveModuleStates")) => {
                 crate::pose::decode_swerve_module_states(bytes)
             }
@@ -480,29 +552,53 @@ impl TopicData {
         // classified value marks the topic as a pose source for good — see
         // pose_sticky.
         let mut became_pose = false;
+        if self.type_str.as_deref() == Some("struct:Pose2d[]")
+            && matches!(self.current, Some(NtValue::Pose2dArray(_)))
+            && !self.pose_sticky
+        {
+            self.pose_sticky = true;
+            became_pose = true;
+        }
         if let Some(p) = pose_reading {
-            if !self.pose_sticky {
-                self.pose_sticky = true;
+            if self.record_pose(p, server_ts) {
                 became_pose = true;
-            }
-            if let Some((_, _, last_ts)) = self.pose_trail.back() {
-                if server_ts.saturating_add(CLOCK_REBOOT_BACKWARD_US) < *last_ts {
-                    self.pose_trail.clear();
-                }
-            }
-            self.pose_trail.push_back((p.x, p.y, server_ts));
-            while self.pose_trail.len() > POSE_TRAIL_CAP {
-                self.pose_trail.pop_front();
-            }
-            while self
-                .pose_trail
-                .front()
-                .is_some_and(|(_, _, ts)| ts.saturating_add(POSE_TRAIL_WINDOW_US) <= server_ts)
-            {
-                self.pose_trail.pop_front();
             }
         }
         became_pose
+    }
+
+    fn record_pose(&mut self, p: crate::pose::PoseReading, server_ts: u64) -> bool {
+        let mut became_pose = false;
+        if !self.pose_sticky {
+            self.pose_sticky = true;
+            became_pose = true;
+        }
+        if let Some((_, _, last_ts)) = self.pose_trail.back() {
+            if server_ts.saturating_add(CLOCK_REBOOT_BACKWARD_US) < *last_ts {
+                self.pose_trail.clear();
+            }
+        }
+        self.pose_trail.push_back((p.x, p.y, server_ts));
+        while self.pose_trail.len() > POSE_TRAIL_CAP {
+            self.pose_trail.pop_front();
+        }
+        while self
+            .pose_trail
+            .front()
+            .is_some_and(|(_, _, ts)| ts.saturating_add(POSE_TRAIL_WINDOW_US) <= server_ts)
+        {
+            self.pose_trail.pop_front();
+        }
+        became_pose
+    }
+
+    /// Retroactively mark a `Field2d` `<prefix>/Robot` topic as sticky and
+    /// record its current pose reading when `<prefix>/.type == "Field2d"`.
+    pub(crate) fn mark_pose_from_field2d(&mut self, server_ts: u64, _now: Instant) -> bool {
+        let Some(p) = self.current.as_ref().and_then(field2d_pose_from_value) else {
+            return false;
+        };
+        self.record_pose(p, server_ts)
     }
 
     /// Pose trail for field rendering (may be empty).
@@ -683,19 +779,50 @@ fn schema_sig(type_str: &str, schema: &str) -> u64 {
     h
 }
 
+fn field2d_pose_from_value(v: &NtValue) -> Option<crate::pose::PoseReading> {
+    if let NtValue::DoubleArray(a) = v {
+        if a.len() >= 3 && a.iter().all(|x| x.is_finite()) {
+            return Some(crate::pose::PoseReading {
+                x: a[0],
+                y: a[1],
+                radians: a[2].to_radians(),
+                source: crate::pose::PoseSource::Field2d,
+            });
+        }
+    }
+    None
+}
+
 /// Full topic store owned by the UI side; mutated from client updates.
 ///
 /// Backed by `BTreeMap` so topic names are always sorted and glob prefix
 /// scans run in `O(log T + K)` via `range`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Store {
     pub topics: BTreeMap<String, TopicData>,
     /// Candidate topic names that have held `NtValue::SwerveModuleStates`.
     /// Enables `O(1)` lookup in `single_swerve_states` while still validating
     /// against `self.topics` in case a caller removes from `topics` directly.
     swerve_candidates: BTreeSet<String>,
-    /// Monotonic counter incremented on topic-set or pose-source transitions.
+    /// Prefixes whose `<prefix>/.type` topic currently equals `"Field2d"`.
+    field2d_prefixes: BTreeSet<String>,
+    /// WPILib semicolon-delimited struct schemas (pre-seeded with built-ins
+    /// and updated dynamically from `/.schema/struct:<Name>` topics).
+    pub schemas: BTreeMap<String, Vec<crate::schema::WpilibField>>,
+    /// Monotonic counter incremented on topic-set, schema, or pose-source transitions.
     pub topology_gen: u64,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Store {
+            topics: BTreeMap::new(),
+            swerve_candidates: BTreeSet::new(),
+            field2d_prefixes: BTreeSet::new(),
+            schemas: crate::schema::builtin_wpilib_schemas(),
+            topology_gen: 0,
+        }
+    }
 }
 
 impl Store {
@@ -726,7 +853,7 @@ impl Store {
             self.topics
                 .insert(name.to_string(), TopicData::new(name.to_string()));
         }
-        let became_pose = {
+        let mut became_pose = {
             let td = self.topics.get_mut(name).expect("just inserted");
             let became = td.apply(v, server_ts, now);
             if matches!(td.current, Some(NtValue::SwerveModuleStates(_))) {
@@ -738,7 +865,55 @@ impl Store {
             }
             became
         };
-        if is_new || became_pose {
+        let mut meta_changed = false;
+        if let Some(struct_name) = name
+            .strip_prefix('/')
+            .unwrap_or(name)
+            .strip_prefix(".schema/struct:")
+        {
+            if !struct_name.is_empty() {
+                let text = match self.topics.get(name).and_then(|t| t.current.as_ref()) {
+                    Some(NtValue::Raw(b)) => std::str::from_utf8(b).ok(),
+                    Some(NtValue::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                if let Some(fields) = text.and_then(crate::schema::parse_wpilib_schema) {
+                    if self.schemas.get(struct_name) != Some(&fields) {
+                        self.schemas.insert(struct_name.to_string(), fields);
+                        meta_changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(prefix) = name.strip_suffix("/.type") {
+            let is_field2d = matches!(
+                self.topics.get(name).and_then(|t| t.current.as_ref()),
+                Some(NtValue::Str(s)) if s == "Field2d"
+            );
+            if is_field2d {
+                if self.field2d_prefixes.insert(prefix.to_string()) {
+                    meta_changed = true;
+                }
+                let robot_topic = format!("{prefix}/Robot");
+                if let Some(robot_td) = self.topics.get_mut(&robot_topic) {
+                    let ts = robot_td.last_server_ts.unwrap_or(server_ts);
+                    if robot_td.mark_pose_from_field2d(ts, now) {
+                        became_pose = true;
+                    }
+                }
+            } else if self.field2d_prefixes.remove(prefix) {
+                meta_changed = true;
+            }
+        } else if let Some(prefix) = name.strip_suffix("/Robot") {
+            if self.field2d_prefixes.contains(prefix) {
+                if let Some(td) = self.topics.get_mut(name) {
+                    if td.mark_pose_from_field2d(server_ts, now) {
+                        became_pose = true;
+                    }
+                }
+            }
+        }
+        if is_new || became_pose || meta_changed {
             self.topology_gen = self.topology_gen.wrapping_add(1);
         }
         (is_new, became_pose)
@@ -747,6 +922,9 @@ impl Store {
     /// Remove a topic and clean up secondary indices.
     pub fn remove_topic(&mut self, name: &str) -> Option<TopicData> {
         self.swerve_candidates.remove(name);
+        if let Some(prefix) = name.strip_suffix("/.type") {
+            self.field2d_prefixes.remove(prefix);
+        }
         let removed = self.topics.remove(name);
         if removed.is_some() {
             self.topology_gen = self.topology_gen.wrapping_add(1);
@@ -754,17 +932,34 @@ impl Store {
         removed
     }
 
-    /// Clear all topics and secondary indices.
+    /// Clear all topics and secondary indices, resetting schemas to built-ins.
     pub fn clear(&mut self) {
         self.topics.clear();
         self.swerve_candidates.clear();
+        self.field2d_prefixes.clear();
+        self.schemas = crate::schema::builtin_wpilib_schemas();
         self.topology_gen = self.topology_gen.wrapping_add(1);
+    }
+
+    /// Return a conservative `Field2d` robot pose when `topic` is
+    /// `<prefix>/Robot`, `<prefix>/.type` equals `"Field2d"`, and its value
+    /// is a finite `DoubleArray` with at least 3 elements `[x, y, deg]`.
+    pub fn field2d_pose(&self, topic: &str) -> Option<crate::pose::PoseReading> {
+        let prefix = topic.strip_suffix("/Robot")?;
+        if !self.field2d_prefixes.contains(prefix) {
+            return None;
+        }
+        self.topics
+            .get(topic)?
+            .current
+            .as_ref()
+            .and_then(field2d_pose_from_value)
     }
 
     /// Returns the decoded `SwerveModuleStates` slice when **exact** one live
     /// topic in the store currently holds one; `None` when zero or multiple.
-    pub fn single_swerve_states(&self) -> Option<&[(f64, f64)]> {
-        let mut found: Option<&[(f64, f64)]> = None;
+    pub fn single_swerve_states(&self) -> Option<&[crate::pose::SwerveModuleState]> {
+        let mut found: Option<&[crate::pose::SwerveModuleState]> = None;
         let mut count = 0usize;
         for name in &self.swerve_candidates {
             if let Some(NtValue::SwerveModuleStates(states)) =
@@ -880,10 +1075,22 @@ mod tests {
         assert_eq!(
             td.current,
             Some(NtValue::SwerveModuleStates(vec![
-                (0.1, 2.0),
-                (0.2, 2.0),
-                (0.3, 2.0),
-                (0.4, 2.0)
+                crate::pose::SwerveModuleState {
+                    speed_mps: 2.0,
+                    angle_rad: 0.1,
+                },
+                crate::pose::SwerveModuleState {
+                    speed_mps: 2.0,
+                    angle_rad: 0.2,
+                },
+                crate::pose::SwerveModuleState {
+                    speed_mps: 2.0,
+                    angle_rad: 0.3,
+                },
+                crate::pose::SwerveModuleState {
+                    speed_mps: 2.0,
+                    angle_rad: 0.4,
+                },
             ]))
         );
     }
@@ -1078,23 +1285,31 @@ mod tests {
         assert_eq!(names, vec!["Swerve/FrontLeft/Vel", "Swerve/FrontRight/Vel"]);
 
         assert_eq!(store.single_swerve_states(), None);
+        let s_a = crate::pose::SwerveModuleState {
+            speed_mps: 1.0,
+            angle_rad: 0.1,
+        };
+        let s_b = crate::pose::SwerveModuleState {
+            speed_mps: 2.0,
+            angle_rad: 0.2,
+        };
         store.apply_value(
             "Swerve/StatesA",
-            NtValue::SwerveModuleStates(vec![(0.1, 1.0)]),
+            NtValue::SwerveModuleStates(vec![s_a]),
             4,
             now,
         );
-        assert_eq!(store.single_swerve_states(), Some([(0.1, 1.0)].as_slice()));
+        assert_eq!(store.single_swerve_states(), Some([s_a].as_slice()));
         store.apply_value(
             "Swerve/StatesB",
-            NtValue::SwerveModuleStates(vec![(0.2, 2.0)]),
+            NtValue::SwerveModuleStates(vec![s_b]),
             5,
             now,
         );
         assert_eq!(store.single_swerve_states(), None);
         // Direct removal from `store.topics` (as tests do) stays accurate.
         store.topics.remove("Swerve/StatesB");
-        assert_eq!(store.single_swerve_states(), Some([(0.1, 1.0)].as_slice()));
+        assert_eq!(store.single_swerve_states(), Some([s_a].as_slice()));
     }
 
     #[test]
@@ -1122,5 +1337,174 @@ mod tests {
         );
         assert_eq!(td.pose_trail().len(), 1);
         assert_eq!(td.pose_trail()[0].0, 3.0);
+    }
+
+    #[test]
+    fn store_dispatches_pose3d_pose2d_array_chassis_velocities_and_wpilib_swerve() {
+        let now = Instant::now();
+
+        // Pose3d
+        let mut td = TopicData::new("Odometry/Pose3d".into());
+        td.set_type_str(Some("struct:Pose3d".into()));
+        let mut b = Vec::new();
+        for v in [1.0f64, 2.0, 0.5, 1.0, 0.0, 0.0, 0.0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        assert!(td.apply(NtValue::Raw(b), 100, now));
+        assert!(td.is_pose_source());
+        assert_eq!(td.data_type, NtType::Pose3d);
+
+        // Pose2d[] empty payload is still sticky without pushing a trail point.
+        let mut arr = TopicData::new("Path/Poses".into());
+        arr.set_type_str(Some("struct:Pose2d[]".into()));
+        assert!(arr.apply(NtValue::Raw(Vec::new()), 200, now));
+        assert!(arr.is_pose_source());
+        assert!(arr.pose_trail().is_empty());
+        assert_eq!(arr.current, Some(NtValue::Pose2dArray(Vec::new())));
+        assert_eq!(arr.data_type, NtType::Pose2dArray);
+
+        // ChassisVelocities dispatches through ChassisSpeeds decoder.
+        let mut vel = TopicData::new("Drive/ChassisVelocities".into());
+        vel.set_type_str(Some("struct:ChassisVelocities".into()));
+        let mut vb = Vec::new();
+        for v in [2.0f64, -1.0, 0.25] {
+            vb.extend_from_slice(&v.to_le_bytes());
+        }
+        vel.apply(NtValue::Raw(vb), 300, now);
+        assert_eq!(
+            vel.current,
+            Some(NtValue::ChassisSpeeds {
+                vx: 2.0,
+                vy: -1.0,
+                omega: 0.25,
+            })
+        );
+
+        // SwerveModuleState[] uses canonical (speed, angle) order.
+        let mut sw = TopicData::new("Swerve/States".into());
+        sw.set_type_str(Some("struct:SwerveModuleState[]".into()));
+        let mut sb = Vec::new();
+        sb.extend_from_slice(&3.5f64.to_le_bytes());
+        sb.extend_from_slice(&0.5f64.to_le_bytes());
+        sw.apply(NtValue::Raw(sb), 400, now);
+        assert_eq!(
+            sw.current,
+            Some(NtValue::SwerveModuleStates(vec![
+                crate::pose::SwerveModuleState {
+                    speed_mps: 3.5,
+                    angle_rad: 0.5,
+                }
+            ]))
+        );
+    }
+
+    #[test]
+    fn store_ingests_schema_topics_and_resets_on_clear() {
+        let now = Instant::now();
+        let mut store = Store::new();
+        assert!(store.schemas.contains_key("Pose2d"));
+        assert!(store.schemas.contains_key("SwerveModuleState"));
+
+        let gen0 = store.topology_gen;
+        store.apply_value(
+            ".schema/struct:Custom",
+            NtValue::Raw(b"double a;int32 b".to_vec()),
+            1,
+            now,
+        );
+        assert!(store.schemas.contains_key("Custom"));
+        assert!(store.topology_gen > gen0);
+
+        store.apply_value(
+            "/.schema/struct:CustomStr",
+            NtValue::Str("bool ok".into()),
+            2,
+            now,
+        );
+        assert!(store.schemas.contains_key("CustomStr"));
+
+        store.clear();
+        assert!(!store.schemas.contains_key("Custom"));
+        assert!(store.schemas.contains_key("Pose2d"));
+    }
+
+    #[test]
+    fn field2d_gates_on_type_in_both_arrival_orders_and_rejects_bare_double3() {
+        let now = Instant::now();
+        let mut store = Store::new();
+
+        // Bare double[3] without Field2d .type is NOT a pose.
+        store.apply_value(
+            "SmartDashboard/Bare/Robot",
+            NtValue::DoubleArray(vec![1.0, 2.0, 90.0]),
+            10,
+            now,
+        );
+        assert_eq!(store.field2d_pose("SmartDashboard/Bare/Robot"), None);
+        assert!(!store.topics["SmartDashboard/Bare/Robot"].is_pose_source());
+
+        // Order 1: .type arrives before Robot.
+        store.apply_value(
+            "SmartDashboard/Field1/.type",
+            NtValue::Str("Field2d".into()),
+            20,
+            now,
+        );
+        let (_, became) = store.apply_value(
+            "SmartDashboard/Field1/Robot",
+            NtValue::DoubleArray(vec![3.0, 4.0, 90.0]),
+            21,
+            now,
+        );
+        assert!(became);
+        let p = store
+            .field2d_pose("SmartDashboard/Field1/Robot")
+            .expect("field1 pose");
+        assert_eq!(p.x, 3.0);
+        assert_eq!(p.y, 4.0);
+        assert!((p.radians - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert_eq!(p.source, crate::pose::PoseSource::Field2d);
+        assert!(store.topics["SmartDashboard/Field1/Robot"].is_pose_source());
+
+        // Order 2: Robot arrives before .type (retroactive marking).
+        store.apply_value(
+            "SmartDashboard/Field2/Robot",
+            NtValue::DoubleArray(vec![5.0, 6.0, 180.0]),
+            30,
+            now,
+        );
+        assert_eq!(store.field2d_pose("SmartDashboard/Field2/Robot"), None);
+        assert!(!store.topics["SmartDashboard/Field2/Robot"].is_pose_source());
+        let gen_before = store.topology_gen;
+        let (_, became) = store.apply_value(
+            "SmartDashboard/Field2/.type",
+            NtValue::Str("Field2d".into()),
+            31,
+            now,
+        );
+        assert!(became);
+        assert!(store.topology_gen > gen_before);
+        assert!(store.topics["SmartDashboard/Field2/Robot"].is_pose_source());
+        assert_eq!(
+            store.topics["SmartDashboard/Field2/Robot"]
+                .pose_trail()
+                .len(),
+            1
+        );
+        let p2 = store
+            .field2d_pose("SmartDashboard/Field2/Robot")
+            .expect("field2 pose");
+        assert_eq!(p2.x, 5.0);
+
+        // Changing or removing .type revokes Field2d classification.
+        store.apply_value(
+            "SmartDashboard/Field1/.type",
+            NtValue::Str("Other".into()),
+            40,
+            now,
+        );
+        assert_eq!(store.field2d_pose("SmartDashboard/Field1/Robot"), None);
+        store.remove_topic("SmartDashboard/Field2/.type");
+        assert_eq!(store.field2d_pose("SmartDashboard/Field2/Robot"), None);
     }
 }
