@@ -107,6 +107,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::SettingsView => draw_settings_view(f, app),
         Mode::ValueView => draw_value_view(f, app),
         Mode::FieldView => draw_field_view(f, app),
+        Mode::ThemePicker => overlays::draw_theme_picker(f, app),
         Mode::Normal => {}
     }
     draw_toasts(f, app);

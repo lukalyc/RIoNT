@@ -31,7 +31,8 @@ impl App {
                 | Mode::SettingsView
                 | Mode::FieldView
                 | Mode::PickOption
-                | Mode::ValueView => {
+                | Mode::ValueView
+                | Mode::ThemePicker => {
                     self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
                 }
                 Mode::Normal => UiAction::Quit,
@@ -53,6 +54,7 @@ impl App {
             Mode::FieldView => self.handle_field_view(key),
             Mode::PickOption => self.handle_pick_option(key),
             Mode::ValueView => self.handle_value_view(key),
+            Mode::ThemePicker => self.handle_theme_picker(key),
         }
     }
 
@@ -104,6 +106,17 @@ impl App {
                         self.palette_cursor = (self.palette_cursor + 1).min(len.saturating_sub(1));
                     } else {
                         self.palette_cursor = self.palette_cursor.saturating_sub(1);
+                    }
+                }
+                Mode::ThemePicker => {
+                    let len = self.theme_matches.len();
+                    if len > 0 {
+                        if is_scroll_down {
+                            self.theme_cursor = (self.theme_cursor + 1).min(len - 1);
+                        } else {
+                            self.theme_cursor = self.theme_cursor.saturating_sub(1);
+                        }
+                        self.apply_theme_preview();
                     }
                 }
                 Mode::PickTarget => {

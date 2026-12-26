@@ -46,6 +46,8 @@ pub enum Mode {
     PickOption,
     /// Full-value scrollable inspection modal (`i` key).
     ValueView,
+    /// Monkeytype-style fuzzy theme picker with live preview.
+    ThemePicker,
 }
 
 /// Keyboard focus: topic tree, watchlist canvas, or top-right HUD preset bar.
@@ -109,9 +111,10 @@ pub enum Command {
     TreeExpandAll,
     TreeToggleInternal,
     SettingsSetEditor,
+    ThemeMenu,
 }
 
-pub const COMMANDS: [(Command, &str); 21] = [
+pub const COMMANDS: [(Command, &str); 22] = [
     (Command::SettingsOpen, "Settings: Open Configuration"),
     (Command::SettingsView, "Settings: View Settings"),
     (Command::SettingsAddTarget, "Settings: Add Robot Target"),
@@ -145,6 +148,7 @@ pub const COMMANDS: [(Command, &str); 21] = [
     (Command::TreeExpandAll, "Tree: Expand All"),
     (Command::TreeToggleInternal, "Tree: Toggle Internal Topics"),
     (Command::SettingsSetEditor, "Settings: Set External Editor"),
+    (Command::ThemeMenu, "Theme: Select Theme"),
 ];
 
 /// The focused single-input prompts opened from the palette or preset bar.
@@ -325,6 +329,10 @@ pub struct App {
     pub palette_query: TextInput,
     pub palette_matches: Vec<usize>, // indices into COMMANDS
     pub palette_cursor: usize,
+    pub theme_query: TextInput,
+    pub theme_matches: Vec<usize>,
+    pub theme_cursor: usize,
+    pub theme_preview_saved: Option<(crate::ui::theme::Theme, u64)>,
     /// `String Chooser` picker state (`Mode::PickOption`).
     pub chooser_dir: Option<String>,
     pub chooser_options: Vec<String>,
@@ -469,6 +477,10 @@ impl App {
             palette_query: TextInput::new(),
             palette_matches: Vec::new(),
             palette_cursor: 0,
+            theme_query: TextInput::new(),
+            theme_matches: Vec::new(),
+            theme_cursor: 0,
+            theme_preview_saved: None,
             chooser_dir: None,
             chooser_options: Vec::new(),
             chooser_active: None,
@@ -568,6 +580,10 @@ impl App {
 
     pub fn bump_watchlist_gen(&mut self) {
         self.watchlist_gen = self.watchlist_gen.wrapping_add(1);
+    }
+
+    pub(super) fn bump_theme_gen(&mut self) {
+        self.theme_gen = next_theme_gen();
     }
 
     pub fn clamped_tree_splits(&self) -> (u16, u16) {
