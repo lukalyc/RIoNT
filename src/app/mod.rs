@@ -223,7 +223,7 @@ pub struct App {
     /// silently ticking on or blanking.
     pub runtime_at_disconnect: Option<std::time::Duration>,
     /// Latest actionable disconnect diagnostic (shown in Settings view, never HUD).
-    pub last_link_diagnostic: Option<(String, String)>,
+    pub last_link_diagnostic: Option<(String, String, std::time::Instant)>,
     /// Topics announced/updated in the current session (for post-reconnect cleanup).
     session_announced: HashSet<String>,
     /// Deadline after reconnect at which topics absent from the new session are dropped.
@@ -319,6 +319,15 @@ pub struct App {
     pub field_map: crate::field::FieldMap,
     pub field_map_gen: u64,
 
+    /// Active color theme resolved from `config.ui`.
+    pub theme: crate::ui::theme::Theme,
+    pub theme_gen: u64,
+
+    /// Vertical scroll offset for `Mode::SettingsView`.
+    pub settings_scroll: usize,
+    /// Max vertical scroll offset computed by the last `SettingsView` render.
+    pub settings_max_scroll: Option<usize>,
+
     /// Last rendered pane/widget rects for mouse hit-testing and column math.
     pub layout: LayoutCache,
 
@@ -337,6 +346,8 @@ type LegacyPresetsCache = (
     Option<std::time::SystemTime>,
     Vec<(String, Vec<String>)>,
 );
+
+pub(crate) const TREE_INDENT_MAX: usize = 32;
 
 impl App {
     #[cfg(test)]
@@ -421,6 +432,10 @@ impl App {
             field_view: None,
             field_map,
             field_map_gen: next_field_map_gen(),
+            theme: crate::ui::theme::Theme::default_palette(),
+            theme_gen: 0,
+            settings_scroll: 0,
+            settings_max_scroll: None,
             layout: LayoutCache::default(),
             matcher: fuzzy_matcher::skim::SkimMatcherV2::default(),
             topology_gen: 0,
@@ -433,6 +448,7 @@ impl App {
         if let Some(w) = field_warn {
             app.toast(ToastKind::Warn, format!("{} — using built-in map", w));
         }
+        app.reload_ui_settings();
         // Restore the persisted watchlist (same `prefix/*` glob format the
         // presets use) so a restart never loses the operator's view. Globs
         // re-expand live, so cards for topics the robot publishes later are
@@ -501,6 +517,40 @@ impl App {
         self.watchlist_gen = self.watchlist_gen.wrapping_add(1);
     }
 
+    pub fn clamped_tree_splits(&self) -> (u16, u16) {
+        (
+            self.config.ui.tree_width_pct.clamp(20, 60),
+            self.config.ui.tree_height_pct.clamp(30, 85),
+        )
+    }
+
+    /// Re-resolve the active `Theme` and validate split bounds from `config.ui`.
+    /// Any warnings are emitted in a single aggregated toast so the stack never overflows.
+    /// Returns `true` if any warnings were emitted.
+    pub fn reload_ui_settings(&mut self) -> bool {
+        let (theme, mut warnings) = crate::ui::theme::Theme::from_settings(&self.config.ui);
+        self.theme = theme;
+        self.theme_gen = next_theme_gen();
+        if !(20..=60).contains(&self.config.ui.tree_width_pct) {
+            let raw = self.config.ui.tree_width_pct;
+            let clamped = raw.clamp(20, 60);
+            warnings.push(format!("tree_width_pct {}→{}", raw, clamped));
+        }
+        if !(30..=85).contains(&self.config.ui.tree_height_pct) {
+            let raw = self.config.ui.tree_height_pct;
+            let clamped = raw.clamp(30, 85);
+            warnings.push(format!("tree_height_pct {}→{}", raw, clamped));
+        }
+        if !warnings.is_empty() {
+            self.toast(
+                ToastKind::Warn,
+                format!("ui config: {}", warnings.join("; ")),
+            );
+            return true;
+        }
+        false
+    }
+
     /// Test-only constructor: in-memory default config, never reads or
     /// writes the host's config.json until a test exercises a save path
     /// (and `RIONT_CONFIG` then redirects that to a scratch file — see
@@ -547,7 +597,7 @@ impl App {
     }
 
     pub fn set_link_diagnostic(&mut self, category: String, detail: String) {
-        self.last_link_diagnostic = Some((category, detail));
+        self.last_link_diagnostic = Some((category, detail, std::time::Instant::now()));
     }
 
     /// Drop stale "ghost" topics carried over from before a reconnect once the
@@ -809,6 +859,12 @@ impl App {
 }
 
 pub(super) fn next_field_map_gen() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(super) fn next_theme_gen() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)

@@ -1,7 +1,7 @@
 //! Passive `INSPECT` dock rendering (metadata, schema leaves, hex view).
 
 use super::hud::fmt_delta;
-use super::theme::{dim, muted, plain, BORDER_GREY, MUTED};
+use super::theme::{dim, muted, plain};
 use crate::app::{App, Focus};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -10,10 +10,11 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std::time::Instant) {
+    let th = &app.theme;
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(BORDER_GREY))
-        .title(Span::styled(" INSPECT ", Style::default().fg(MUTED)));
+        .border_style(Style::default().fg(th.border_grey))
+        .title(Span::styled(" INSPECT ", Style::default().fg(th.muted)));
     let inner = block.inner(area);
     f.render_widget(block, area);
     app.layout.inspector_area = area;
@@ -37,13 +38,13 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
 
     let mut lines: Vec<Line> = Vec::new();
     if path.is_empty() {
-        lines.push(Line::from(dim("(no topic selected)")));
+        lines.push(Line::from(dim("(no topic selected)", th)));
     } else if !is_topic {
-        lines.push(Line::from(vec![dim("Path:  "), plain(&path)]));
-        lines.push(Line::from(dim("(directory)")));
+        lines.push(Line::from(vec![dim("Path:  ", th), plain(&path)]));
+        lines.push(Line::from(dim("(directory)", th)));
     } else if let Some(t) = app.store.topics.get(&path) {
         lines.push(Line::from(vec![
-            dim("Path:  "),
+            dim("Path:  ", th),
             plain(ellipsize_left(&path, w.saturating_sub(7))),
         ]));
 
@@ -54,10 +55,10 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
             (false, false) => "read",
         };
         lines.push(Line::from(vec![
-            dim("Type:  "),
+            dim("Type:  ", th),
             plain(t.data_type.as_str()),
-            dim("  Flags: "),
-            dim(flags),
+            dim("  Flags: ", th),
+            dim(flags, th),
         ]));
 
         let hz = t
@@ -69,9 +70,9 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
             .map(fmt_delta)
             .unwrap_or_else(|| "--".into());
         lines.push(Line::from(vec![
-            dim("Rate:  "),
-            muted(hz),
-            dim(format!("  \u{394} {}", age)),
+            dim("Rate:  ", th),
+            muted(hz, th),
+            dim(format!("  \u{394} {}", age), th),
         ]));
 
         let val = t
@@ -80,7 +81,7 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
             .map(|v| v.format_bounded(w))
             .unwrap_or(std::borrow::Cow::Borrowed("-"));
         lines.push(Line::from(vec![
-            dim("Value: "),
+            dim("Value: ", th),
             plain(ellipsize_right(&val, w.saturating_sub(7))),
         ]));
 
@@ -108,10 +109,10 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
                         };
                         for (name, val) in fields.iter().take(shown) {
                             if name == "\u{2026}" {
-                                lines.push(Line::from(dim(ellipsize_right(
-                                    &format!("  \u{2026} {}", val),
-                                    w,
-                                ))));
+                                lines.push(Line::from(dim(
+                                    ellipsize_right(&format!("  \u{2026} {}", val), w),
+                                    th,
+                                )));
                                 continue;
                             }
                             let prefix = "  ";
@@ -124,15 +125,15 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
                             lines.push(Line::from(vec![
                                 plain(prefix),
                                 plain(name_disp),
-                                dim(sep),
+                                dim(sep, th),
                                 plain(val_disp),
                             ]));
                         }
                         if remaining > 0 {
-                            lines.push(Line::from(dim(ellipsize_right(
-                                &format!("… +{} more", remaining),
-                                w,
-                            ))));
+                            lines.push(Line::from(dim(
+                                ellipsize_right(&format!("… +{} more", remaining), w),
+                                th,
+                            )));
                         }
                     }
                 } else {
@@ -147,8 +148,8 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
                         if leaves.is_empty() {
                             // Malformed/empty schema: degrade to the raw string.
                             lines.push(Line::from(vec![
-                                dim("Schema: "),
-                                dim(ellipsize_left(schema, w.saturating_sub(8))),
+                                dim("Schema: ", th),
+                                dim(ellipsize_left(schema, w.saturating_sub(8)), th),
                             ]));
                         } else {
                             // Cap the leaf list so a wide schema can't push the
@@ -158,19 +159,19 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
                                 lines.push(Line::from(vec![
                                     plain("  "),
                                     plain(leaf.name.clone()),
-                                    dim(format!(" {}", leaf.ty)),
+                                    dim(format!(" {}", leaf.ty), th),
                                 ]));
                             }
                             if leaves.len() > MAX_SCHEMA_LEAVES {
-                                lines.push(Line::from(dim(format!(
-                                    "  … {} more fields",
-                                    leaves.len() - MAX_SCHEMA_LEAVES
-                                ))));
+                                lines.push(Line::from(dim(
+                                    format!("  … {} more fields", leaves.len() - MAX_SCHEMA_LEAVES),
+                                    th,
+                                )));
                             }
                         }
                     }
                     for row in hex_rows(bytes) {
-                        lines.push(Line::from(dim(row)));
+                        lines.push(Line::from(dim(row, th)));
                     }
                 }
             }
@@ -181,7 +182,7 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
 }
 
 /// Right-ellipsize to fit within `width` display chars (`""` at 0, `"…"` at 1).
-fn ellipsize_right(s: &str, width: usize) -> String {
+pub(super) fn ellipsize_right(s: &str, width: usize) -> String {
     let n = s.chars().count();
     if n <= width {
         return s.to_string();
@@ -196,7 +197,7 @@ fn ellipsize_right(s: &str, width: usize) -> String {
 }
 
 /// Left-ellipsize: keep the tail (most specific path segments) visible.
-fn ellipsize_left(s: &str, width: usize) -> String {
+pub(super) fn ellipsize_left(s: &str, width: usize) -> String {
     let n = s.chars().count();
     if n <= width {
         return s.to_string();

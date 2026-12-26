@@ -2,10 +2,10 @@
 
 use super::field::{field_members_ui, render_field_card};
 use super::hud::fmt_delta;
-use super::theme::{bold, dim, muted, plain, AMBER, BORDER_GREY, CYAN, MUTED};
+use super::theme::{bold, dim, muted, plain, Theme};
 use crate::app::{App, Focus};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
@@ -84,35 +84,33 @@ pub(crate) fn array_needs_two_lines(v: &riont_store::store::NtValue, width: usiz
 
 /// Type-aware value spans for a card's primary row. Strings get strict
 /// single-line ellipsis truncation; arrays wrap onto a second sub-row.
-fn value_lines(v: &riont_store::store::NtValue, width: usize) -> Vec<Line<'static>> {
+fn value_lines(v: &riont_store::store::NtValue, width: usize, th: &Theme) -> Vec<Line<'static>> {
     use riont_store::store::NtValue as V;
     let w = width.saturating_sub(2).max(2);
     match v {
         V::Boolean(b) => {
             let s = if *b { "[ TRUE ]" } else { "[ FALSE ]" };
             let style = if *b {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
+                Style::default().fg(th.ok).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Rgb(0xB8, 0x4A, 0x3A))
+                Style::default().fg(th.bool_false)
             };
             vec![Line::from(Span::styled(s, style))]
         }
         V::Double(_) | V::Int(_) => vec![Line::from(Span::styled(
             ellipsize(&v.format(), w),
-            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            Style::default().fg(th.cyan).add_modifier(Modifier::BOLD),
         ))],
         V::Str(_) => {
             let s = format!("\"{}\"", v.format_bounded(w));
             vec![Line::from(Span::styled(
                 ellipsize(&s, w),
-                Style::default().fg(AMBER),
+                Style::default().fg(th.amber),
             ))]
         }
         V::Json(_) => vec![Line::from(Span::styled(
             ellipsize(&v.format_bounded(w.saturating_add(1)), w),
-            Style::default().fg(AMBER),
+            Style::default().fg(th.amber),
         ))],
         // Decoded structs (Pose2d, Pose3d, Pose2dArray, ChassisSpeeds,
         // Twist2d, SwerveModuleStates): string-like single-line card, warm
@@ -126,7 +124,7 @@ fn value_lines(v: &riont_store::store::NtValue, width: usize) -> Vec<Line<'stati
         | V::Twist2d { .. }
         | V::SwerveModuleStates(_) => vec![Line::from(Span::styled(
             ellipsize(&v.format(), w),
-            Style::default().fg(AMBER),
+            Style::default().fg(th.amber),
         ))],
         arr @ (V::BooleanArray(_) | V::DoubleArray(_) | V::IntArray(_) | V::StringArray(_)) => {
             // Cyan bracket grouping, neutral values; wrap dense arrays across
@@ -188,7 +186,7 @@ fn value_lines(v: &riont_store::store::NtValue, width: usize) -> Vec<Line<'stati
             }
             if !has_rest {
                 line1.push(']');
-                vec![Line::from(array_line(&line1))]
+                vec![Line::from(array_line(&line1, th))]
             } else {
                 // Second sub-row: remaining elements, ellipsized.
                 if line2_chars > line2_budget {
@@ -196,19 +194,19 @@ fn value_lines(v: &riont_store::store::NtValue, width: usize) -> Vec<Line<'stati
                 }
                 line1.push(',');
                 vec![
-                    Line::from(array_line(&line1)),
-                    Line::from(array_line(&line2)),
+                    Line::from(array_line(&line1, th)),
+                    Line::from(array_line(&line2, th)),
                 ]
             }
         }
         V::Raw(_) => vec![Line::from(Span::styled(
             ellipsize(&v.format(), w),
-            Style::default().fg(MUTED),
+            Style::default().fg(th.muted),
         ))],
     }
 }
 
-fn array_line(s: &str) -> Vec<Span<'static>> {
+fn array_line(s: &str, th: &Theme) -> Vec<Span<'static>> {
     // "[" and "]" (and commas) cyan; the body neutral.
     let mut spans = Vec::new();
     let mut buf = String::new();
@@ -219,14 +217,14 @@ fn array_line(s: &str) -> Vec<Span<'static>> {
                 if !buf.is_empty() {
                     spans.push(plain(std::mem::take(&mut buf)));
                 }
-                spans.push(Span::styled("[", Style::default().fg(CYAN)));
+                spans.push(Span::styled("[", Style::default().fg(th.cyan)));
                 in_value = false;
             }
             ']' => {
                 if !buf.is_empty() {
                     spans.push(plain(std::mem::take(&mut buf)));
                 }
-                spans.push(Span::styled("]", Style::default().fg(CYAN)));
+                spans.push(Span::styled("]", Style::default().fg(th.cyan)));
                 in_value = false;
             }
             ',' => {
@@ -410,16 +408,17 @@ fn pack_watch_columns(
 }
 
 pub(super) fn draw_watchlist(f: &mut Frame, app: &mut App, area: Rect, now: std::time::Instant) {
+    let th = &app.theme;
     let focused = app.focus == Focus::Watchlist;
     let border = if focused {
-        Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
+        Style::default().fg(th.cyan).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(BORDER_GREY)
+        Style::default().fg(th.border_grey)
     };
     let title_style = if focused {
-        Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
+        Style::default().fg(th.cyan).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(MUTED)
+        Style::default().fg(th.muted)
     };
     app.layout.watchlist_area = area;
     app.layout.watchlist_card_rects.clear();
@@ -457,12 +456,13 @@ pub(super) fn draw_watchlist(f: &mut Frame, app: &mut App, area: Rect, now: std:
             let lines = vec![
                 Line::from(vec![
                     bold("watchlist empty"),
-                    dim("  — highlight a topic in the tree and press "),
+                    dim("  — highlight a topic in the tree and press ", th),
                     plain("Space"),
-                    dim(" to pin it"),
+                    dim(" to pin it", th),
                 ]),
                 Line::from(dim(
                     "directories pin their whole subtree; presets load with 1-9",
+                    th,
                 )),
             ];
             f.render_widget(Paragraph::new(lines), inner);
@@ -570,7 +570,7 @@ pub(super) fn draw_watchlist(f: &mut Frame, app: &mut App, area: Rect, now: std:
                     }
                 }
                 f.render_widget(
-                    Paragraph::new(Line::from(muted(line))),
+                    Paragraph::new(Line::from(muted(line, th))),
                     Rect {
                         x,
                         y,
@@ -639,16 +639,17 @@ fn render_card(
         return;
     }
 
-    let accent = if focused { CYAN } else { AMBER };
+    let th = &app.theme;
+    let accent = if focused { th.cyan } else { th.amber };
     let border_style = if sel {
         Style::default().fg(accent).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(BORDER_GREY)
+        Style::default().fg(th.border_grey)
     };
     let title_style = if sel {
         Style::default().fg(accent).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(MUTED)
+        Style::default().fg(th.muted)
     };
     let title = short_name(topic, rect.width.saturating_sub(2) as usize);
     let block = Block::default()
@@ -660,8 +661,8 @@ fn render_card(
 
     let td = app.store.topics.get(topic);
     let mut lines: Vec<Line> = match td.and_then(|t| t.current.as_ref()) {
-        Some(v) => value_lines(v, inner.width as usize),
-        None => vec![Line::from(dim("-"))],
+        Some(v) => value_lines(v, inner.width as usize, th),
+        None => vec![Line::from(dim("-", th))],
     };
     // Meta row: type, rate, Δ — all muted (telemetry neutrality).
     let ty = td.map(|t| t.data_type.as_str()).unwrap_or("?");
@@ -674,10 +675,10 @@ fn render_card(
         .map(fmt_delta)
         .unwrap_or_else(|| "--".into());
     lines.push(Line::from(vec![
-        muted(ty),
-        muted("  "),
-        muted(hz),
-        muted(format!("  \u{394} {}", age)),
+        muted(ty, th),
+        muted("  ", th),
+        muted(hz, th),
+        muted(format!("  \u{394} {}", age), th),
     ]));
 
     f.render_widget(Paragraph::new(lines), inner);
