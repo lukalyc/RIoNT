@@ -10,6 +10,12 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ### Added
 
+- **Automatic README screenshots on release and CI.** Every new release
+  regenerates `docs/screenshot-*.png` from the built binary (skipping older or
+  backport tags safely and opening a PR if `master` is protected), passing CI
+  runs upload screenshot previews, and `scripts/release.sh` updates them
+  locally on a best-effort basis when `pyntcore`, `pyte`, and Pillow are
+  installed.
 - Prebuilt Linux ARM64 (`aarch64-linux-gnu`, glibc 2.35+) release binaries and `install.sh` support for coprocessors like Raspberry Pi OS Bookworm (64-bit) and Jetson Orin JetPack 6.
 - **NT 4.1 negotiation and active dead-link detection.** RIONT now negotiates
   the `v4.1.networktables.first.wpi.edu` subprotocol (falling back cleanly to
