@@ -171,9 +171,32 @@ cargo build --workspace
 echo "--- cargo test --workspace ---"
 cargo test --workspace
 
+# --- regenerate README screenshots (best-effort if deps installed) ---------
+
+SCREENSHOT_FILES=()
+DEBUG_BIN="target/debug/riont"
+if [[ -f "target/debug/riont.exe" ]]; then
+  DEBUG_BIN="target/debug/riont.exe"
+fi
+
+if "$PYTHON" -c 'import ntcore, pyte, PIL' >/dev/null 2>&1; then
+  echo "--- regenerating README screenshots ($PYTHON) ---"
+  "$PYTHON" scripts/screenshot.py --binary "$DEBUG_BIN" --out-dir docs
+  SCREENSHOT_FILES=(docs/screenshot-main.png docs/screenshot-field.png docs/screenshot-palette.png)
+elif command -v conda >/dev/null 2>&1 && conda run -n nt-tui-test python -c 'import ntcore, pyte, PIL' >/dev/null 2>&1; then
+  echo "--- regenerating README screenshots (conda nt-tui-test) ---"
+  conda run -n nt-tui-test python scripts/screenshot.py --binary "$DEBUG_BIN" --out-dir docs
+  SCREENSHOT_FILES=(docs/screenshot-main.png docs/screenshot-field.png docs/screenshot-palette.png)
+else
+  echo "note: pyntcore/pyte/Pillow not found locally — release.yml will auto-regenerate README screenshots on tag push"
+fi
+
 # --- commit + tag ----------------------------------------------------------
 
 git add Cargo.toml Cargo.lock CHANGELOG.md README.md
+if [[ ${#SCREENSHOT_FILES[@]} -gt 0 ]]; then
+  git add "${SCREENSHOT_FILES[@]}"
+fi
 git commit -m "Version $NEW: $SUMMARY"
 git tag -a "v$NEW" -m "RIONT $NEW — $SUMMARY"
 
