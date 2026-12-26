@@ -136,6 +136,50 @@ pub struct PresetSlot {
     pub topics: Vec<String>,
 }
 
+/// UI split, theme, and mouse settings (config-only: zero UI controls for
+/// split or theme per `ROADMAP.md` policy).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiSettings {
+    #[serde(default = "default_tree_width_pct")]
+    pub tree_width_pct: u16,
+    #[serde(default = "default_tree_height_pct")]
+    pub tree_height_pct: u16,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default)]
+    pub colors: std::collections::BTreeMap<String, String>,
+    #[serde(default = "default_mouse")]
+    pub mouse: bool,
+}
+
+fn default_tree_width_pct() -> u16 {
+    35
+}
+
+fn default_tree_height_pct() -> u16 {
+    70
+}
+
+fn default_theme() -> String {
+    "default".into()
+}
+
+fn default_mouse() -> bool {
+    true
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        UiSettings {
+            tree_width_pct: default_tree_width_pct(),
+            tree_height_pct: default_tree_height_pct(),
+            theme: default_theme(),
+            colors: std::collections::BTreeMap::new(),
+            mouse: default_mouse(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
@@ -158,6 +202,8 @@ pub struct Config {
     pub system: SystemSettings,
     #[serde(default)]
     pub field: FieldSettings,
+    #[serde(default)]
+    pub ui: UiSettings,
     /// Set by `load()` when the on-disk file failed to parse: the in-memory
     /// contents are then DEFAULTS, and a later `save()` must not silently
     /// overwrite the user's (fixable) file with them — see `save()`.
@@ -185,6 +231,7 @@ impl Config {
             preset_slots: std::collections::BTreeMap::new(),
             system: SystemSettings::default(),
             field: FieldSettings::default(),
+            ui: UiSettings::default(),
             was_corrupt: false,
         }
     }
@@ -535,5 +582,30 @@ mod tests {
             })
             .collect();
         assert_eq!(entries, vec!["config.json".to_string()]);
+    }
+
+    #[test]
+    fn ui_settings_defaults_and_lenient_parse() {
+        let minimal: Config = serde_json::from_str("{}").expect("minimal config parses");
+        assert_eq!(minimal.ui, UiSettings::default());
+        assert_eq!(minimal.ui.tree_width_pct, 35);
+        assert_eq!(minimal.ui.tree_height_pct, 70);
+        assert_eq!(minimal.ui.theme, "default");
+        assert!(minimal.ui.colors.is_empty());
+        assert!(minimal.ui.mouse);
+
+        let quirky: Config = serde_json::from_str(
+            r##"{"ui": {"tree_width_pct": 5, "tree_height_pct": 99, "theme": "neon", "colors": {"ok": "not-hex", "bogus": "#112233"}, "mouse": false}}"##,
+        )
+        .expect("out-of-range splits, unknown theme, and bad hex must not fail load");
+        assert!(!quirky.was_corrupt);
+        assert_eq!(quirky.ui.tree_width_pct, 5);
+        assert_eq!(quirky.ui.tree_height_pct, 99);
+        assert_eq!(quirky.ui.theme, "neon");
+        assert!(!quirky.ui.mouse);
+        assert_eq!(
+            quirky.ui.colors.get("ok").map(String::as_str),
+            Some("not-hex")
+        );
     }
 }

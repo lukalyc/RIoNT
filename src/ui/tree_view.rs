@@ -1,6 +1,6 @@
 //! Topic tree pane rendering.
 
-use super::theme::{bold, dim, ok, plain, AMBER, BORDER_GREY, MUTED};
+use super::theme::{bold, dim, ok, plain};
 use crate::app::{App, Focus};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -11,10 +11,11 @@ use ratatui::Frame;
 const INDENT_SPACES: &str = "                                ";
 
 pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time::Instant) {
+    let th = &app.theme;
     let border = if app.focus == Focus::Tree {
-        Style::default().fg(AMBER).add_modifier(Modifier::BOLD)
+        Style::default().fg(th.amber).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(BORDER_GREY)
+        Style::default().fg(th.border_grey)
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -22,9 +23,9 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time
         .title(Span::styled(
             " TOPIC TREE ",
             if app.focus == Focus::Tree {
-                Style::default().fg(AMBER).add_modifier(Modifier::BOLD)
+                Style::default().fg(th.amber).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(MUTED)
+                Style::default().fg(th.muted)
             },
         ));
     let inner = block.inner(area);
@@ -68,9 +69,9 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time
                     let leaf = row.path.rsplit('/').next().unwrap_or(&row.path);
                     // Green type tag = editable (e works); dim = read-only type.
                     let type_tag = if td.map(|t| t.data_type.is_writable()).unwrap_or(false) {
-                        ok(format!(" [{}] ", ty))
+                        ok(format!(" [{}] ", ty), th)
                     } else {
-                        dim(format!(" [{}] ", ty))
+                        dim(format!(" [{}] ", ty), th)
                     };
                     // Amber bold star = direct pin; dim star = covered by a
                     // subtree (glob) pin — so the tree shows inherited pins too
@@ -78,10 +79,10 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time
                     let star = if app.is_direct_pinned(&row.path) {
                         Span::styled(
                             "* ",
-                            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                            Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
                         )
                     } else if app.is_glob_pinned(&row.path) {
-                        Span::styled("* ", Style::default().fg(MUTED))
+                        Span::styled("* ", Style::default().fg(th.muted))
                     } else {
                         plain("")
                     };
@@ -91,7 +92,7 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time
                         plain(leaf),
                         type_tag,
                         plain(val),
-                        dim(format!(" {}", hz)),
+                        dim(format!(" {}", hz), th),
                     ]
                 } else {
                     vec![plain(indent), plain(row.label.as_str())]

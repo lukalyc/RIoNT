@@ -24,7 +24,7 @@ mod field;
 mod hud;
 mod inspector;
 mod overlays;
-mod theme;
+pub(crate) mod theme;
 mod toasts;
 mod tree_view;
 mod watchlist;
@@ -67,14 +67,21 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_hud(f, app, rows[0], now);
 
     if app.mode != Mode::FieldView {
+        let (tree_w, tree_h) = app.clamped_tree_splits();
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
+            .constraints([
+                Constraint::Percentage(tree_w),
+                Constraint::Percentage(100 - tree_w),
+            ])
             .split(rows[1]);
 
         let left = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
+            .constraints([
+                Constraint::Percentage(tree_h),
+                Constraint::Percentage(100 - tree_h),
+            ])
             .split(cols[0]);
 
         draw_tree(f, app, left[0], now);

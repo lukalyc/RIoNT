@@ -3,32 +3,35 @@
 use super::helpers::parse_value;
 use super::*;
 use crate::config::SavedTarget;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
+    col >= r.x
+        && col < r.x.saturating_add(r.width)
+        && row >= r.y
+        && row < r.y.saturating_add(r.height)
+}
 
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) -> UiAction {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            // Ctrl-C carries shell "cancel" muscle memory: in text-entry
-            // modes it cancels the input exactly like Esc (a stray Ctrl-C
-            // mid-edit must not quit and lose unpinned work); outside them
-            // it quits.
+            // Ctrl-C carries shell "cancel" muscle memory: in overlays and
+            // modals it cancels exactly like Esc (a stray Ctrl-C must not
+            // quit and lose unpinned work); only in Normal mode does it quit.
             return match self.mode {
                 Mode::Search
                 | Mode::Edit
                 | Mode::Connect
                 | Mode::Palette
                 | Mode::Prompt
-                | Mode::ConfirmClearPreset => {
+                | Mode::ConfirmClearPreset
+                | Mode::PickTarget
+                | Mode::PickPreset
+                | Mode::SettingsView
+                | Mode::FieldView => {
                     self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
                 }
-                // FieldView is a passive readout: Ctrl-C closes it like
-                // Esc rather than quitting the app mid-inspection.
-                Mode::FieldView => {
-                    self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
-                }
-                Mode::Normal | Mode::PickTarget | Mode::PickPreset | Mode::SettingsView => {
-                    UiAction::Quit
-                }
+                Mode::Normal => UiAction::Quit,
             };
         }
 
@@ -45,6 +48,171 @@ impl App {
             Mode::SettingsView => self.handle_settings_view(key),
             Mode::FieldView => self.handle_field_view(key),
         }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> UiAction {
+        let is_left_down = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+        let is_scroll_up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+        let is_scroll_down = matches!(mouse.kind, MouseEventKind::ScrollDown);
+        if !is_left_down && !is_scroll_up && !is_scroll_down {
+            return UiAction::None;
+        }
+        let col = mouse.column;
+        let row = mouse.row;
+
+        if self.mode != Mode::Normal {
+            if is_left_down {
+                if let Some(rect) = self.layout.overlay_rect {
+                    if !rect_contains(rect, col, row) {
+                        return self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+                    }
+                }
+                return UiAction::None;
+            }
+            match self.mode {
+                Mode::SettingsView => {
+                    if is_scroll_down {
+                        self.settings_scroll = self.settings_scroll.saturating_add(1);
+                    } else {
+                        self.settings_scroll = self.settings_scroll.saturating_sub(1);
+                    }
+                }
+                Mode::Search => {
+                    let len = self.search_matches.len();
+                    if is_scroll_down {
+                        self.search_cursor = (self.search_cursor + 1).min(len.saturating_sub(1));
+                    } else {
+                        self.search_cursor = self.search_cursor.saturating_sub(1);
+                    }
+                }
+                Mode::Palette => {
+                    let len = self.palette_matches.len();
+                    if is_scroll_down {
+                        self.palette_cursor = (self.palette_cursor + 1).min(len.saturating_sub(1));
+                    } else {
+                        self.palette_cursor = self.palette_cursor.saturating_sub(1);
+                    }
+                }
+                Mode::PickTarget => {
+                    let len = self.config.saved_targets.len();
+                    if is_scroll_down {
+                        self.picker_cursor = (self.picker_cursor + 1).min(len.saturating_sub(1));
+                    } else {
+                        self.picker_cursor = self.picker_cursor.saturating_sub(1);
+                    }
+                }
+                Mode::PickPreset => {
+                    let len = self.occupied_preset_slots().len();
+                    if is_scroll_down {
+                        self.picker_cursor = (self.picker_cursor + 1).min(len.saturating_sub(1));
+                    } else {
+                        self.picker_cursor = self.picker_cursor.saturating_sub(1);
+                    }
+                }
+                Mode::Connect => {
+                    let len = self.config.picker_targets().len();
+                    if is_scroll_down {
+                        self.connect_cursor = (self.connect_cursor + 1).min(len.saturating_sub(1));
+                    } else {
+                        self.connect_cursor = self.connect_cursor.saturating_sub(1);
+                    }
+                }
+                _ => {}
+            }
+            return UiAction::None;
+        }
+
+        if is_left_down {
+            if let Some(i) = self
+                .layout
+                .preset_pills
+                .iter()
+                .position(|opt| opt.is_some_and(|r| rect_contains(r, col, row)))
+            {
+                self.refresh_legacy_presets_now();
+                if self.with_preset_slots(|s| s.get(i).and_then(|o| o.as_ref()).is_some()) {
+                    self.apply_preset(i);
+                } else {
+                    self.toast(
+                        ToastKind::Warn,
+                        format!("preset slot {} is empty — press p to save", i + 1),
+                    );
+                }
+            } else if rect_contains(self.layout.tree_area, col, row) {
+                let was_tree = self.focus == Focus::Tree;
+                self.focus = Focus::Tree;
+                if rect_contains(self.layout.tree_inner, col, row) {
+                    let row_idx = self
+                        .layout
+                        .tree_scroll_start
+                        .saturating_add((row - self.layout.tree_inner.y) as usize);
+                    let hit = self
+                        .with_tree_rows(|rows| rows.get(row_idx).map(|r| (r.is_topic, r.depth)));
+                    if let Some((is_topic, depth)) = hit {
+                        let indent = u16::try_from(depth.saturating_mul(2)).unwrap_or(u16::MAX);
+                        let glyph_x = self.layout.tree_inner.x.saturating_add(indent);
+                        let on_glyph =
+                            !is_topic && col >= glyph_x && col < glyph_x.saturating_add(3);
+                        let reclick_dir = was_tree && row_idx == self.tree_cursor && !is_topic;
+                        self.tree_cursor = row_idx;
+                        if on_glyph || reclick_dir {
+                            self.toggle_fold();
+                        }
+                    }
+                }
+            } else if rect_contains(self.layout.watchlist_area, col, row) {
+                self.focus = Focus::Watchlist;
+                if let Some((idx, _)) = self
+                    .layout
+                    .watchlist_card_rects
+                    .iter()
+                    .find(|(_, r)| rect_contains(*r, col, row))
+                    .copied()
+                {
+                    let n = self.with_watchlist_grouped(|g| g.len());
+                    if n > 0 {
+                        let old_cursor = self.watchlist_cursor;
+                        let next = idx.min(n - 1);
+                        self.watchlist_cursor = next;
+                        if next != old_cursor {
+                            let cols = self.watch_cols_layout();
+                            let old_col = cols
+                                .iter()
+                                .position(|(s, cnt)| old_cursor >= *s && old_cursor < s + cnt);
+                            let new_col = cols
+                                .iter()
+                                .position(|(s, cnt)| next >= *s && next < s + cnt);
+                            if old_col != new_col {
+                                self.watchlist_vscroll = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            // inspector_area is passive: clicks change neither focus nor state.
+            return UiAction::None;
+        }
+
+        if rect_contains(self.layout.tree_area, col, row) {
+            let n = self.with_tree_rows(|r| r.len());
+            if n > 0 {
+                self.tree_cursor = if is_scroll_down {
+                    self.tree_cursor.saturating_add(3).min(n - 1)
+                } else {
+                    self.tree_cursor.saturating_sub(3)
+                };
+            }
+        } else if rect_contains(self.layout.watchlist_area, col, row) {
+            let n = self.with_watchlist_grouped(|g| g.len());
+            if n > 0 {
+                self.watchlist_cursor = if is_scroll_down {
+                    self.watchlist_cursor.saturating_add(1).min(n - 1)
+                } else {
+                    self.watchlist_cursor.saturating_sub(1)
+                };
+            }
+        }
+        UiAction::None
     }
 
     fn handle_normal(&mut self, key: KeyEvent) -> UiAction {
@@ -745,8 +913,24 @@ impl App {
     }
 
     fn handle_settings_view(&mut self, key: KeyEvent) -> UiAction {
-        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
-            self.mode = Mode::Normal;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+                self.mode = Mode::Normal;
+                self.settings_scroll = 0;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.settings_scroll = self.settings_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.settings_scroll = self.settings_scroll.saturating_sub(1);
+            }
+            KeyCode::Char('g') => {
+                self.settings_scroll = 0;
+            }
+            KeyCode::Char('G') => {
+                self.settings_scroll = usize::MAX;
+            }
+            _ => {}
         }
         UiAction::None
     }

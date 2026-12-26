@@ -1,6 +1,6 @@
 //! Bottom-right transient toast notifications.
 
-use super::theme::MUTED;
+use super::theme::Theme;
 use super::watchlist::ellipsize;
 use crate::app::{App, Mode};
 use ratatui::layout::Rect;
@@ -18,12 +18,12 @@ fn toast_kind_tag(kind: crate::app::ToastKind) -> &'static str {
     }
 }
 
-fn toast_color(kind: crate::app::ToastKind) -> Color {
+fn toast_color(kind: crate::app::ToastKind, th: &Theme) -> Color {
     match kind {
-        crate::app::ToastKind::Info => MUTED,
-        crate::app::ToastKind::Success => Color::Green,
-        crate::app::ToastKind::Warn => Color::Yellow,
-        crate::app::ToastKind::Error => Color::Red,
+        crate::app::ToastKind::Info => th.muted,
+        crate::app::ToastKind::Success => th.ok,
+        crate::app::ToastKind::Warn => th.warn,
+        crate::app::ToastKind::Error => th.err,
     }
 }
 
@@ -54,7 +54,7 @@ pub(super) fn draw_toasts(f: &mut Frame, app: &App) {
             height: h,
         };
         f.render_widget(Clear, rect);
-        let color = toast_color(toast.kind);
+        let color = toast_color(toast.kind, &app.theme);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(color));

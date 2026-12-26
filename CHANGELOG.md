@@ -40,6 +40,20 @@ it by `scripts/release.sh` when the batch is ready to ship.
   Accepts local or URL Choreo spec JSON via `--spec` and rejects SVGs whose wall
   extents deviate from the expected field dimensions unless `--force` is
   passed.
+- **Configurable pane splits, themes, and hex color overrides (`ui` in `config.json`).**
+  Tune the topic-tree width and height split percentages (clamped to safe bounds),
+  switch to the built-in `"colorblind"` (Okabe-Ito) palette, or override
+  individual semantic colors with `#RRGGBB` hex values — live-reloaded when you
+  save from `$EDITOR`, with a single warning toast if any key is invalid.
+- **Scrollable Settings view with link diagnostic and UI summary.**
+  `Settings: View Settings` now scales to fit your terminal with a pinned
+  `j/k scroll  [Esc] close` footer and shows the current link state, latest
+  disconnect diagnostic (with age), and active theme/split/mouse/override summary.
+- **Additive mouse support (opt-out via `ui.mouse: false`).** Click a pane to
+  focus, click topic rows (or `[+]` / focused directory) to select and fold,
+  click watchlist cards or top-right `[1]`–`[9]` preset pills, scroll with the
+  wheel in the tree, watchlist, and Settings view, and click outside any modal
+  popup to dismiss it without disturbing panes behind it.
 
 ### Changed
 

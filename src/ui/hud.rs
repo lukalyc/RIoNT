@@ -1,10 +1,10 @@
 //! One-line driver-station HUD with top-right `[1]`–`[9]` preset bar.
 
-use super::theme::{bold, dim, plain, AMBER, BORDER_GREY, CYAN};
+use super::theme::{bold, dim, plain, Theme};
 use super::watchlist::ellipsize;
 use crate::app::{App, Focus};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -26,13 +26,12 @@ const OFFLINE_FRAMES: [&str; 4] = [
 ];
 
 pub(super) fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, now: std::time::Instant) {
+    let th = &app.theme;
     let ip = app.target.split(':').next().unwrap_or(&app.target);
     let comm = if app.connected {
         Span::styled(
             format!("CONNECTED ({})", ip),
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(th.ok).add_modifier(Modifier::BOLD),
         )
     } else {
         // RIONT retries forever (README: "auto-reconnects forever"), so
@@ -43,7 +42,7 @@ pub(super) fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, now: std::time:
         // acts on — that the link is down, and which address is hammered.
         Span::styled(
             offline_label(now_ms()),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Style::default().fg(th.err).add_modifier(Modifier::BOLD),
         )
     };
     // While OFFLINE the retried target is named too: an operator coming back
@@ -51,7 +50,7 @@ pub(super) fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, now: std::time:
     // last_target otherwise reads as "connected to the sim" ghost state).
     let mut comm = vec![comm];
     if !app.connected {
-        comm.push(dim(format!(" {}", ip)));
+        comm.push(dim(format!(" {}", ip), th));
     }
 
     // RUNTIME: how long the current connection has been up, measured
@@ -69,19 +68,19 @@ pub(super) fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, now: std::time:
     };
 
     let mut line = vec![
-        dim("["),
+        dim("[", th),
         // Single source of truth: Cargo.toml's `version`, baked in at
         // compile time. Never hardcode a version string here.
         bold(format!("RIONT v{}", env!("CARGO_PKG_VERSION"))),
-        dim("]  ["),
+        dim("]  [", th),
     ];
     line.extend(comm);
     line.extend([
-        dim("]"),
-        dim("  [RUNTIME: "),
+        dim("]", th),
+        dim("  [RUNTIME: ", th),
         plain(runtime),
-        dim("]"),
-        dim(format!("  {} topics", app.store.topics.len())),
+        dim("]", th),
+        dim(format!("  {} topics", app.store.topics.len()), th),
     ]);
 
     let left_len: usize = line.iter().map(|s| s.content.chars().count()).sum();
@@ -129,40 +128,47 @@ fn preset_pill_spans(
     active: bool,
     hovered: bool,
     inner_text: String,
+    th: &Theme,
 ) -> Vec<Span<'static>> {
     if hovered && active {
         vec![
-            Span::styled("[", Style::default().fg(AMBER).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "[",
+                Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 inner_text,
-                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                Style::default().fg(th.cyan).add_modifier(Modifier::BOLD),
             ),
-            Span::styled("]", Style::default().fg(AMBER).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "]",
+                Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+            ),
         ]
     } else if hovered {
         vec![
-            dim("["),
+            dim("[", th),
             Span::styled(
                 inner_text,
-                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
             ),
-            dim("]"),
+            dim("]", th),
         ]
     } else if active {
         vec![
-            dim("["),
+            dim("[", th),
             Span::styled(
                 inner_text,
-                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                Style::default().fg(th.cyan).add_modifier(Modifier::BOLD),
             ),
-            dim("]"),
+            dim("]", th),
         ]
     } else if occupied {
-        vec![dim("["), plain(inner_text), dim("]")]
+        vec![dim("[", th), plain(inner_text), dim("]", th)]
     } else {
         vec![Span::styled(
             format!("[{}]", idx + 1),
-            Style::default().fg(BORDER_GREY),
+            Style::default().fg(th.border_grey),
         )]
     }
 }
@@ -177,6 +183,7 @@ fn build_preset_bar(app: &App, avail: usize) -> PresetBarLayout {
     };
     let active_slot = app.active_preset.filter(|&i| i < 9);
     let preset_dirty = app.preset_dirty;
+    let th = &app.theme;
 
     app.with_preset_slots(|slots| {
         let mut rel_pills = [None; 9];
@@ -232,7 +239,7 @@ fn build_preset_bar(app: &App, avail: usize) -> PresetBarLayout {
                 if active && show_dirty {
                     inner.push('*');
                 }
-                let pill = preset_pill_spans(i, occupied, active, hovered, inner);
+                let pill = preset_pill_spans(i, occupied, active, hovered, inner, th);
                 let pw: u16 = pill.iter().map(|s| s.content.chars().count() as u16).sum();
                 rel_pills[i] = Some((x_off, pw));
                 x_off += pw;
@@ -248,7 +255,8 @@ fn build_preset_bar(app: &App, avail: usize) -> PresetBarLayout {
                 let occupied = slot.is_some();
                 let active = active_slot == Some(i);
                 let hovered = hovered_slot == Some(i);
-                let pill = preset_pill_spans(i, occupied, active, hovered, format!("{}", i + 1));
+                let pill =
+                    preset_pill_spans(i, occupied, active, hovered, format!("{}", i + 1), th);
                 let pw: u16 = pill.iter().map(|s| s.content.chars().count() as u16).sum();
                 rel_pills[i] = Some((x_off, pw));
                 x_off += pw;
@@ -274,7 +282,7 @@ fn build_preset_bar(app: &App, avail: usize) -> PresetBarLayout {
                     inner.push('*');
                 }
                 let inner = ellipsize(&inner, avail.saturating_sub(2));
-                let pill = preset_pill_spans(idx, occupied, active, hovered, inner);
+                let pill = preset_pill_spans(idx, occupied, active, hovered, inner, th);
                 let pw: u16 = pill.iter().map(|s| s.content.chars().count() as u16).sum();
                 rel_pills[idx] = Some((0, pw));
                 return (pill, pw as usize, rel_pills);

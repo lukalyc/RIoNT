@@ -12,15 +12,38 @@ use riont_nt4::{channel, command_channel, run_client_with_budget, NtUpdate};
 
 use app::{App, UiAction};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     ExecutableCommand,
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::{stdout, BufWriter, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+static INTERACTIVE_TTY: AtomicBool = AtomicBool::new(false);
+static MOUSE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+enum TermEvent {
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Resize,
+}
+
+fn set_mouse_capture(enable: bool) -> std::io::Result<()> {
+    if enable && !MOUSE_ENABLED.load(Ordering::Acquire) {
+        stdout().execute(EnableMouseCapture)?;
+        MOUSE_ENABLED.store(true, Ordering::Release);
+    } else if !enable && MOUSE_ENABLED.load(Ordering::Acquire) {
+        stdout().execute(DisableMouseCapture)?;
+        MOUSE_ENABLED.store(false, Ordering::Release);
+    }
+    Ok(())
+}
 
 /// CLI: `riont 9986` (team number) or `riont 172.22.11.2` (direct IP).
 #[derive(clap::Parser)]
@@ -133,6 +156,13 @@ fn install_panic_hook() {
                 let _ = std::fs::create_dir_all(&dir);
                 append_panic_evidence(&dir, &msg, &location, &backtrace);
             }
+        }
+        if MOUSE_ENABLED.swap(false, Ordering::AcqRel) {
+            let _ = stdout().execute(DisableMouseCapture);
+        }
+        if INTERACTIVE_TTY.swap(false, Ordering::AcqRel) {
+            let _ = stdout().execute(LeaveAlternateScreen);
+            let _ = disable_raw_mode();
         }
         default_hook(info);
     }));
@@ -289,6 +319,8 @@ async fn async_main(
         .map(|v| v == "1")
         .unwrap_or(false);
 
+    let initial_mouse = loaded_cfg.ui.mouse;
+
     let (mut terminal, mut key_rx, key_tx_closed) = if headless {
         let (w, h) = std::env::var("RIONT_SIZE")
             .ok()
@@ -305,7 +337,7 @@ async fn async_main(
                 viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, w, h)),
             },
         )?;
-        let (key_tx, key_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (key_tx, key_rx) = tokio::sync::mpsc::unbounded_channel::<TermEvent>();
         // Keystroke script on stdin: one line per batch of keys, or
         // "sleep:<ms>" to pause. Lines are processed in order. Arrow keys
         // (needed since overlays navigate by arrows, not j/k) use the
@@ -342,7 +374,7 @@ async fn async_main(
                                 _ => KeyCode::Char(' '),
                             };
                             if key_tx
-                                .send(KeyEvent::new(code, KeyModifiers::empty()))
+                                .send(TermEvent::Key(KeyEvent::new(code, KeyModifiers::empty())))
                                 .is_err()
                             {
                                 return;
@@ -355,7 +387,10 @@ async fn async_main(
                                 } else {
                                     (KeyCode::Char(c), KeyModifiers::empty())
                                 };
-                                if key_tx.send(KeyEvent::new(code, mods)).is_err() {
+                                if key_tx
+                                    .send(TermEvent::Key(KeyEvent::new(code, mods)))
+                                    .is_err()
+                                {
                                     return;
                                 }
                             }
@@ -368,23 +403,40 @@ async fn async_main(
     } else {
         trace!("before raw mode");
         enable_raw_mode()?;
+        INTERACTIVE_TTY.store(true, Ordering::Release);
         stdout().execute(EnterAlternateScreen)?;
+        if initial_mouse {
+            set_mouse_capture(true)?;
+        }
         trace!("raw mode ok");
         let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, stdout()));
         let terminal = Terminal::new(backend)?;
         trace!("terminal ready");
-        let (key_tx, key_rx) = tokio::sync::mpsc::unbounded_channel();
-        // Keyboard events on a dedicated OS thread -> unbounded channel.
+        let (key_tx, key_rx) = tokio::sync::mpsc::unbounded_channel::<TermEvent>();
+        // Keyboard/mouse events on a dedicated OS thread -> unbounded channel.
         std::thread::spawn(move || loop {
             match event::read() {
                 Ok(Event::Key(k)) => {
                     // Only send press events (Windows sends release events too).
-                    if k.kind == KeyEventKind::Press && key_tx.send(k).is_err() {
+                    if k.kind == KeyEventKind::Press && key_tx.send(TermEvent::Key(k)).is_err() {
+                        break;
+                    }
+                }
+                Ok(Event::Mouse(m)) => {
+                    if matches!(
+                        m.kind,
+                        MouseEventKind::Down(MouseButton::Left)
+                            | MouseEventKind::ScrollUp
+                            | MouseEventKind::ScrollDown
+                    ) && key_tx.send(TermEvent::Mouse(m)).is_err()
+                    {
                         break;
                     }
                 }
                 Ok(Event::Resize(_, _)) => {
-                    let _ = key_tx.send(KeyEvent::new(KeyCode::F(24), KeyModifiers::empty()));
+                    if key_tx.send(TermEvent::Resize).is_err() {
+                        break;
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -410,75 +462,85 @@ async fn async_main(
 
     let result = 'main: loop {
         tokio::select! {
-            // keyboard / resize
-            maybe_key = key_rx.recv() => {
-                let first_key = match maybe_key {
-                    Some(k) => k,
+            // keyboard / mouse / resize
+            maybe_ev = key_rx.recv() => {
+                let first_ev = match maybe_ev {
+                    Some(ev) => ev,
                     None => break 'main Ok(()),
                 };
-                let mut next = Some(first_key);
-                while let Some(key) = next {
-                    trace!("key: {:?} mode-before {:?}", key, app.mode);
-                    if key.code == KeyCode::F(24) {
-                        // resize marker: redraw immediately
-                    } else {
-                        match app.handle_key(key) {
-                            UiAction::Quit => break 'main Ok(()),
-                            UiAction::Client(cmd) => {
-                                cmd_tx.send(cmd).ok();
-                            }
-                            UiAction::RestartRobotCode { host, user, cmd } => {
-                                ops::spawn_restart(toast_tx.clone(), host, user, cmd);
-                            }
-                            UiAction::ClearTerminal => {
-                                terminal.clear()?;
-                            }
-                            UiAction::OpenEditor(path) => {
-                                app.flush_config_saver();
-                                match run_editor(&path, &mut terminal, headless) {
-                                    Err(e) => {
-                                        app.toast(app::ToastKind::Error, format!("editor: {}", e));
-                                    }
-                                    Ok(()) => {
-                                        // The user just saved config.json in
-                                        // $EDITOR: reload it, otherwise the
-                                        // round-trip is a silent no-op until
-                                        // the next launch.
-                                        let (cfg, err) = config::Config::load();
-                                        match err {
-                                            None => {
-                                                app.config = cfg;
-                                                // A new walls_file/map may have
-                                                // been set in the editor —
-                                                // re-resolve geometry and
-                                                // refresh cached watchlist views.
-                                                app.reload_field_map();
-                                                app.bump_watchlist_gen();
-                                                app.toast(
-                                                    app::ToastKind::Success,
-                                                    "config reloaded",
-                                                );
+                let mut next = Some(first_ev);
+                while let Some(ev) = next {
+                    let action = match ev {
+                        TermEvent::Resize => UiAction::None,
+                        TermEvent::Mouse(m) => {
+                            trace!("mouse: {:?} mode-before {:?}", m, app.mode);
+                            app.handle_mouse(m)
+                        }
+                        TermEvent::Key(key) => {
+                            trace!("key: {:?} mode-before {:?}", key, app.mode);
+                            app.handle_key(key)
+                        }
+                    };
+                    match action {
+                        UiAction::Quit => break 'main Ok(()),
+                        UiAction::Client(cmd) => {
+                            cmd_tx.send(cmd).ok();
+                        }
+                        UiAction::RestartRobotCode { host, user, cmd } => {
+                            ops::spawn_restart(toast_tx.clone(), host, user, cmd);
+                        }
+                        UiAction::ClearTerminal => {
+                            terminal.clear()?;
+                        }
+                        UiAction::OpenEditor(path) => {
+                            app.flush_config_saver();
+                            match run_editor(&path, &mut terminal, headless) {
+                                Err(e) => {
+                                    app.toast(app::ToastKind::Error, format!("editor: {}", e));
+                                }
+                                Ok(()) => {
+                                    // The user just saved config.json in
+                                    // $EDITOR: reload it, otherwise the
+                                    // round-trip is a silent no-op until
+                                    // the next launch.
+                                    let (cfg, err) = config::Config::load();
+                                    match err {
+                                        None => {
+                                            app.config = cfg;
+                                            // A new walls_file/map may have
+                                            // been set in the editor —
+                                            // re-resolve geometry and
+                                            // refresh cached watchlist views.
+                                            app.reload_field_map();
+                                            app.reload_ui_settings();
+                                            app.bump_watchlist_gen();
+                                            if !headless {
+                                                let _ = set_mouse_capture(app.config.ui.mouse);
                                             }
-                                            Some(e) => {
-                                                // Mark corrupt so the next routine save/connect
-                                                // backs up the broken-but-fixable config.json to
-                                                // config.json.bak before overwriting it.
-                                                app.config.was_corrupt = true;
-                                                app.toast(
-                                                    app::ToastKind::Error,
-                                                    format!(
-                                                        "config invalid: {} — keeping previous config; fix before restarting",
-                                                        e
-                                                    ),
-                                                );
-                                            }
+                                            app.toast(
+                                                app::ToastKind::Success,
+                                                "config reloaded",
+                                            );
+                                        }
+                                        Some(e) => {
+                                            // Mark corrupt so the next routine save/connect
+                                            // backs up the broken-but-fixable config.json to
+                                            // config.json.bak before overwriting it.
+                                            app.config.was_corrupt = true;
+                                            app.toast(
+                                                app::ToastKind::Error,
+                                                format!(
+                                                    "config invalid: {} — keeping previous config; fix before restarting",
+                                                    e
+                                                ),
+                                            );
                                         }
                                     }
                                 }
-                                break;
                             }
-                            UiAction::None => {}
+                            break;
                         }
+                        UiAction::None => {}
                     }
                     trace!("mode-after {:?} query {:?}", app.mode, app.query);
                     next = key_rx.try_recv().ok();
@@ -553,8 +615,13 @@ async fn async_main(
     handle.abort();
     let _ = terminal.backend_mut().flush();
     if !key_tx_closed && !headless {
-        disable_raw_mode()?;
-        stdout().execute(LeaveAlternateScreen)?;
+        if MOUSE_ENABLED.swap(false, Ordering::AcqRel) {
+            let _ = stdout().execute(DisableMouseCapture);
+        }
+        if INTERACTIVE_TTY.swap(false, Ordering::AcqRel) {
+            let _ = stdout().execute(LeaveAlternateScreen);
+            let _ = disable_raw_mode();
+        }
     }
     result
 }
@@ -581,6 +648,10 @@ fn run_editor<W: Write>(
         });
 
     let _ = terminal.backend_mut().flush();
+    let was_mouse = MOUSE_ENABLED.load(Ordering::Acquire);
+    if was_mouse {
+        let _ = set_mouse_capture(false);
+    }
     disable_raw_mode()?;
     stdout().execute(LeaveAlternateScreen)?;
     let status = std::process::Command::new(&editor)
@@ -589,6 +660,9 @@ fn run_editor<W: Write>(
         .map_err(|e| anyhow::anyhow!("launch {}: {}", editor, e));
     enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
+    if was_mouse {
+        let _ = set_mouse_capture(true);
+    }
     terminal.clear()?;
     status?;
     Ok(())

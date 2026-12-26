@@ -2,10 +2,7 @@
 
 use super::centered_rect;
 use super::hud::fmt_delta;
-use super::theme::{
-    bold, dim, muted, plain, AMBER, BORDER_GREY, CYAN, FIELD_BLUE, FIELD_PERIMETER, FIELD_RED,
-    MARK_GREY, MUTED, OVERLAY_MEMBERS, ROBOT_BLUE, ROBOT_RED,
-};
+use super::theme::{bold, dim, muted, plain, Theme};
 use super::watchlist::short_name;
 use crate::app::App;
 use ratatui::layout::Rect;
@@ -92,6 +89,7 @@ pub(super) struct FieldMember {
 /// Resolve the member list for the field card at `head`: itself alone, or
 /// every overlay-group member (in watchlist order) when merged.
 pub(super) fn field_members_ui(app: &App, head: &str) -> Vec<FieldMember> {
+    let th = &app.theme;
     let topics = app.field_members(head);
     let multi = topics.len() > 1;
     topics
@@ -99,14 +97,14 @@ pub(super) fn field_members_ui(app: &App, head: &str) -> Vec<FieldMember> {
         .enumerate()
         .map(|(i, t)| {
             let (color, trail) = if multi {
-                OVERLAY_MEMBERS[i % OVERLAY_MEMBERS.len()]
+                th.overlay_members[i % th.overlay_members.len()]
             } else {
                 let c = match app.fms_red {
-                    Some(true) => ROBOT_RED,
-                    Some(false) => ROBOT_BLUE,
-                    None => CYAN,
+                    Some(true) => th.robot_red,
+                    Some(false) => th.robot_blue,
+                    None => th.cyan,
                 };
-                (c, MUTED)
+                (c, th.muted)
             };
             let is_pose_array = matches!(
                 app.store.topics.get(t).and_then(|td| td.current.as_ref()),
@@ -138,16 +136,17 @@ pub(super) fn render_field_card(
     sel: bool,
     now: std::time::Instant,
 ) {
-    let accent = if focused { CYAN } else { AMBER };
+    let th = &app.theme;
+    let accent = if focused { th.cyan } else { th.amber };
     let border_style = if sel {
         Style::default().fg(accent).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(BORDER_GREY)
+        Style::default().fg(th.border_grey)
     };
     let title_style = if sel {
         Style::default().fg(accent).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(MUTED)
+        Style::default().fg(th.muted)
     };
     let multi = members.len() > 1;
     let mut title = short_name(head, rect.width.saturating_sub(2) as usize);
@@ -195,7 +194,7 @@ pub(super) fn render_field_card(
             let piece_w = sep.chars().count() + dot.chars().count() + name.chars().count();
             if used + piece_w <= max_w {
                 if !sep.is_empty() {
-                    spans.push(muted(sep));
+                    spans.push(muted(sep, th));
                 }
                 spans.push(Span::styled(dot, Style::default().fg(m.color)));
                 spans.push(plain(name));
@@ -205,13 +204,13 @@ pub(super) fn render_field_card(
                 let min_need = sep.chars().count() + dot.chars().count() + 1;
                 if rem >= min_need {
                     if !sep.is_empty() {
-                        spans.push(muted(sep));
+                        spans.push(muted(sep, th));
                     }
                     spans.push(Span::styled(dot, Style::default().fg(m.color)));
                     let name_budget = rem - sep.chars().count() - dot.chars().count();
                     spans.push(plain(super::watchlist::ellipsize(name, name_budget)));
                 } else if rem >= 1 {
-                    spans.push(dim("…"));
+                    spans.push(dim("…", th));
                 }
                 break;
             }
@@ -230,10 +229,10 @@ pub(super) fn render_field_card(
             .map(fmt_delta)
             .unwrap_or_else(|| "--".into());
         Line::from(vec![
-            muted(ty),
-            muted("  "),
-            muted(hz),
-            muted(format!("  \u{394} {}", age)),
+            muted(ty, th),
+            muted("  ", th),
+            muted(hz, th),
+            muted(format!("  \u{394} {}", age), th),
         ])
     };
     f.render_widget(Paragraph::new(meta), meta_area);
@@ -269,12 +268,13 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
     // struct:SwerveModuleStates topic feeds ALL field cards; zero or
     // multiple candidates draw no vectors rather than an ambiguous one.
     let swerve = app.store.single_swerve_states();
+    let th = &app.theme;
     let key = FieldBgKey {
         field_map_gen: app.field_map_gen,
         red,
         w: area.width,
         h: area.height,
-        theme_gen: 0,
+        theme_gen: app.theme_gen,
     };
     let local_area = Rect::new(0, 0, area.width, area.height);
     let dst = f.buffer_mut();
@@ -303,16 +303,16 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
                                 y1: seg[0].1,
                                 x2: fx(seg[1].0),
                                 y2: seg[1].1,
-                                color: MARK_GREY,
+                                color: th.mark_grey,
                             });
                         }
                     }
                     // Walls: perimeter bright, obstacles tinted by alliance half.
                     for (wall, kind) in app.field_map.walls.iter().zip(&app.field_map.wall_kinds) {
                         let color = match kind {
-                            crate::field::WallKind::Perimeter => FIELD_PERIMETER,
-                            crate::field::WallKind::BlueHalf => FIELD_BLUE,
-                            crate::field::WallKind::RedHalf => FIELD_RED,
+                            crate::field::WallKind::Perimeter => th.field_perimeter,
+                            crate::field::WallKind::BlueHalf => th.field_blue,
+                            crate::field::WallKind::RedHalf => th.field_red,
                         };
                         for seg in wall.windows(2) {
                             ctx.draw(&CanvasLine {
@@ -690,7 +690,7 @@ fn swerve_vector_segments(
 /// Enlarged field view: a near-fullscreen popup with the field and a
 /// per-member legend (live x/y/theta). Opened with `f` from a hovered
 /// field card; the same key (or Esc) closes it.
-pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
+pub(super) fn draw_field_view(f: &mut Frame, app: &mut App) {
     let Some(head) = app.field_view.clone() else {
         return;
     };
@@ -704,6 +704,8 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
         (root.width.saturating_mul(96) / 100).max(40),
         (root.height.saturating_mul(94) / 100).max(12),
     );
+    app.layout.overlay_rect = Some(area);
+    let th = &app.theme;
     f.render_widget(Clear, area);
     let title = if members.len() > 1 {
         format!(" FIELD VIEW - overlay ({} topics) ", members.len())
@@ -712,10 +714,10 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
     };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(CYAN).add_modifier(Modifier::BOLD))
+        .border_style(Style::default().fg(th.cyan).add_modifier(Modifier::BOLD))
         .title(Span::styled(
             title,
-            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            Style::default().fg(th.cyan).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -807,6 +809,7 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
                 readout,
                 readout_is_dim,
                 max_w,
+                th,
             ));
         }
         if overflow > 0 {
@@ -818,14 +821,14 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
             } else {
                 more
             };
-            lines.push(Line::from(dim(more_disp)));
+            lines.push(Line::from(dim(more_disp, th)));
         }
         f.render_widget(Paragraph::new(lines), legend_area);
     }
     if footer_area.height > 0 {
         // Left-aligned so bottom-right toasts cannot cover the close hint.
         f.render_widget(
-            Paragraph::new(Line::from(dim("v card  f/Esc close")))
+            Paragraph::new(Line::from(dim("v card  f/Esc close", th)))
                 .alignment(ratatui::layout::Alignment::Left),
             footer_area,
         );
@@ -841,13 +844,14 @@ fn format_field_view_legend_line(
     readout: String,
     readout_is_dim: bool,
     max_w: usize,
+    th: &Theme,
 ) -> Line<'static> {
     if max_w == 0 {
         return Line::default();
     }
     let readout_span = |s: String| {
         if readout_is_dim {
-            dim(s)
+            dim(s, th)
         } else {
             bold(s)
         }

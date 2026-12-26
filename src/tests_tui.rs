@@ -2788,3 +2788,386 @@ fn field2d_type_revocation_reverts_robot_to_numeric_card() {
     assert!(t.app.field_reading("SmartDashboard/Field/Robot").is_none());
     assert_eq!(braille_chars(&t.text()), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Wave C: UiSettings, Theme palettes/overrides, SettingsView, mouse support,
+// and theme_gen FIELD_BG_CACHE invalidation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ui_settings_defaults_roundtrip_and_clamping() {
+    use crate::config::{Config, UiSettings};
+
+    let d = UiSettings::default();
+    assert_eq!(d.tree_width_pct, 35);
+    assert_eq!(d.tree_height_pct, 70);
+    assert_eq!(d.theme, "default");
+    assert!(d.colors.is_empty());
+    assert!(d.mouse);
+
+    // Missing `ui` section deserializes cleanly to defaults.
+    let minimal: Config = serde_json::from_str("{}").expect("empty config json");
+    assert_eq!(minimal.ui, d);
+
+    // Custom `ui` round-trips through serde_json.
+    let mut cfg = Config::with_defaults();
+    cfg.ui.tree_width_pct = 48;
+    cfg.ui.tree_height_pct = 55;
+    cfg.ui.theme = "colorblind".into();
+    cfg.ui.colors.insert("amber".into(), "#E69F00".into());
+    cfg.ui.mouse = false;
+    let json = serde_json::to_string(&cfg).expect("serialize config");
+    let decoded: Config = serde_json::from_str(&json).expect("deserialize config");
+    assert_eq!(decoded.ui, cfg.ui);
+
+    // Clamping bounds: width 20..=60, height 30..=85.
+    let mut t = Tui::new();
+    t.app.config.ui.tree_width_pct = 10;
+    t.app.config.ui.tree_height_pct = 5;
+    assert_eq!(t.app.clamped_tree_splits(), (20, 30));
+
+    t.app.config.ui.tree_width_pct = 90;
+    t.app.config.ui.tree_height_pct = 99;
+    assert_eq!(t.app.clamped_tree_splits(), (60, 85));
+
+    // Clamped split actually drives layout geometry.
+    t.render();
+    let wide_tree = t.app.layout.tree_area.width;
+    let tall_tree = t.app.layout.tree_area.height;
+    t.app.config.ui.tree_width_pct = 10;
+    t.app.config.ui.tree_height_pct = 5;
+    t.render();
+    assert!(t.app.layout.tree_area.width < wide_tree);
+    assert!(t.app.layout.tree_area.height < tall_tree);
+}
+
+#[test]
+fn theme_palettes_overrides_and_aggregated_warn_toast() {
+    use crate::app::ToastKind;
+    use crate::config::UiSettings;
+    use crate::ui::theme::Theme;
+    use ratatui::style::Color;
+
+    // Default palette preserves exact legacy semantic colors.
+    let def = Theme::default_palette();
+    assert_eq!(def.err, Color::Red);
+    assert_eq!(def.ok, Color::Green);
+    assert_eq!(def.cyan, Color::Cyan);
+    assert_eq!(def.amber, Color::Rgb(0xFA, 0xBD, 0x2F));
+    assert_eq!(def.bool_false, Color::Rgb(0xB8, 0x4A, 0x3A));
+
+    // Colorblind palette uses Okabe-Ito hues with zero red/green collisions.
+    let cb = Theme::colorblind_palette();
+    assert_eq!(cb.robot_blue, Color::Rgb(0x56, 0xB4, 0xE9));
+    assert_eq!(cb.robot_red, Color::Rgb(0xD5, 0x5E, 0x00));
+    assert_eq!(cb.ok, Color::Rgb(0x00, 0x9E, 0x73));
+    assert_eq!(cb.err, Color::Rgb(0xD5, 0x5E, 0x00));
+    assert_ne!(cb.ok, cb.err);
+    assert_ne!(cb.ok, cb.bool_false);
+    assert_ne!(cb.robot_blue, cb.robot_red);
+    assert_ne!(cb.field_blue, cb.field_red);
+    assert_ne!(cb.err, Color::Red);
+    assert_ne!(cb.ok, Color::Green);
+
+    // Valid hex override applies cleanly with zero warnings.
+    let mut ui = UiSettings {
+        theme: "colorblind".into(),
+        ..UiSettings::default()
+    };
+    ui.colors.insert("cyan".into(), "#112233".into());
+    let (resolved, warnings) = Theme::from_settings(&ui);
+    assert!(warnings.is_empty());
+    assert_eq!(resolved.cyan, Color::Rgb(0x11, 0x22, 0x33));
+    assert_eq!(resolved.ok, cb.ok);
+
+    // Invalid theme, hex, unknown color key, and out-of-range splits emit ONE
+    // aggregated Warn toast on reload_ui_settings().
+    let mut t = Tui::new();
+    t.app.toasts.clear();
+    t.app.config.ui.theme = "nonexistent".into();
+    t.app.config.ui.colors.insert("ok".into(), "#ZZZZZZ".into());
+    t.app
+        .config
+        .ui
+        .colors
+        .insert("bogus_slot".into(), "#010203".into());
+    t.app.config.ui.tree_width_pct = 5;
+    t.app.config.ui.tree_height_pct = 99;
+    t.app.reload_ui_settings();
+    assert_eq!(t.app.toasts.len(), 1, "{:?}", t.app.toasts);
+    assert_eq!(t.app.toasts[0].kind, ToastKind::Warn);
+    let msg = &t.app.toasts[0].msg;
+    assert!(msg.contains("nonexistent"), "{msg}");
+    assert!(msg.contains("#ZZZZZZ"), "{msg}");
+    assert!(msg.contains("bogus_slot"), "{msg}");
+    assert!(msg.contains("tree_width_pct"), "{msg}");
+    assert!(msg.contains("tree_height_pct"), "{msg}");
+}
+
+#[test]
+fn settings_view_shows_ui_summary_link_diagnostic_and_scrolls_at_90x20() {
+    use crate::config::SavedTarget;
+    use std::time::{Duration, Instant};
+
+    let mut t = Tui::with_size(90, 20);
+    t.app.config.ui.theme = "colorblind".into();
+    t.app.config.ui.mouse = false;
+    t.app.config.ui.tree_width_pct = 40;
+    t.app.config.ui.tree_height_pct = 65;
+    t.app.config.ui.colors.insert("ok".into(), "#00AA88".into());
+    t.app.config.saved_targets = (0..14)
+        .map(|i| SavedTarget {
+            name: format!("RobotTarget{i:02}"),
+            ip: format!("10.99.86.{}", i + 2),
+        })
+        .collect();
+    t.app.config.system.restart_cmd =
+        "/usr/local/frc/bin/frcRunRobot.sh restart --with-a-very-long-flag-list-to-ellipsize"
+            .into();
+    t.app.last_link_diagnostic = Some((
+        "tcp_refused".into(),
+        "Connection refused on port 5810 by remote host with extra detail text".into(),
+        Instant::now() - Duration::from_secs(12),
+    ));
+
+    t.app.mode = Mode::SettingsView;
+    let lines = t.render();
+    let full = lines.join("\n");
+    assert!(full.contains("link:"), "{full}");
+    assert!(full.contains("DISCONNECTED"), "{full}");
+    assert!(full.contains("tcp_refused:"), "{full}");
+    assert!(full.contains("ago)"), "{full}");
+    assert!(full.contains("ui:"), "{full}");
+    assert!(full.contains("theme=colorblind"), "{full}");
+    assert!(full.contains("split=40% / 65%"), "{full}");
+    assert!(full.contains("mouse=off"), "{full}");
+    assert!(full.contains("overrides=1"), "{full}");
+    assert!(
+        full.contains("j/k scroll  [Esc] close"),
+        "expected pinned footer:\n{full}"
+    );
+    // Border remains intact at 90x20 even with long restart_cmd/diagnostic.
+    let top_row = lines
+        .iter()
+        .find(|l| l.contains("SETTINGS"))
+        .expect("SETTINGS top border");
+    let left_col = top_row.chars().position(|c| c == '┌').expect("left border");
+    let right_col = top_row
+        .chars()
+        .enumerate()
+        .filter(|&(_, c)| c == '┐')
+        .map(|(i, _)| i)
+        .last()
+        .expect("right border");
+    let footer_row = lines
+        .iter()
+        .find(|l| l.contains("j/k scroll  [Esc] close"))
+        .expect("footer row");
+    assert_eq!(footer_row.chars().nth(left_col), Some('│'), "{footer_row}");
+    assert_eq!(footer_row.chars().nth(right_col), Some('│'), "{footer_row}");
+
+    // Scrolling advances down to reveal later targets and system row while footer stays pinned.
+    assert_eq!(t.app.settings_scroll, 0);
+    for _ in 0..10 {
+        t.key(KeyCode::Char('j'));
+    }
+    let scrolled_lines = t.render();
+    let scrolled_full = scrolled_lines.join("\n");
+    assert!(t.app.settings_scroll > 0);
+    assert!(scrolled_full.contains("RobotTarget13"), "{scrolled_full}");
+    assert!(scrolled_full.contains("system"), "{scrolled_full}");
+    assert!(
+        scrolled_full.contains("j/k scroll  [Esc] close"),
+        "{scrolled_full}"
+    );
+
+    // Oversized scroll value clamps cleanly during render.
+    t.app.settings_scroll = 999;
+    let _ = t.render();
+    assert!(t.app.settings_scroll < 999);
+
+    let prev = t.app.settings_scroll;
+    t.key(KeyCode::Char('k'));
+    assert!(t.app.settings_scroll < prev);
+}
+
+#[test]
+fn mouse_navigation_preset_pills_tree_fold_watchlist_wheel_and_modal_dismiss() {
+    use crate::app::ToastKind;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let mouse = |kind: MouseEventKind, column: u16, row: u16| -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
+    };
+    let left_click = |col: u16, row: u16| mouse(MouseEventKind::Down(MouseButton::Left), col, row);
+
+    let mut t = Tui::new();
+    t.connect();
+    t.feed_battery();
+    seed_slot(&mut t, 1, "bringup", &["SmartDashboard/Battery Voltage"]);
+    t.render();
+
+    // Occupied preset pill [1] loads slot 1.
+    let pill1 = t.app.layout.preset_pills[0].expect("pill 1 rect");
+    t.app.handle_mouse(left_click(pill1.x, pill1.y));
+    assert_eq!(t.app.active_preset, Some(0));
+    assert_eq!(
+        t.app.watchlist,
+        vec![MatrixSource::Topic("SmartDashboard/Battery Voltage".into())]
+    );
+
+    // Empty preset pill [2] leaves slot 1 active and warns.
+    t.app.toasts.clear();
+    let pill2 = t.app.layout.preset_pills[1].expect("pill 2 rect");
+    t.app.handle_mouse(left_click(pill2.x, pill2.y));
+    assert_eq!(t.app.active_preset, Some(0));
+    assert_eq!(t.app.toasts.len(), 1);
+    assert_eq!(t.app.toasts[0].kind, ToastKind::Warn);
+
+    // Tree click on `[+]` glyph (col = inner.x + 1) expands directory immediately.
+    let tree_inner = t.app.layout.tree_inner;
+    assert!(!t.app.expanded.contains("SmartDashboard"));
+    t.app
+        .handle_mouse(left_click(tree_inner.x + 1, tree_inner.y));
+    assert!(t.app.expanded.contains("SmartDashboard"));
+
+    // Re-click on focused directory label folds it.
+    t.app
+        .handle_mouse(left_click(tree_inner.x + 6, tree_inner.y));
+    assert!(!t.app.expanded.contains("SmartDashboard"));
+
+    // Clicking a directory label from another pane focuses & selects without folding.
+    t.app.focus = Focus::Watchlist;
+    t.app
+        .handle_mouse(left_click(tree_inner.x + 6, tree_inner.y));
+    assert_eq!(t.app.focus, Focus::Tree);
+    assert_eq!(t.app.tree_cursor, 0);
+    assert!(!t.app.expanded.contains("SmartDashboard"));
+
+    // Clicking a topic row selects it without folding.
+    t.app
+        .handle_mouse(left_click(tree_inner.x + 1, tree_inner.y)); // expand SmartDashboard
+    t.render();
+    t.app
+        .handle_mouse(left_click(tree_inner.x + 6, tree_inner.y + 1));
+    assert_eq!(t.app.tree_cursor, 1);
+    assert!(t.app.expanded.contains("SmartDashboard"));
+
+    // Watchlist card click selects card 1.
+    t.app
+        .watchlist
+        .push(MatrixSource::Topic("SmartDashboard/kP".into()));
+    t.render();
+    let card1 = t
+        .app
+        .layout
+        .watchlist_card_rects
+        .iter()
+        .find(|(idx, _)| *idx == 1)
+        .expect("card 1 rect")
+        .1;
+    t.app.handle_mouse(left_click(card1.x + 1, card1.y + 1));
+    assert_eq!(t.app.focus, Focus::Watchlist);
+    assert_eq!(t.app.watchlist_cursor, 1);
+
+    // Wheel scroll moves watchlist cursor up and tree cursor down.
+    let watch_area = t.app.layout.watchlist_area;
+    t.app.handle_mouse(mouse(
+        MouseEventKind::ScrollUp,
+        watch_area.x + 1,
+        watch_area.y + 1,
+    ));
+    assert_eq!(t.app.watchlist_cursor, 0);
+
+    let tree_area = t.app.layout.tree_area;
+    t.app.tree_cursor = 0;
+    t.app.handle_mouse(mouse(
+        MouseEventKind::ScrollDown,
+        tree_area.x + 1,
+        tree_area.y + 1,
+    ));
+    assert_eq!(t.app.tree_cursor, 3);
+
+    // SettingsView wheel scrolls settings_scroll; click inside keeps modal open;
+    // click outside dismisses AND swallows click without touching background pane.
+    t.app.focus = Focus::Tree;
+    t.app.settings_scroll = 0;
+    t.app.mode = Mode::SettingsView;
+    t.render();
+    let ov = t.app.layout.overlay_rect.expect("overlay rect");
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollDown, ov.x + 2, ov.y + 2));
+    assert_eq!(t.app.settings_scroll, 1);
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollUp, ov.x + 2, ov.y + 2));
+    assert_eq!(t.app.settings_scroll, 0);
+    t.app.handle_mouse(left_click(ov.x + 2, ov.y + 2));
+    assert_eq!(t.app.mode, Mode::SettingsView);
+
+    // Pick a point inside watchlist_area but strictly outside overlay_rect.
+    let outside_x = watch_area.x + watch_area.width.saturating_sub(2);
+    let outside_y = watch_area.y + 2;
+    assert!(
+        outside_x >= ov.x + ov.width || outside_y < ov.y,
+        "expected outside click point ({outside_x}, {outside_y}) outside {ov:?}"
+    );
+    t.app.handle_mouse(left_click(outside_x, outside_y));
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!(
+        t.app.focus,
+        Focus::Tree,
+        "dismiss click must not focus background watchlist pane"
+    );
+}
+
+#[test]
+fn theme_gen_change_invalidates_field_bg_cache_wall_color() {
+    use crate::ui::theme::Theme;
+    use ratatui::style::Color;
+
+    let mut t = Tui::new();
+    t.connect();
+    feed_pose2d(&mut t, "Drive/Pose2d", 2.0, 4.0, 0.0);
+    t.pin_via_search("Drive/Pose2d");
+    t.render();
+
+    let old_perim = Theme::default_palette().field_perimeter;
+    let new_perim = Color::Rgb(0x12, 0xAB, 0x34);
+    let has_fg = |buf: &ratatui::buffer::Buffer, c: Color| {
+        buf.content.iter().any(|cell| {
+            cell.fg == c
+                && cell
+                    .symbol()
+                    .chars()
+                    .any(|ch| ('\u{2800}'..='\u{28FF}').contains(&ch))
+        })
+    };
+    assert!(
+        has_fg(t.term.backend().buffer(), old_perim),
+        "expected cached field perimeter color in braille buffer"
+    );
+
+    let prev_gen = t.app.theme_gen;
+    t.app
+        .config
+        .ui
+        .colors
+        .insert("field_perimeter".into(), "#12AB34".into());
+    t.app.reload_ui_settings();
+    assert_ne!(t.app.theme_gen, prev_gen);
+
+    t.render();
+    assert!(
+        has_fg(t.term.backend().buffer(), new_perim),
+        "expected updated field perimeter color after theme_gen bump"
+    );
+    assert!(
+        !has_fg(t.term.backend().buffer(), old_perim),
+        "stale cached field perimeter color should be replaced"
+    );
+}
