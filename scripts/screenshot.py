@@ -342,13 +342,10 @@ def _snapshot_lines(screen, lock=None):
     return list(screen.display)
 
 
-def find_box_bounds(screen, title_substr, pad_x=2, pad_y=1, lock=None, lines=None):
+def _locate_box_bounds(lines, title_substr, pad_x=2, pad_y=1):
     """Locate the enclosing plain box-drawing rectangle containing `title_substr`
-    on its top border, and return clamped inclusive-exclusive cell bounds
-    `(x0, y0, x1, y1)`. Falls back to full screen with a warning if not found.
+    on its top border, returning clamped `(x0, y0, x1, y1)` or `None`.
     """
-    if lines is None:
-        lines = _snapshot_lines(screen, lock)
     stop_left = frozenset(("┐", "│", "┘", "└"))
     stop_right = frozenset(("┌", "│", "┘", "└"))
 
@@ -403,12 +400,34 @@ def find_box_bounds(screen, title_substr, pad_x=2, pad_y=1, lock=None, lines=Non
                         return (cx0, cy0, cx1, cy1)
                     break
 
+    return None
+
+
+def find_box_bounds(screen, title_substr, pad_x=2, pad_y=1, lock=None, lines=None):
+    """Locate the enclosing plain box-drawing rectangle containing `title_substr`
+    on its top border, and return clamped inclusive-exclusive cell bounds
+    `(x0, y0, x1, y1)`. Falls back to full screen with a warning if not found.
+    """
+    if lines is None:
+        lines = _snapshot_lines(screen, lock)
+    bounds = _locate_box_bounds(lines, title_substr, pad_x=pad_x, pad_y=pad_y)
+    if bounds is not None:
+        return bounds
     print(
         f"warning: box bounds not found for {title_substr!r}; using full screen",
         file=sys.stderr,
         flush=True,
     )
     return (0, 0, COLS, ROWS)
+
+
+def box_text(lines, title_substr):
+    """Return joined interior text of the box titled `title_substr`, or ''."""
+    bounds = _locate_box_bounds(lines, title_substr, pad_x=0, pad_y=0)
+    if bounds is None:
+        return ""
+    x0, y0, x1, y1 = bounds
+    return "\n".join(line[x0 + 1 : x1 - 1] for line in lines[y0 + 1 : y1 - 1])
 
 
 def render_png(screen, path, crop_cells=None, fonts=None, lock=None, cells=None):
@@ -577,6 +596,51 @@ def tree_pane_lines(lines):
             break
         out.append(chunk)
     return out
+
+
+def inspect_pane_text(lines):
+    """Slice left INSPECT dock interior rows and return joined text."""
+    header_idx = None
+    right_col = None
+    stop_right = frozenset(("┌", "│", "┘", "└"))
+    for idx, ln in enumerate(lines):
+        if not ln.startswith("┌"):
+            continue
+        end_col = -1
+        scan_limit = len(ln)
+        for col in range(1, len(ln)):
+            ch = ln[col]
+            if ch == "┐":
+                end_col = col
+                scan_limit = col
+                break
+            if ch in stop_right:
+                scan_limit = col
+                break
+        pos = ln.find(" INSPECT ", 0, scan_limit)
+        if pos != -1:
+            header_idx = idx
+            if end_col > 1:
+                right_col = end_col
+            break
+    if header_idx is None:
+        return ""
+    start = header_idx + 1
+    if right_col is None:
+        default_right = max(20, (COLS * 35) // 100)
+        max_right = default_right + 4
+        if start < len(lines):
+            col = lines[start].find("│", 1)
+            if 1 < col <= max_right:
+                right_col = col
+        if right_col is None:
+            right_col = default_right
+    out = []
+    for ln in lines[start:]:
+        if ln.startswith("└"):
+            break
+        out.append(ln[1:right_col])
+    return "\n".join(out)
 
 
 def tree_cursor_row(lines):
@@ -752,26 +816,6 @@ def run_capture(binary, out_dir):
                 dump_failure(f"failed sending key {keys!r}: {exc}")
                 raise CaptureError(f"failed sending key {keys!r}: {exc}") from exc
 
-        def step_tree_until(target_label, desc):
-            def on_target():
-                return any(
-                    "> " in ln and target_label in ln
-                    for ln in tree_pane_lines(get_lines())
-                )
-
-            for _ in range(10):
-                if on_target():
-                    break
-                prev_row = tree_cursor_row(get_lines())
-                send("j")
-                wait(
-                    lambda r=prev_row: (
-                        on_target() or tree_cursor_row(get_lines()) != r
-                    ),
-                    timeout=0.5,
-                )
-            require(on_target, desc, timeout=3.0)
-
         try:
             with open(server_log_path, "w", encoding="utf-8") as server_log, open(
                 riont_log_path, "w", encoding="utf-8"
@@ -838,45 +882,75 @@ def run_capture(binary, out_dir):
                     timeout=20.0,
                 )
 
-                # 2. Activate preset slot 1 ([1:Match]) and return focus to Tree.
-                # load_preset_slot moves focus to Watchlist, so send TAB back.
+                # 2. Activate preset slot 1 ([1:Match]).
                 send("1")
                 require(
                     lambda: "[1:Match]" in get_lines()[0],
                     "preset slot 1 ([1:Match]) active in HUD",
                     timeout=5.0,
                 )
-                send("TAB")
+
+                # 3. Jump to SmartDashboard/Battery Voltage via search ('/' works
+                # globally from Watchlist; RET focuses Tree, expands SmartDashboard,
+                # selects the topic, and populates INSPECT).
+                send("/")
                 require(
-                    lambda: tree_cursor_row(get_lines()) is not None,
-                    "focus returned to TOPIC TREE with visible cursor row",
+                    lambda: "search —" in get_text(),
+                    "search overlay open",
+                    timeout=5.0,
+                )
+                send("Battery")
+
+                def search_query_matched():
+                    rows = box_text(get_lines(), "search —").splitlines()
+                    return (
+                        bool(rows)
+                        and rows[0].rstrip() == "/Battery"
+                        and any(
+                            "SmartDashboard/Battery Voltage" in row
+                            for row in rows[1:]
+                        )
+                    )
+
+                require(
+                    search_query_matched,
+                    "search query '/Battery' matched SmartDashboard/Battery Voltage",
+                    timeout=5.0,
+                )
+                send("RET")
+
+                def tree_jumped_to_battery():
+                    lines = get_lines()
+                    return (
+                        "search —" not in "\n".join(lines)
+                        and any(
+                            "> " in ln and "Battery Voltage" in ln
+                            for ln in tree_pane_lines(lines)
+                        )
+                    )
+
+                require(
+                    tree_jumped_to_battery,
+                    "tree cursor jumped to expanded SmartDashboard/Battery Voltage",
                     timeout=5.0,
                 )
 
-                # 3. Expand SmartDashboard and select live Battery Voltage topic.
-                step_tree_until(
-                    "SmartDashboard",
-                    "tree cursor positioned on SmartDashboard",
-                )
-                send("l")
+                def inspect_has_battery():
+                    inspect_text = inspect_pane_text(get_lines())
+                    return all(
+                        label in inspect_text
+                        for label in (
+                            "SmartDashboard/Battery Voltage",
+                            "Path:",
+                            "Type:",
+                            "Rate:",
+                            "Value:",
+                        )
+                    )
+
                 require(
-                    lambda: any(
-                        "Battery Voltage" in ln
-                        for ln in tree_pane_lines(get_lines())
-                    ),
-                    "Battery Voltage visible in expanded SmartDashboard subtree",
-                    timeout=5.0,
-                )
-                step_tree_until(
-                    "Battery Voltage",
-                    "tree cursor positioned on live Battery Voltage topic",
-                )
-                require(
-                    lambda: all(
-                        label in get_text()
-                        for label in ("Path:", "Type:", "Rate:", "Value:")
-                    ),
-                    "INSPECT dock populated with live topic metadata",
+                    inspect_has_battery,
+                    "INSPECT dock populated with SmartDashboard/Battery Voltage metadata",
                     timeout=5.0,
                 )
 
@@ -901,9 +975,20 @@ def run_capture(binary, out_dir):
 
                 # 4. Enlarged field view: focus Watchlist, jump to pose card, press f.
                 send("TAB")
-                time.sleep(0.2)
+                require(
+                    lambda: tree_cursor_row(get_lines()) is None,
+                    "focus moved to WATCHLIST",
+                    timeout=5.0,
+                )
                 send("G")
-                time.sleep(0.2)
+                require(
+                    lambda: (
+                        "SmartDashboard/botpose_wpiblue"
+                        in inspect_pane_text(get_lines())
+                    ),
+                    "watchlist cursor moved to botpose_wpiblue",
+                    timeout=5.0,
+                )
                 send("f")
                 require(
                     lambda: "FIELD VIEW" in get_text(),
@@ -944,15 +1029,20 @@ def run_capture(binary, out_dir):
                     "command palette opened",
                     timeout=5.0,
                 )
-                for ch in ("s", "e", "t"):
-                    send(ch)
-                    time.sleep(0.08)
+                send("set")
+
+                def palette_filtered_to_set():
+                    text = get_text()
+                    return (
+                        "> set" in text
+                        and "Settings: Open Configuration" in text
+                    )
+
                 require(
-                    lambda: "Settings: Open Configuration" in get_text(),
-                    "command palette filtered to Settings: Open Configuration",
+                    palette_filtered_to_set,
+                    "command palette filtered to '> set' / Settings: Open Configuration",
                     timeout=5.0,
                 )
-                time.sleep(0.15)
                 palette_lines, palette_cells = get_snapshot()
                 palette_bounds = find_box_bounds(
                     screen, " commands ", pad_x=0, pad_y=0, lines=palette_lines
