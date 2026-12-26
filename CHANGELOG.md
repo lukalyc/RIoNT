@@ -133,10 +133,11 @@ it by `scripts/release.sh` when the batch is ready to ship.
   `hud_bg`, `fg`, `selection_bg`, and `selection_fg`. Styled themes (and custom
   `ui.colors.bg` overrides) also sync the terminal window's outer background
   color via OSC 11 (eliminating dark margins/padding around the dashboard in
-  Windows Terminal (including Windows 11 Default Terminal sessions), iTerm2,
-  Kitty, Alacritty, WezTerm, Ghostty, Konsole, VTE, etc.) and restore it
-  cleanly via OSC 111 on exit, crash, suspending to an external editor, or
-  switching back to `default`/`colorblind`. `default` and `colorblind` keep
+  Windows Terminal, Windows 11 Default Terminal sessions, iTerm2, Kitty,
+  Alacritty, WezTerm, Ghostty, Konsole, VTE, etc.) and restore it cleanly via
+  OSC 111 on exit, crash, suspending to an external editor, or switching back
+  to `default`/`colorblind`. `default`, `colorblind`, and standalone legacy
+  Command Prompt windows (even when launched from a modern terminal) keep
   terminal-default backgrounds.
 - **Lower CPU usage and snappier rendering.** RIONT now redraws only when input
   or data changes with buffered terminal writes, caches static field-map

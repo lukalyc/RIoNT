@@ -71,8 +71,8 @@ fn non_empty(env: &impl Fn(&str) -> Option<String>, key: &str) -> bool {
     env(key).is_some_and(|v| !v.is_empty())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 // PseudoConsole and VisibleLegacyConhost are constructed via Win32 FFI on Windows (and in tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 enum WindowsConsoleKind {
     PseudoConsole,
@@ -97,9 +97,10 @@ fn classify_windows_console_class(class_name: &str, visible: bool) -> WindowsCon
 
 /// Inspect the attached Windows console window class.
 ///
-/// `PseudoConsoleWindow` catches Windows Terminal sessions launched via Windows 11 Default
-/// Terminal (`defterm`) handoff where `WT_SESSION` is unset (`microsoft/terminal#13006`).
-/// `VisibleLegacyConhost` blocks standalone legacy `conhost.exe` even when `WT_SESSION` or
+/// `PseudoConsoleWindow` matches headless ConPTY hosts broadly — not solely Windows Terminal,
+/// because no WT-specific window class is exposed when `WT_SESSION` is unset under Windows 11
+/// Default Terminal (`defterm`) handoff (`microsoft/terminal#13006`).
+/// `VisibleLegacyConhost` skips visible standalone legacy `conhost.exe` even when `WT_SESSION` or
 /// `TERM_PROGRAM` leaked into the child environment via `start cmd`.
 #[cfg(windows)]
 fn detect_windows_console() -> WindowsConsoleKind {
@@ -126,7 +127,7 @@ fn detect_windows_console() -> WindowsConsoleKind {
     // SAFETY: `hwnd` is non-null from `GetConsoleWindow`, `buf` is valid writable UTF-16 storage
     // of length `buf.len()`, and `buf.len()` (64) fits in `i32`.
     let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    if len <= 0 || (len as usize) >= buf.len() {
+    if len <= 0 || (len as usize) >= buf.len() - 1 {
         return WindowsConsoleKind::Other;
     }
 
@@ -579,6 +580,11 @@ mod tests {
             WindowsConsoleKind::PseudoConsole,
             env_from(&[])
         ));
+        assert!(supports_osc11_reset_for(
+            true,
+            WindowsConsoleKind::PseudoConsole,
+            env_from(&[("TERM", "xterm-256color"), ("STY", "")])
+        ));
         // Blocklisted TERM and GNU Screen STY still override PseudoConsole.
         for term in [
             "dumb",
@@ -629,6 +635,11 @@ mod tests {
             true,
             WindowsConsoleKind::VisibleLegacyConhost,
             env_from(&[("TERM_PROGRAM", "mintty")])
+        ));
+        assert!(!supports_osc11_reset_for(
+            true,
+            WindowsConsoleKind::VisibleLegacyConhost,
+            env_from(&[("SSH_CONNECTION", "10.0.0.1 1234 10.0.0.2 22")])
         ));
     }
 
