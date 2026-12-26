@@ -200,7 +200,7 @@ def verify_binary_bytes(data: bytes, target: str, require_static_crt: bool) -> N
                     f"Windows binary dynamically links CRT DLLs ({bad}); "
                     "build with RUSTFLAGS='-C target-feature=+crt-static'"
                 )
-    elif target == "x86_64-unknown-linux-gnu":
+    elif target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
         if len(data) < 20 or data[:4] != b"\x7fELF":
             raise AssertionError("Linux binary missing ELF magic")
         if data[4] != 2 or data[5] != 1:
@@ -208,9 +208,13 @@ def verify_binary_bytes(data: bytes, target: str, require_static_crt: bool) -> N
                 f"Expected 64-bit LE ELF (class=2, data=1), got ({data[4]}, {data[5]})"
             )
         e_machine = struct.unpack_from("<H", data, 18)[0]
-        if e_machine != 0x3E:
+        if target.startswith("aarch64-"):
+            expected_machine, arch_label = 0xB7, "aarch64"
+        else:
+            expected_machine, arch_label = 0x3E, "x86_64"
+        if e_machine != expected_machine:
             raise AssertionError(
-                f"Expected ELF e_machine 0x3e (x86_64), got 0x{e_machine:x}"
+                f"Expected ELF e_machine 0x{expected_machine:x} ({arch_label}), got 0x{e_machine:x}"
             )
     elif target in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
         if len(data) < 16:

@@ -33,6 +33,9 @@ detect_target() {
                 x86_64|amd64)
                     printf '%s' "x86_64-linux-gnu"
                     ;;
+                aarch64|arm64)
+                    printf '%s' "aarch64-linux-gnu"
+                    ;;
                 *)
                     err "Unsupported Linux architecture '$arch'. Build from source with: cargo install --git $REPO_URL.git"
                     ;;
