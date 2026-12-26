@@ -711,6 +711,7 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &mut App) {
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
     let title = if members.len() > 1 {
         format!(" FIELD VIEW - overlay ({} topics) ", members.len())
     } else {

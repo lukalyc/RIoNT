@@ -141,7 +141,7 @@ impl Theme {
 
     /// Returns `true` when the theme defines explicit selection colors rather than `REVERSED`.
     pub fn has_custom_selection(&self) -> bool {
-        self.selection_bg != Color::Reset || self.selection_fg != Color::Reset
+        self.selection_bg != Color::Reset && self.selection_fg != Color::Reset
     }
 
     /// Style for a selected row or highlighted token.
@@ -252,25 +252,25 @@ impl Theme {
             selection_bg: Color::Rgb(0x50, 0x49, 0x45),
             selection_fg: Color::Rgb(0xFB, 0xF1, 0xC7),
             muted: Color::Rgb(0xA8, 0x99, 0x84),
-            border_grey: Color::Rgb(0x50, 0x49, 0x45),
+            border_grey: Color::Rgb(0x66, 0x5E, 0x58),
             mark_grey: Color::Rgb(0x44, 0x3E, 0x3B),
             field_perimeter: Color::Rgb(0xD5, 0xC4, 0xA1),
             field_blue: Color::Rgb(0x45, 0x85, 0x88),
             field_red: Color::Rgb(0xCC, 0x24, 0x1D),
             robot_blue: Color::Rgb(0x83, 0xA5, 0x98),
-            robot_red: Color::Rgb(0xFB, 0x49, 0x34),
+            robot_red: Color::Rgb(0xFE, 0x6F, 0x59),
             overlay_members: [
                 (Color::Rgb(0x83, 0xA5, 0x98), Color::Rgb(0x3D, 0x5B, 0x5C)), // aqua
                 (Color::Rgb(0xFA, 0xBD, 0x2F), Color::Rgb(0x66, 0x52, 0x24)), // yellow
-                (Color::Rgb(0xB8, 0xBB, 0x26), Color::Rgb(0x4C, 0x52, 0x21)), // green
-                (Color::Rgb(0xD3, 0x86, 0x9B), Color::Rgb(0x63, 0x3D, 0x4A)), // purple
+                (Color::Rgb(0xB8, 0xBB, 0x26), Color::Rgb(0x4E, 0x55, 0x22)), // green
+                (Color::Rgb(0xD3, 0x86, 0x9B), Color::Rgb(0x6F, 0x45, 0x53)), // purple
             ],
             amber: Color::Rgb(0xFA, 0xBD, 0x2F),
             cyan: Color::Rgb(0x83, 0xA5, 0x98),
             ok: Color::Rgb(0xB8, 0xBB, 0x26),
-            err: Color::Rgb(0xFB, 0x49, 0x34),
+            err: Color::Rgb(0xFE, 0x6F, 0x59),
             warn: Color::Rgb(0xFE, 0x80, 0x19),
-            bool_false: Color::Rgb(0xD6, 0x5D, 0x0E),
+            bool_false: Color::Rgb(0xF1, 0x77, 0x27),
         }
     }
 
@@ -285,26 +285,26 @@ impl Theme {
             fg: Color::Rgb(0xEC, 0xEF, 0xF4),
             selection_bg: Color::Rgb(0x4C, 0x56, 0x6A),
             selection_fg: Color::Rgb(0xEC, 0xEF, 0xF4),
-            muted: Color::Rgb(0x98, 0xA4, 0xBD),
+            muted: Color::Rgb(0xA5, 0xB0, 0xC5),
             border_grey: Color::Rgb(0x61, 0x6E, 0x88),
             mark_grey: Color::Rgb(0x54, 0x60, 0x78),
             field_perimeter: Color::Rgb(0xD8, 0xDE, 0xE9),
             field_blue: Color::Rgb(0x5E, 0x81, 0xAC),
             field_red: Color::Rgb(0xBF, 0x61, 0x6A),
             robot_blue: Color::Rgb(0x88, 0xC0, 0xD0),
-            robot_red: Color::Rgb(0xD9, 0x70, 0x79),
+            robot_red: Color::Rgb(0xE5, 0x9C, 0xA2),
             overlay_members: [
                 (Color::Rgb(0x88, 0xC0, 0xD0), Color::Rgb(0x51, 0x75, 0x82)), // frost cyan
                 (Color::Rgb(0xEB, 0xCB, 0x8B), Color::Rgb(0x7D, 0x6D, 0x4C)), // aurora yellow
-                (Color::Rgb(0xA3, 0xBE, 0x8C), Color::Rgb(0x58, 0x6A, 0x4D)), // aurora green
-                (Color::Rgb(0xB4, 0x8E, 0xAD), Color::Rgb(0x6E, 0x54, 0x6B)), // aurora purple
+                (Color::Rgb(0xA3, 0xBE, 0x8C), Color::Rgb(0x5D, 0x70, 0x51)), // aurora green
+                (Color::Rgb(0xBC, 0x9B, 0xB6), Color::Rgb(0x7E, 0x61, 0x7B)), // aurora purple
             ],
             amber: Color::Rgb(0xEB, 0xCB, 0x8B),
             cyan: Color::Rgb(0x88, 0xC0, 0xD0),
             ok: Color::Rgb(0xA3, 0xBE, 0x8C),
-            err: Color::Rgb(0xD9, 0x70, 0x79),
-            warn: Color::Rgb(0xE0, 0x92, 0x70),
-            bool_false: Color::Rgb(0xD9, 0x70, 0x79),
+            err: Color::Rgb(0xE5, 0x9C, 0xA2),
+            warn: Color::Rgb(0xE4, 0xA0, 0x82),
+            bool_false: Color::Rgb(0xE5, 0x9C, 0xA2),
         }
     }
 
@@ -319,24 +319,24 @@ impl Theme {
             fg: Color::Rgb(0xF8, 0xF8, 0xF2),
             selection_bg: Color::Rgb(0x4B, 0x4F, 0x6B),
             selection_fg: Color::Rgb(0xFF, 0xFF, 0xFF),
-            muted: Color::Rgb(0x8A, 0x99, 0xCC),
+            muted: Color::Rgb(0x92, 0xA0, 0xD0),
             border_grey: Color::Rgb(0x54, 0x59, 0x73),
             mark_grey: Color::Rgb(0x4C, 0x50, 0x6B),
             field_perimeter: Color::Rgb(0xF8, 0xF8, 0xF2),
             field_blue: Color::Rgb(0x62, 0x95, 0xD1),
             field_red: Color::Rgb(0xD9, 0x59, 0x7A),
             robot_blue: Color::Rgb(0x8B, 0xE9, 0xFD),
-            robot_red: Color::Rgb(0xFF, 0x55, 0x55),
+            robot_red: Color::Rgb(0xFF, 0x77, 0x77),
             overlay_members: [
                 (Color::Rgb(0x8B, 0xE9, 0xFD), Color::Rgb(0x3F, 0x72, 0x80)), // cyan
                 (Color::Rgb(0xF1, 0xFA, 0x8C), Color::Rgb(0x78, 0x7D, 0x42)), // yellow
                 (Color::Rgb(0x50, 0xFA, 0x7B), Color::Rgb(0x2D, 0x78, 0x44)), // green
-                (Color::Rgb(0xBD, 0x93, 0xF9), Color::Rgb(0x5E, 0x48, 0x80)), // purple
+                (Color::Rgb(0xBD, 0x93, 0xF9), Color::Rgb(0x6A, 0x52, 0x91)), // purple
             ],
             amber: Color::Rgb(0xFF, 0xB8, 0x6C),
             cyan: Color::Rgb(0x8B, 0xE9, 0xFD),
             ok: Color::Rgb(0x50, 0xFA, 0x7B),
-            err: Color::Rgb(0xFF, 0x55, 0x55),
+            err: Color::Rgb(0xFF, 0x77, 0x77),
             warn: Color::Rgb(0xF1, 0xFA, 0x8C),
             bool_false: Color::Rgb(0xFF, 0x79, 0xC6),
         }
@@ -387,25 +387,25 @@ impl Theme {
             fg: Color::Rgb(0x4C, 0x4F, 0x69),
             selection_bg: Color::Rgb(0xBC, 0xC0, 0xCC),
             selection_fg: Color::Rgb(0x1E, 0x1E, 0x2E),
-            muted: Color::Rgb(0x6C, 0x6F, 0x85),
-            border_grey: Color::Rgb(0xAC, 0xB0, 0xBE),
+            muted: Color::Rgb(0x5F, 0x61, 0x74),
+            border_grey: Color::Rgb(0x98, 0x9C, 0xAE),
             mark_grey: Color::Rgb(0xBC, 0xC0, 0xCC),
             field_perimeter: Color::Rgb(0x4C, 0x4F, 0x69),
             field_blue: Color::Rgb(0x1E, 0x66, 0xF5),
             field_red: Color::Rgb(0xD2, 0x0F, 0x39),
-            robot_blue: Color::Rgb(0x04, 0xA5, 0xE5),
-            robot_red: Color::Rgb(0xE6, 0x45, 0x53),
+            robot_blue: Color::Rgb(0x03, 0x69, 0x92),
+            robot_red: Color::Rgb(0xC1, 0x1A, 0x29),
             overlay_members: [
-                (Color::Rgb(0x1E, 0x66, 0xF5), Color::Rgb(0x8F, 0xB0, 0xF2)), // blue
-                (Color::Rgb(0xB4, 0x53, 0x09), Color::Rgb(0xE0, 0xB2, 0x7A)), // amber
-                (Color::Rgb(0x15, 0x80, 0x3D), Color::Rgb(0x7E, 0xC4, 0x96)), // green
-                (Color::Rgb(0x88, 0x39, 0xEF), Color::Rgb(0xC4, 0x9C, 0xF0)), // mauve
+                (Color::Rgb(0x1D, 0x65, 0xF5), Color::Rgb(0x8A, 0xAD, 0xF1)), // blue
+                (Color::Rgb(0x9F, 0x49, 0x08), Color::Rgb(0xDA, 0xA2, 0x5F)), // amber
+                (Color::Rgb(0x13, 0x71, 0x36), Color::Rgb(0x6F, 0xBD, 0x8A)), // green
+                (Color::Rgb(0x88, 0x39, 0xEF), Color::Rgb(0xC4, 0x9B, 0xF0)), // mauve
             ],
-            amber: Color::Rgb(0xB4, 0x53, 0x09),
-            cyan: Color::Rgb(0x0E, 0x74, 0x90),
-            ok: Color::Rgb(0x15, 0x80, 0x3D),
-            err: Color::Rgb(0xD2, 0x0F, 0x39),
-            warn: Color::Rgb(0xC2, 0x41, 0x0C),
+            amber: Color::Rgb(0x9F, 0x49, 0x08),
+            cyan: Color::Rgb(0x0D, 0x6A, 0x84),
+            ok: Color::Rgb(0x13, 0x71, 0x36),
+            err: Color::Rgb(0xC3, 0x0E, 0x35),
+            warn: Color::Rgb(0xAF, 0x3A, 0x0B),
             bool_false: Color::Rgb(0xBE, 0x12, 0x3C),
         }
     }
@@ -421,8 +421,8 @@ impl Theme {
             fg: Color::Rgb(0xC0, 0xCA, 0xF5),
             selection_bg: Color::Rgb(0x36, 0x4A, 0x82),
             selection_fg: Color::Rgb(0xFF, 0xFF, 0xFF),
-            muted: Color::Rgb(0x8B, 0x93, 0xBA),
-            border_grey: Color::Rgb(0x41, 0x48, 0x68),
+            muted: Color::Rgb(0x93, 0x9B, 0xBF),
+            border_grey: Color::Rgb(0x42, 0x4A, 0x6A),
             mark_grey: Color::Rgb(0x3B, 0x42, 0x61),
             field_perimeter: Color::Rgb(0xC0, 0xCA, 0xF5),
             field_blue: Color::Rgb(0x5A, 0x7F, 0xD6),
@@ -433,14 +433,14 @@ impl Theme {
                 (Color::Rgb(0x7D, 0xCF, 0xFF), Color::Rgb(0x35, 0x66, 0x80)), // cyan
                 (Color::Rgb(0xE0, 0xAF, 0x68), Color::Rgb(0x6B, 0x53, 0x2F)), // amber
                 (Color::Rgb(0x9E, 0xCE, 0x6A), Color::Rgb(0x4A, 0x66, 0x30)), // green
-                (Color::Rgb(0xBB, 0x9A, 0xF7), Color::Rgb(0x59, 0x46, 0x7A)), // violet
+                (Color::Rgb(0xBB, 0x9A, 0xF7), Color::Rgb(0x5B, 0x48, 0x7D)), // violet
             ],
             amber: Color::Rgb(0xE0, 0xAF, 0x68),
             cyan: Color::Rgb(0x7D, 0xCF, 0xFF),
             ok: Color::Rgb(0x9E, 0xCE, 0x6A),
             err: Color::Rgb(0xF7, 0x76, 0x8E),
             warn: Color::Rgb(0xFF, 0x9E, 0x64),
-            bool_false: Color::Rgb(0xDB, 0x4B, 0x4B),
+            bool_false: Color::Rgb(0xE5, 0x7F, 0x7F),
         }
     }
 
@@ -462,19 +462,19 @@ impl Theme {
             field_blue: Color::Rgb(0x54, 0xA2, 0xB8),
             field_red: Color::Rgb(0xC9, 0x55, 0x77),
             robot_blue: Color::Rgb(0x66, 0xD9, 0xEF),
-            robot_red: Color::Rgb(0xF9, 0x26, 0x72),
+            robot_red: Color::Rgb(0xFF, 0x64, 0x9B),
             overlay_members: [
                 (Color::Rgb(0x66, 0xD9, 0xEF), Color::Rgb(0x32, 0x6C, 0x78)), // cyan
                 (Color::Rgb(0xE6, 0xDB, 0x74), Color::Rgb(0x6E, 0x69, 0x37)), // yellow
                 (Color::Rgb(0xA6, 0xE2, 0x2E), Color::Rgb(0x50, 0x6E, 0x18)), // lime
-                (Color::Rgb(0xAE, 0x81, 0xFF), Color::Rgb(0x57, 0x40, 0x82)), // purple
+                (Color::Rgb(0xAE, 0x81, 0xFF), Color::Rgb(0x67, 0x4B, 0x99)), // purple
             ],
             amber: Color::Rgb(0xE6, 0xDB, 0x74),
             cyan: Color::Rgb(0x66, 0xD9, 0xEF),
             ok: Color::Rgb(0xA6, 0xE2, 0x2E),
-            err: Color::Rgb(0xF9, 0x26, 0x72),
+            err: Color::Rgb(0xFF, 0x64, 0x9B),
             warn: Color::Rgb(0xFD, 0x97, 0x1F),
-            bool_false: Color::Rgb(0xE3, 0x52, 0x67),
+            bool_false: Color::Rgb(0xE9, 0x79, 0x8A),
         }
     }
 
@@ -489,26 +489,26 @@ impl Theme {
             fg: Color::Rgb(0x93, 0xA1, 0xA1),
             selection_bg: Color::Rgb(0x0E, 0x4D, 0x5C),
             selection_fg: Color::Rgb(0xFD, 0xF6, 0xE3),
-            muted: Color::Rgb(0x83, 0x94, 0x96),
+            muted: Color::Rgb(0x8D, 0x9D, 0x9E),
             border_grey: Color::Rgb(0x33, 0x59, 0x66),
             mark_grey: Color::Rgb(0x25, 0x4D, 0x5C),
             field_perimeter: Color::Rgb(0x93, 0xA1, 0xA1),
             field_blue: Color::Rgb(0x26, 0x8B, 0xD2),
             field_red: Color::Rgb(0xCB, 0x4B, 0x16),
             robot_blue: Color::Rgb(0x58, 0xA6, 0xE0),
-            robot_red: Color::Rgb(0xE8, 0x5A, 0x4F),
+            robot_red: Color::Rgb(0xF2, 0x73, 0x68),
             overlay_members: [
-                (Color::Rgb(0x2A, 0xA1, 0x98), Color::Rgb(0x1A, 0x69, 0x64)), // cyan
-                (Color::Rgb(0xB5, 0x89, 0x00), Color::Rgb(0x69, 0x50, 0x12)), // yellow
-                (Color::Rgb(0x85, 0x99, 0x00), Color::Rgb(0x50, 0x5E, 0x16)), // green
-                (Color::Rgb(0xD3, 0x36, 0x82), Color::Rgb(0x8A, 0x33, 0x5E)), // magenta
+                (Color::Rgb(0x2C, 0xAB, 0xA1), Color::Rgb(0x1A, 0x69, 0x64)), // cyan
+                (Color::Rgb(0xC2, 0x93, 0x00), Color::Rgb(0x70, 0x55, 0x13)), // yellow
+                (Color::Rgb(0x8E, 0xA4, 0x00), Color::Rgb(0x50, 0x5F, 0x16)), // green
+                (Color::Rgb(0xDE, 0x67, 0xA0), Color::Rgb(0x94, 0x37, 0x64)), // magenta
             ],
-            amber: Color::Rgb(0xB5, 0x89, 0x00),
-            cyan: Color::Rgb(0x2A, 0xA1, 0x98),
-            ok: Color::Rgb(0x85, 0x99, 0x00),
-            err: Color::Rgb(0xE8, 0x5A, 0x4F),
-            warn: Color::Rgb(0xE0, 0x6E, 0x3A),
-            bool_false: Color::Rgb(0xDF, 0x58, 0x9A),
+            amber: Color::Rgb(0xC2, 0x93, 0x00),
+            cyan: Color::Rgb(0x2C, 0xAB, 0xA1),
+            ok: Color::Rgb(0x8E, 0xA4, 0x00),
+            err: Color::Rgb(0xF2, 0x73, 0x68),
+            warn: Color::Rgb(0xE4, 0x7F, 0x50),
+            bool_false: Color::Rgb(0xE4, 0x75, 0xAB),
         }
     }
 
@@ -523,24 +523,24 @@ impl Theme {
             fg: Color::Rgb(0x07, 0x36, 0x42),
             selection_bg: Color::Rgb(0xD5, 0xCE, 0xB8),
             selection_fg: Color::Rgb(0x00, 0x2B, 0x36),
-            muted: Color::Rgb(0x58, 0x6E, 0x75),
-            border_grey: Color::Rgb(0x93, 0xA1, 0xA1),
+            muted: Color::Rgb(0x50, 0x64, 0x6B),
+            border_grey: Color::Rgb(0x90, 0x9E, 0x9E),
             mark_grey: Color::Rgb(0xC6, 0xBE, 0xAA),
             field_perimeter: Color::Rgb(0x07, 0x36, 0x42),
             field_blue: Color::Rgb(0x1D, 0x6F, 0xA5),
             field_red: Color::Rgb(0xB9, 0x38, 0x22),
-            robot_blue: Color::Rgb(0x00, 0x77, 0xB6),
-            robot_red: Color::Rgb(0xC8, 0x28, 0x29),
+            robot_blue: Color::Rgb(0x00, 0x66, 0x9D),
+            robot_red: Color::Rgb(0xBA, 0x25, 0x26),
             overlay_members: [
-                (Color::Rgb(0x0D, 0x73, 0x77), Color::Rgb(0x7C, 0xB8, 0xB8)), // cyan
-                (Color::Rgb(0x9A, 0x67, 0x00), Color::Rgb(0xD6, 0xBC, 0x7A)), // amber
-                (Color::Rgb(0x4E, 0x6E, 0x00), Color::Rgb(0xA4, 0xBA, 0x6E)), // green
+                (Color::Rgb(0x0C, 0x6B, 0x6F), Color::Rgb(0x79, 0xB6, 0xB6)), // cyan
+                (Color::Rgb(0x84, 0x58, 0x00), Color::Rgb(0xCA, 0xA8, 0x53)), // amber
+                (Color::Rgb(0x4C, 0x6A, 0x00), Color::Rgb(0x9E, 0xB5, 0x65)), // green
                 (Color::Rgb(0x9E, 0x1C, 0x5B), Color::Rgb(0xD6, 0x8F, 0xB0)), // magenta
             ],
-            amber: Color::Rgb(0x9A, 0x67, 0x00),
-            cyan: Color::Rgb(0x0D, 0x73, 0x77),
-            ok: Color::Rgb(0x4E, 0x6E, 0x00),
-            err: Color::Rgb(0xC8, 0x28, 0x29),
+            amber: Color::Rgb(0x84, 0x58, 0x00),
+            cyan: Color::Rgb(0x0C, 0x6B, 0x6F),
+            ok: Color::Rgb(0x4C, 0x6A, 0x00),
+            err: Color::Rgb(0xBA, 0x25, 0x26),
             warn: Color::Rgb(0xA6, 0x3C, 0x00),
             bool_false: Color::Rgb(0x9E, 0x1C, 0x5B),
         }
@@ -585,15 +585,15 @@ impl Theme {
         Theme {
             name: "cyberpunk",
             overrides_applied: 0,
-            bg: Color::Rgb(0x14, 0x08, 0x26),
-            surface: Color::Rgb(0x1E, 0x0D, 0x38),
-            hud_bg: Color::Rgb(0x0D, 0x05, 0x1A),
+            bg: Color::Rgb(0x15, 0x08, 0x2A),
+            surface: Color::Rgb(0x26, 0x10, 0x47),
+            hud_bg: Color::Rgb(0x0B, 0x04, 0x17),
             fg: Color::Rgb(0xF5, 0xE6, 0xFF),
-            selection_bg: Color::Rgb(0x3D, 0x19, 0x6B),
+            selection_bg: Color::Rgb(0x46, 0x1E, 0x7A),
             selection_fg: Color::Rgb(0xFF, 0xF2, 0x00),
             muted: Color::Rgb(0xA7, 0x8B, 0xFA),
-            border_grey: Color::Rgb(0x54, 0x28, 0x8C),
-            mark_grey: Color::Rgb(0x3C, 0x1B, 0x66),
+            border_grey: Color::Rgb(0x57, 0x2A, 0x91),
+            mark_grey: Color::Rgb(0x44, 0x1F, 0x73),
             field_perimeter: Color::Rgb(0xF5, 0xE6, 0xFF),
             field_blue: Color::Rgb(0x00, 0xD4, 0xFF),
             field_red: Color::Rgb(0xFF, 0x2E, 0x88),
@@ -603,7 +603,7 @@ impl Theme {
                 (Color::Rgb(0x00, 0xF0, 0xFF), Color::Rgb(0x0A, 0x6E, 0x7A)), // neon cyan
                 (Color::Rgb(0xFF, 0xE6, 0x00), Color::Rgb(0x7A, 0x6E, 0x08)), // neon yellow
                 (Color::Rgb(0x05, 0xFF, 0xA1), Color::Rgb(0x0C, 0x75, 0x4F)), // neon mint
-                (Color::Rgb(0xFF, 0x2E, 0x97), Color::Rgb(0x7A, 0x18, 0x4A)), // hot pink
+                (Color::Rgb(0xFF, 0x2E, 0x97), Color::Rgb(0x87, 0x1B, 0x52)), // hot pink
             ],
             amber: Color::Rgb(0xFF, 0xE6, 0x00),
             cyan: Color::Rgb(0x00, 0xF0, 0xFF),
@@ -619,20 +619,20 @@ impl Theme {
         Theme {
             name: "matrix",
             overrides_applied: 0,
-            bg: Color::Rgb(0x05, 0x11, 0x09),
-            surface: Color::Rgb(0x0A, 0x1E, 0x11),
-            hud_bg: Color::Rgb(0x03, 0x0A, 0x05),
+            bg: Color::Rgb(0x05, 0x12, 0x0A),
+            surface: Color::Rgb(0x0D, 0x2B, 0x17),
+            hud_bg: Color::Rgb(0x02, 0x09, 0x04),
             fg: Color::Rgb(0xB8, 0xFF, 0xC8),
-            selection_bg: Color::Rgb(0x14, 0x4A, 0x26),
+            selection_bg: Color::Rgb(0x18, 0x54, 0x2B),
             selection_fg: Color::Rgb(0xFF, 0xFF, 0xFF),
-            muted: Color::Rgb(0x4D, 0xA6, 0x67),
+            muted: Color::Rgb(0x4F, 0xAA, 0x69),
             border_grey: Color::Rgb(0x1D, 0x59, 0x31),
-            mark_grey: Color::Rgb(0x16, 0x42, 0x25),
+            mark_grey: Color::Rgb(0x16, 0x43, 0x25),
             field_perimeter: Color::Rgb(0x8C, 0xFF, 0xAA),
             field_blue: Color::Rgb(0x2E, 0xB8, 0x86),
             field_red: Color::Rgb(0xB8, 0x4D, 0x4D),
             robot_blue: Color::Rgb(0x00, 0xFF, 0xA8),
-            robot_red: Color::Rgb(0xFF, 0x5C, 0x5C),
+            robot_red: Color::Rgb(0xFF, 0x65, 0x65),
             overlay_members: [
                 (Color::Rgb(0x00, 0xFF, 0x66), Color::Rgb(0x0A, 0x6E, 0x30)), // phosphor
                 (Color::Rgb(0xC8, 0xFF, 0x3D), Color::Rgb(0x58, 0x70, 0x1C)), // lime
@@ -642,9 +642,9 @@ impl Theme {
             amber: Color::Rgb(0xA8, 0xFF, 0x3E),
             cyan: Color::Rgb(0x00, 0xE5, 0xB0),
             ok: Color::Rgb(0x00, 0xFF, 0x66),
-            err: Color::Rgb(0xFF, 0x55, 0x55),
+            err: Color::Rgb(0xFF, 0x65, 0x65),
             warn: Color::Rgb(0xE0, 0xE0, 0x40),
-            bool_false: Color::Rgb(0xD4, 0x55, 0x55),
+            bool_false: Color::Rgb(0xDE, 0x7C, 0x7C),
         }
     }
 
@@ -653,15 +653,15 @@ impl Theme {
         Theme {
             name: "amber-crt",
             overrides_applied: 0,
-            bg: Color::Rgb(0x14, 0x0D, 0x04),
-            surface: Color::Rgb(0x21, 0x16, 0x07),
-            hud_bg: Color::Rgb(0x0D, 0x08, 0x02),
+            bg: Color::Rgb(0x15, 0x0E, 0x04),
+            surface: Color::Rgb(0x2B, 0x1C, 0x09),
+            hud_bg: Color::Rgb(0x0B, 0x07, 0x02),
             fg: Color::Rgb(0xFF, 0xD6, 0x8A),
-            selection_bg: Color::Rgb(0x4D, 0x32, 0x0A),
+            selection_bg: Color::Rgb(0x57, 0x39, 0x0C),
             selection_fg: Color::Rgb(0xFF, 0xF2, 0xCC),
-            muted: Color::Rgb(0xA6, 0x7C, 0x3D),
+            muted: Color::Rgb(0xB0, 0x84, 0x41),
             border_grey: Color::Rgb(0x5C, 0x3E, 0x12),
-            mark_grey: Color::Rgb(0x42, 0x2C, 0x0C),
+            mark_grey: Color::Rgb(0x49, 0x31, 0x0D),
             field_perimeter: Color::Rgb(0xFF, 0xD6, 0x8A),
             field_blue: Color::Rgb(0xD9, 0xA0, 0x43),
             field_red: Color::Rgb(0xC9, 0x5B, 0x2B),
@@ -671,14 +671,14 @@ impl Theme {
                 (Color::Rgb(0xFF, 0xB0, 0x00), Color::Rgb(0x75, 0x50, 0x08)), // amber
                 (Color::Rgb(0xFF, 0xE0, 0x66), Color::Rgb(0x75, 0x66, 0x2F)), // warm gold
                 (Color::Rgb(0xC8, 0xB8, 0x4B), Color::Rgb(0x5C, 0x54, 0x22)), // brass
-                (Color::Rgb(0xFF, 0x7A, 0x33), Color::Rgb(0x75, 0x38, 0x18)), // orange
+                (Color::Rgb(0xFF, 0x7A, 0x33), Color::Rgb(0x76, 0x39, 0x18)), // orange
             ],
             amber: Color::Rgb(0xFF, 0xB0, 0x00),
             cyan: Color::Rgb(0xFF, 0xD9, 0x7D),
             ok: Color::Rgb(0xC8, 0xD6, 0x4D),
             err: Color::Rgb(0xFF, 0x5E, 0x3A),
             warn: Color::Rgb(0xFF, 0x99, 0x00),
-            bool_false: Color::Rgb(0xCC, 0x4B, 0x2B),
+            bool_false: Color::Rgb(0xDA, 0x6B, 0x4F),
         }
     }
 
@@ -700,17 +700,17 @@ impl Theme {
             field_blue: Color::Rgb(0x33, 0x99, 0xFF),
             field_red: Color::Rgb(0xFF, 0x44, 0x44),
             robot_blue: Color::Rgb(0x00, 0xE5, 0xFF),
-            robot_red: Color::Rgb(0xFF, 0x33, 0x66),
+            robot_red: Color::Rgb(0xFF, 0x60, 0x88),
             overlay_members: [
                 (Color::Rgb(0x00, 0xFF, 0xFF), Color::Rgb(0x00, 0x4D, 0x4D)), // cyan
                 (Color::Rgb(0xFF, 0xEE, 0x00), Color::Rgb(0x4D, 0x46, 0x00)), // yellow
                 (Color::Rgb(0x00, 0xFF, 0x66), Color::Rgb(0x00, 0x4D, 0x1F)), // green
-                (Color::Rgb(0xFF, 0x55, 0xFF), Color::Rgb(0x4D, 0x1A, 0x4D)), // magenta
+                (Color::Rgb(0xFF, 0x55, 0xFF), Color::Rgb(0x6B, 0x24, 0x6B)), // magenta
             ],
             amber: Color::Rgb(0xFF, 0xEE, 0x00),
             cyan: Color::Rgb(0x00, 0xFF, 0xFF),
             ok: Color::Rgb(0x00, 0xFF, 0x66),
-            err: Color::Rgb(0xFF, 0x33, 0x33),
+            err: Color::Rgb(0xFF, 0x61, 0x61),
             warn: Color::Rgb(0xFF, 0xAA, 0x00),
             bool_false: Color::Rgb(0xFF, 0x66, 0x66),
         }
@@ -977,6 +977,7 @@ mod tests {
 
             let fg_bg = contrast_ratio(theme.fg, theme.bg);
             let fg_surface = contrast_ratio(theme.fg, theme.surface);
+            let fg_hud = contrast_ratio(theme.fg, theme.hud_bg);
             let sel = contrast_ratio(theme.selection_fg, theme.selection_bg);
             assert!(
                 fg_bg >= 4.5,
@@ -991,11 +992,73 @@ mod tests {
                 fg_surface
             );
             assert!(
+                fg_hud >= 4.5,
+                "preset '{}' fg/hud_bg contrast {:.2} < 4.5",
+                preset.id,
+                fg_hud
+            );
+            assert!(
                 sel >= 4.5,
                 "preset '{}' selection contrast {:.2} < 4.5",
                 preset.id,
                 sel
             );
+            let semantic_slots = [
+                ("muted", theme.muted),
+                ("amber", theme.amber),
+                ("cyan", theme.cyan),
+                ("ok", theme.ok),
+                ("err", theme.err),
+                ("warn", theme.warn),
+                ("bool_false", theme.bool_false),
+                ("robot_blue", theme.robot_blue),
+                ("robot_red", theme.robot_red),
+            ];
+            let base_surfaces = [
+                ("bg", theme.bg, 4.5),
+                ("surface", theme.surface, 4.5),
+                ("hud_bg", theme.hud_bg, 4.5),
+                ("selection_bg", theme.selection_bg, 3.0),
+            ];
+            for (slot_name, color) in semantic_slots {
+                for (surf_name, surf_color, min_ratio) in base_surfaces {
+                    let ratio = contrast_ratio(color, surf_color);
+                    assert!(
+                        ratio >= min_ratio,
+                        "preset '{}' {}/{} contrast {:.2} < {:.1}",
+                        preset.id,
+                        slot_name,
+                        surf_name,
+                        ratio,
+                        min_ratio
+                    );
+                }
+            }
+            let border_hud = contrast_ratio(theme.border_grey, theme.hud_bg);
+            assert!(
+                border_hud >= 2.0,
+                "preset '{}' border_grey/hud_bg contrast {:.2} < 2.0",
+                preset.id,
+                border_hud
+            );
+            for (i, (ov_fg, ov_trail)) in theme.overlay_members.iter().enumerate() {
+                let fg_ratio = contrast_ratio(*ov_fg, theme.surface);
+                let trail_ratio = contrast_ratio(*ov_trail, theme.surface);
+                assert!(
+                    fg_ratio >= 4.0,
+                    "preset '{}' overlay_members[{}].fg/surface contrast {:.2} < 4.0",
+                    preset.id,
+                    i,
+                    fg_ratio
+                );
+                assert!(
+                    trail_ratio >= 1.8,
+                    "preset '{}' overlay_members[{}].trail/surface contrast {:.2} < 1.8",
+                    preset.id,
+                    i,
+                    trail_ratio
+                );
+            }
             if matches!(preset.id, "catppuccin-latte" | "solarized-light") {
                 assert!(
                     relative_luminance(theme.bg) > relative_luminance(theme.fg),
@@ -1004,6 +1067,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn single_sided_selection_override_falls_back_to_reversed() {
+        let mut fg_only = std::collections::BTreeMap::new();
+        fg_only.insert("selection_fg".into(), "#ffffff".into());
+        let (t_fg, w_fg) = Theme::from_preset_with_overrides("default", &fg_only);
+        assert!(w_fg.is_empty(), "unexpected warnings: {:?}", w_fg);
+        assert_eq!(t_fg.selection_fg, Color::Rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(t_fg.selection_bg, Color::Reset);
+        assert!(!t_fg.has_custom_selection());
+        assert_eq!(
+            t_fg.selection_style(),
+            Style::default().add_modifier(Modifier::REVERSED)
+        );
+        assert_eq!(
+            t_fg.selection_bold_style(),
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        );
+        assert_eq!(
+            t_fg.selected_accent_style(t_fg.amber),
+            Style::default()
+                .fg(t_fg.amber)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        );
+
+        let mut bg_only = std::collections::BTreeMap::new();
+        bg_only.insert("selection_bg".into(), "#123456".into());
+        let (t_bg, w_bg) = Theme::from_preset_with_overrides("default", &bg_only);
+        assert!(w_bg.is_empty(), "unexpected warnings: {:?}", w_bg);
+        assert_eq!(t_bg.selection_bg, Color::Rgb(0x12, 0x34, 0x56));
+        assert_eq!(t_bg.selection_fg, Color::Reset);
+        assert!(!t_bg.has_custom_selection());
+        assert_eq!(
+            t_bg.selection_style(),
+            Style::default().add_modifier(Modifier::REVERSED)
+        );
+        assert_eq!(
+            t_bg.selection_bold_style(),
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        );
+        assert_eq!(
+            t_bg.selected_accent_style(t_bg.amber),
+            Style::default()
+                .fg(t_bg.amber)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        );
     }
 
     #[test]

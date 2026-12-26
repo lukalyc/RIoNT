@@ -337,7 +337,8 @@ pub(super) fn draw_search(f: &mut Frame, app: &mut App) {
     {
         let row = start + i;
         let clean_name = sanitize_inline(name);
-        let mark = if app.is_pinned(name) {
+        let is_pinned = app.is_pinned(name);
+        let mark = if is_pinned {
             Span::styled(
                 "* ",
                 Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
@@ -346,12 +347,17 @@ pub(super) fn draw_search(f: &mut Frame, app: &mut App) {
             plain("  ")
         };
         if row == app.search_cursor {
-            let mut mark_rev = mark;
-            if th.has_custom_selection() {
-                mark_rev.style = mark_rev.style.bg(th.selection_bg);
+            let mark_rev = if is_pinned {
+                let mut m = mark;
+                if th.has_custom_selection() {
+                    m.style = m.style.bg(th.selection_bg);
+                } else {
+                    m.style = m.style.add_modifier(Modifier::REVERSED);
+                }
+                m
             } else {
-                mark_rev.style = mark_rev.style.add_modifier(Modifier::REVERSED);
-            }
+                Span::styled("  ", th.selection_style())
+            };
             lines.push(Line::from(vec![
                 rev_themed(" ", th),
                 mark_rev,
@@ -2052,12 +2058,22 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
                     0
                 };
                 let text_budget = value_w.saturating_sub(swatch_block_w);
-                let label_with_ov = if !ov_suffix.is_empty()
-                    && preset_label.chars().count() + ov_suffix.chars().count() <= text_budget
-                {
-                    format!("{}{}", preset_label, ov_suffix)
-                } else {
+                let label_with_ov = if ov_suffix.is_empty() {
                     ellipsize_right(preset_label, text_budget)
+                } else {
+                    let ov_len = ov_suffix.chars().count();
+                    if preset_label.chars().count() + ov_len <= text_budget {
+                        format!("{}{}", preset_label, ov_suffix)
+                    } else if text_budget > ov_len + 1 {
+                        let name_budget = text_budget - ov_len;
+                        format!(
+                            "{}{}",
+                            ellipsize_right(preset_label, name_budget),
+                            ov_suffix
+                        )
+                    } else {
+                        ellipsize_right(preset_label, text_budget)
+                    }
                 };
                 let label_padded = pad_right(&label_with_ov, text_budget);
                 let label_style = if is_selected {
@@ -2071,7 +2087,12 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
                     if swatch_block_w >= 9 {
                         spans.push(Span::styled(" ", pill_bg));
                     } else {
-                        spans.push(plain(" "));
+                        let gap_style = if is_selected {
+                            th.selection_style()
+                        } else {
+                            th.surface_style()
+                        };
+                        spans.push(Span::styled(" ", gap_style));
                     }
                     for (di, color) in swatches.into_iter().enumerate() {
                         if di > 0 {

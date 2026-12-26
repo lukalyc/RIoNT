@@ -5251,7 +5251,7 @@ fn theme_picker_wrap_clamp_overrides_and_responsive_sizes() {
 #[test]
 fn full_surface_themes_paint_bg_surface_hud_field_and_light_modes() {
     use crate::app::ToastKind;
-    use crate::ui::theme::Theme;
+    use crate::ui::theme::{Theme, THEME_PRESETS};
     use ratatui::style::{Color, Modifier};
 
     let mut t = Tui::with_size(120, 36);
@@ -5270,18 +5270,36 @@ fn full_surface_themes_paint_bg_surface_hud_field_and_light_modes() {
         assert_eq!(t.app.mode, Mode::ThemePicker);
     };
 
-    for id in [
-        "nord",
-        "dracula",
-        "cyberpunk",
-        "matrix",
-        "amber-crt",
-        "catppuccin-latte",
-        "solarized-light",
-    ] {
+    for preset in THEME_PRESETS.iter().filter(|p| p.id != "default") {
+        let id = preset.id;
         t.app.config.ui.theme = id.into();
         assert!(!t.app.reload_ui_settings(), "unexpected warning for {id}");
         let th = t.app.theme.clone();
+        if id == "colorblind" {
+            assert_eq!(th.bg, Color::Reset, "colorblind bg");
+            assert_eq!(th.surface, Color::Reset, "colorblind surface");
+            assert_eq!(th.hud_bg, Color::Reset, "colorblind hud_bg");
+            assert_eq!(th.fg, Color::Reset, "colorblind fg");
+            assert_eq!(th.selection_bg, Color::Reset, "colorblind selection_bg");
+            assert_eq!(th.selection_fg, Color::Reset, "colorblind selection_fg");
+            let _ = t.render();
+            let cbuf = t.term.backend().buffer();
+            let bw = cbuf.area.width as usize;
+            let ti = t.app.layout.tree_inner;
+            assert_eq!(
+                cbuf.content[(ti.y + ti.height - 1) as usize * bw + (ti.x + ti.width - 1) as usize]
+                    .bg,
+                Color::Reset,
+                "colorblind canvas bg"
+            );
+            assert_eq!(cbuf.content[0].bg, Color::Reset, "colorblind HUD bg");
+            assert_eq!(
+                cbuf.content[35 * bw].bg,
+                Color::Reset,
+                "colorblind status bg"
+            );
+            continue;
+        }
         assert_ne!(th.bg, Color::Reset, "{id} bg");
         assert_ne!(th.surface, Color::Reset, "{id} surface");
         assert_ne!(th.hud_bg, Color::Reset, "{id} hud_bg");
@@ -5488,6 +5506,21 @@ fn full_surface_themes_paint_bg_surface_hud_field_and_light_modes() {
             th.selection_bg,
             "{id} settings table selected row bg"
         );
+        let st_dots: Vec<_> = (first_row.x as usize..(first_row.x + first_row.width) as usize)
+            .filter_map(|x| {
+                let cell = &sbuf.content[first_row.y as usize * bw + x];
+                (cell.symbol() == "●").then_some(cell)
+            })
+            .collect();
+        assert_eq!(st_dots.len(), 4, "{id} settings table swatch dot count");
+        for (di, cell) in st_dots.iter().enumerate() {
+            assert_eq!(cell.fg, th.swatches()[di], "{id} settings dot {di} fg");
+            assert_eq!(cell.bg, th.bg, "{id} settings dot {di} bg");
+            assert!(
+                !cell.modifier.contains(Modifier::REVERSED),
+                "{id} settings dot {di} must not be reversed"
+            );
+        }
         t.key(KeyCode::Esc);
     }
 
@@ -5535,11 +5568,12 @@ fn full_surface_themes_paint_bg_surface_hud_field_and_light_modes() {
         .expect("default selected tree row");
     assert!(def_sel_cell.modifier.contains(Modifier::REVERSED));
 
-    // Live-previewing catppuccin-latte paints light bg (#EFF1F5); Esc reverts to Color::Reset.
+    // Live-previewing catppuccin-latte paints its light bg; Esc reverts to Color::Reset.
     open_picker(&mut t);
     t.type_str("catppuccin latte");
     assert_eq!(t.app.theme.name, "catppuccin-latte");
-    let latte_bg = Color::Rgb(0xEF, 0xF1, 0xF5);
+    let latte_bg = Theme::by_id("catppuccin-latte").unwrap().bg;
+    assert_ne!(latte_bg, Color::Reset);
     assert_eq!(t.app.theme.bg, latte_bg);
     let _ = t.render();
     let lbuf = t.term.backend().buffer();
@@ -5615,6 +5649,281 @@ fn full_surface_themes_paint_bg_surface_hud_field_and_light_modes() {
         .expect("overridden selected tree row");
     assert_eq!(ov_sel.bg, overrides[4].2);
     assert_eq!(ov_sel.fg, overrides[5].2);
+}
+
+#[test]
+fn theme_modals_zero_reset_holes_and_responsive_sizes() {
+    use crate::app::{EditorSource, PromptKind, SettingsRow, SETTINGS_ROWS};
+    use crate::config::SavedTarget;
+    use crate::ui::theme::Theme;
+    use ratatui::layout::Rect;
+    use ratatui::style::Color;
+
+    let assert_rect_no_reset = |buf: &ratatui::buffer::Buffer, rect: Rect, label: &str| {
+        let bw = buf.area.width as usize;
+        for y in rect.y..rect.y.saturating_add(rect.height).min(buf.area.height) {
+            for x in rect.x..rect.x.saturating_add(rect.width).min(buf.area.width) {
+                let cell = &buf.content[y as usize * bw + x as usize];
+                assert_ne!(cell.bg, Color::Reset, "{label} Reset hole at ({x},{y})");
+            }
+        }
+    };
+
+    for id in ["catppuccin-latte", "tokyo-night"] {
+        let mut t = Tui::with_size(120, 36);
+        t.connect();
+        t.app.config.ui.theme = id.into();
+        assert!(!t.app.reload_ui_settings(), "unexpected warning for {id}");
+        let th = t.app.theme.clone();
+        t.app.config.saved_targets.push(SavedTarget {
+            name: "Practice".into(),
+            ip: "10.99.86.2".into(),
+        });
+        seed_slot(&mut t, 1, "drive", &["Drive/Pose2d"]);
+        t.feed(vec![
+            ("SmartDashboard/Battery", NtValue::Double(12.6)),
+            ("Other/Unpinned", NtValue::Double(1.0)),
+        ]);
+        feed_pose2d(&mut t, "Drive/Pose2d", 2.0, 4.1, 0.0);
+
+        // Normal mode with empty Watchlist + Inspector + Tree + HUD.
+        t.app.watchlist.clear();
+        let _ = t.render();
+        let buf = t.term.backend().buffer();
+        assert_rect_no_reset(buf, t.app.layout.hud_area, &format!("{id} HUD"));
+        assert_rect_no_reset(buf, t.app.layout.tree_area, &format!("{id} Tree"));
+        assert_rect_no_reset(
+            buf,
+            t.app.layout.inspector_area,
+            &format!("{id} Inspector (empty wl)"),
+        );
+        assert_rect_no_reset(
+            buf,
+            t.app.layout.watchlist_area,
+            &format!("{id} empty Watchlist"),
+        );
+
+        // Watchlist group header + field card + Inspector populated.
+        t.app.watchlist = vec![
+            MatrixSource::Glob("SmartDashboard".into()),
+            MatrixSource::Topic("Drive/Pose2d".into()),
+        ];
+        t.jump("SmartDashboard/Battery");
+        let lines = t.render();
+        let full = lines.join("\n");
+        assert!(full.contains("SmartDashboard"), "{id} missing group header");
+        let buf = t.term.backend().buffer();
+        assert_rect_no_reset(
+            buf,
+            t.app.layout.watchlist_area,
+            &format!("{id} Watchlist group header"),
+        );
+        assert_rect_no_reset(buf, t.app.layout.inspector_area, &format!("{id} Inspector"));
+
+        // Search (non-pinned selected row must carry selection_fg and selection_bg on mark_rev).
+        t.key(KeyCode::Char('/'));
+        t.type_str("Unpinned");
+        assert_eq!(t.app.mode, Mode::Search);
+        assert!(
+            !t.app.is_pinned("Other/Unpinned"),
+            "{id} Other/Unpinned must remain unpinned"
+        );
+        let _ = t.render();
+        let ov = t.app.layout.overlay_rect.expect("search overlay rect");
+        let sbuf = t.term.backend().buffer();
+        let bw = sbuf.area.width as usize;
+        assert_rect_no_reset(sbuf, ov, &format!("{id} Search"));
+        let mark_cell = &sbuf.content[(ov.y + 2) as usize * bw + (ov.x + 2) as usize];
+        assert_eq!(
+            mark_cell.bg, th.selection_bg,
+            "{id} Search non-pinned mark bg"
+        );
+        assert_eq!(
+            mark_cell.fg, th.selection_fg,
+            "{id} Search non-pinned mark fg"
+        );
+        t.key(KeyCode::Esc);
+
+        // FieldView.
+        t.app.field_view = Some("Drive/Pose2d".into());
+        t.app.mode = Mode::FieldView;
+        let _ = t.render();
+        let ov = t.app.layout.overlay_rect.expect("field view overlay rect");
+        assert_rect_no_reset(t.term.backend().buffer(), ov, &format!("{id} FieldView"));
+        t.app.field_view = None;
+
+        // Edit.
+        t.app.edit_topic = Some("SmartDashboard/Battery".into());
+        t.app.edit_input.set("12.6".into());
+        t.app.mode = Mode::Edit;
+        let _ = t.render();
+        let ov = t.app.layout.overlay_rect.expect("edit overlay rect");
+        assert_rect_no_reset(t.term.backend().buffer(), ov, &format!("{id} Edit"));
+
+        // Connect.
+        t.app.mode = Mode::Connect;
+        let _ = t.render();
+        let ov = t.app.layout.overlay_rect.expect("connect overlay rect");
+        assert_rect_no_reset(t.term.backend().buffer(), ov, &format!("{id} Connect"));
+
+        // Prompt variants.
+        for (name, kind) in [
+            ("Prompt::AddTarget", PromptKind::AddTarget),
+            ("Prompt::SavePreset", PromptKind::SavePreset { slot: 0 }),
+            ("Prompt::SetEditor", PromptKind::SetEditor),
+        ] {
+            t.app.prompt_kind = kind;
+            t.app.prompt_input.set("demo".into());
+            t.app.mode = Mode::Prompt;
+            let _ = t.render();
+            let ov = t.app.layout.overlay_rect.expect("prompt overlay rect");
+            assert_rect_no_reset(t.term.backend().buffer(), ov, &format!("{id} {name}"));
+        }
+
+        // ConfirmClearPreset.
+        t.app.clear_preset_slot = Some(0);
+        t.app.mode = Mode::ConfirmClearPreset;
+        let _ = t.render();
+        let ov = t.app.layout.overlay_rect.expect("confirm clear rect");
+        assert_rect_no_reset(
+            t.term.backend().buffer(),
+            ov,
+            &format!("{id} ConfirmClearPreset"),
+        );
+
+        // ConfirmOpenEditor.
+        t.app.pending_editor = Some(("nano".into(), EditorSource::Config));
+        t.app.mode = Mode::ConfirmOpenEditor;
+        let _ = t.render();
+        let ov = t.app.layout.overlay_rect.expect("confirm editor rect");
+        assert_rect_no_reset(
+            t.term.backend().buffer(),
+            ov,
+            &format!("{id} ConfirmOpenEditor"),
+        );
+
+        // PickTarget.
+        t.app.picker_cursor = 0;
+        t.app.mode = Mode::PickTarget;
+        let _ = t.render();
+        let ov = t.app.layout.overlay_rect.expect("pick target rect");
+        assert_rect_no_reset(t.term.backend().buffer(), ov, &format!("{id} PickTarget"));
+
+        // PickPreset.
+        t.app.picker_cursor = 0;
+        t.app.mode = Mode::PickPreset;
+        let _ = t.render();
+        let ov = t.app.layout.overlay_rect.expect("pick preset rect");
+        assert_rect_no_reset(t.term.backend().buffer(), ov, &format!("{id} PickPreset"));
+
+        // PickOption.
+        t.app.chooser_dir = Some("Auto".into());
+        t.app.chooser_options = vec!["Option A".into(), "Option B".into()];
+        t.app.chooser_active = Some("Option A".into());
+        t.app.chooser_cursor = 0;
+        t.app.mode = Mode::PickOption;
+        let _ = t.render();
+        let ov = t.app.layout.overlay_rect.expect("pick option rect");
+        assert_rect_no_reset(t.term.backend().buffer(), ov, &format!("{id} PickOption"));
+
+        // ValueView.
+        t.app.value_view_topic = Some("SmartDashboard/Battery".into());
+        t.app.mode = Mode::ValueView;
+        let _ = t.render();
+        let ov = t.app.layout.overlay_rect.expect("value view rect");
+        assert_rect_no_reset(t.term.backend().buffer(), ov, &format!("{id} ValueView"));
+
+        // SettingsView.
+        t.app.mode = Mode::SettingsView;
+        let _ = t.render();
+        let ov = t.app.layout.overlay_rect.expect("settings view rect");
+        assert_rect_no_reset(t.term.backend().buffer(), ov, &format!("{id} SettingsView"));
+    }
+
+    // SettingsRow::Theme preserves (+6) override suffix when truncating Catppuccin Mocha at 90x20.
+    let mut ov_t = Tui::with_size(90, 20);
+    ov_t.app.config.ui.theme = "catppuccin".into();
+    for (slot, hex) in [
+        ("bg", "#112233"),
+        ("surface", "#223344"),
+        ("hud_bg", "#334455"),
+        ("fg", "#DDEEFF"),
+        ("selection_bg", "#445566"),
+        ("selection_fg", "#FFEEDD"),
+    ] {
+        ov_t.app.config.ui.colors.insert(slot.into(), hex.into());
+    }
+    assert!(!ov_t.app.reload_ui_settings());
+    ov_t.key(KeyCode::Char(','));
+    ov_t.app.settings_table_cursor = SETTINGS_ROWS
+        .iter()
+        .position(|r| *r == SettingsRow::Theme)
+        .unwrap();
+    let ov_lines = ov_t.render();
+    let ov_rect = ov_t.app.layout.overlay_rect.expect("90x20 settings rect");
+    assert_overlay_borders_intact(&ov_lines, ov_rect, 90);
+    let theme_row = ov_t.app.layout.settings_table_row_rects[0].1;
+    let theme_text = &ov_lines[theme_row.y as usize];
+    assert!(
+        theme_text.contains("(+6)"),
+        "expected preserved (+6) suffix on Catppuccin Mocha at 90x20: {theme_text}"
+    );
+    assert!(
+        theme_text.contains('…'),
+        "expected ellipsized label before (+6) at 90x20: {theme_text}"
+    );
+
+    // SettingsTable 8-col swatch fallback (42x14 -> value_w == 18) keeps selection_bg seamless.
+    let mut mid_st = Tui::with_size(42, 14);
+    mid_st.app.config.ui.theme = "catppuccin-latte".into();
+    assert!(!mid_st.app.reload_ui_settings());
+    let mid_th = Theme::by_id("catppuccin-latte").unwrap();
+    mid_st.key(KeyCode::Char(','));
+    let mlines = mid_st.render();
+    let mov = mid_st.app.layout.overlay_rect.expect("42x14 settings rect");
+    assert_overlay_borders_intact(&mlines, mov, 42);
+    let mbuf = mid_st.term.backend().buffer();
+    let mbw = mbuf.area.width as usize;
+    let mrow = mid_st.app.layout.settings_table_row_rects[0].1;
+    let first_dot_x = (mrow.x as usize..(mrow.x + mrow.width) as usize)
+        .find(|&x| mbuf.content[mrow.y as usize * mbw + x].symbol() == "●")
+        .expect("first swatch dot at 42x14");
+    assert_eq!(
+        mbuf.content[mrow.y as usize * mbw + first_dot_x - 1].bg,
+        mid_th.selection_bg,
+        "gap before 8-col swatch pill must not leave a surface notch on selected row"
+    );
+
+    // SettingsTable borders intact at 48x14 and 20x12; 0x0 leaves overlay_rect None for both modals.
+    for (w, h) in [(48u16, 14u16), (20, 12)] {
+        let mut st = Tui::with_size(w, h);
+        st.app.config.ui.theme = "catppuccin-latte".into();
+        assert!(!st.app.reload_ui_settings());
+        st.key(KeyCode::Char(','));
+        let slines = st.render();
+        let sov = st.app.layout.overlay_rect.expect("settings overlay rect");
+        assert_overlay_borders_intact(&slines, sov, w as usize);
+        assert_rect_no_reset(
+            st.term.backend().buffer(),
+            sov,
+            &format!("Settings {w}x{h}"),
+        );
+    }
+
+    let mut zero_st = Tui::with_size(0, 0);
+    zero_st.app.config.ui.theme = "catppuccin-latte".into();
+    assert!(!zero_st.app.reload_ui_settings());
+    zero_st.key(KeyCode::Char(','));
+    let _ = zero_st.render();
+    assert!(zero_st.app.layout.overlay_rect.is_none());
+    assert!(zero_st.app.layout.settings_table_row_rects.is_empty());
+
+    let mut zero_tp = Tui::with_size(0, 0);
+    zero_tp.app.config.ui.theme = "catppuccin-latte".into();
+    assert!(!zero_tp.app.reload_ui_settings());
+    zero_tp.app.mode = Mode::ThemePicker;
+    let _ = zero_tp.render();
+    assert!(zero_tp.app.layout.overlay_rect.is_none());
 }
 
 // ---------------------------------------------------------------------------
