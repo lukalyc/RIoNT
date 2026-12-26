@@ -4215,3 +4215,152 @@ fn edit_long_topic_keeps_input_and_hints_visible_and_add_target_layout() {
         "{prompt_text}"
     );
 }
+
+#[test]
+fn value_view_caps_non_struct_raw_and_handles_leading_slash_store_keys() {
+    let mut t = Tui::with_size(90, 20);
+    t.connect();
+
+    // Non-struct Raw payload > 4096 bytes must still use the 4096-byte hex cap.
+    let raw_bytes = vec![0x5Au8; 4200];
+    t.feed_owned(vec![("Vision/Blob".into(), NtValue::Raw(raw_bytes))]);
+    t.jump("Blob");
+    t.key(KeyCode::Char('i'));
+    assert_eq!(t.app.mode, Mode::ValueView);
+    let top_text = t.text();
+    assert!(top_text.contains("Raw bytes (4200):"), "{top_text}");
+    assert!(top_text.contains("[1/"), "{top_text}");
+    t.key(KeyCode::Char('G'));
+    let bot_text = t.text();
+    assert!(bot_text.contains("… +104 more bytes"), "{bot_text}");
+    assert!(
+        bot_text.contains("0ff8 5a 5a 5a 5a 5a 5a 5a 5a"),
+        "{bot_text}"
+    );
+    t.key(KeyCode::Esc);
+
+    // Leading-slash Store key works in ValueView and reveal_in_tree.
+    t.feed(vec![("/Robot/Gain", NtValue::Double(3.25))]);
+    t.app.watchlist = vec![MatrixSource::Topic("/Robot/Gain".into())];
+    t.app.bump_watchlist_gen();
+    t.app.focus = Focus::Watchlist;
+    t.app.watchlist_cursor = 0;
+    t.key(KeyCode::Char('i'));
+    let vv = t.text();
+    assert!(vv.contains("Type: double"), "{vv}");
+    assert!(vv.contains("3.25"), "{vv}");
+    assert!(!vv.contains("no longer present"), "{vv}");
+    t.key(KeyCode::Esc);
+
+    t.key(KeyCode::Char('r'));
+    assert_eq!(t.app.focus, Focus::Tree);
+    assert_eq!(t.app.cursor_path(), Some(("Robot/Gain".to_string(), true)));
+}
+
+#[test]
+fn double_and_int_array_format_shows_plus_n_cap() {
+    let doubles = NtValue::DoubleArray((0..12).map(|i| i as f64).collect()).format();
+    let ints = NtValue::IntArray((0..12).collect()).format();
+    assert!(doubles.contains("… (+4)"), "{doubles}");
+    assert!(ints.contains("… (+4)"), "{ints}");
+}
+
+#[test]
+fn edit_windows_long_input_horizontally_keeping_cursor_and_topic_visible() {
+    let mut t = Tui::with_size(90, 24);
+    t.connect();
+    t.feed(vec![("SmartDashboard/kP", NtValue::Str("x".into()))]);
+    t.jump("kP");
+    t.key(KeyCode::Char('e'));
+    assert_eq!(t.app.mode, Mode::Edit);
+    let long_val = format!("{}ENDMARK", "a".repeat(90));
+    t.type_str(&long_val);
+    let lines = t.render();
+    let ov = t.app.layout.overlay_rect.expect("edit rect");
+    let line1 = &lines[(ov.y + 1) as usize];
+    assert!(line1.contains("Set SmartDashboard/kP:"), "{line1}");
+    assert!(line1.contains("ENDMARK"), "{line1}");
+    assert!(line1.contains("]"), "{line1}");
+    assert!(line1.contains("…"), "{line1}");
+    assert!(line1.chars().count() <= ov.width as usize, "{line1}");
+}
+
+#[test]
+fn chooser_cues_internal_hidden_badge_search_pinned_count_and_osc_9d() {
+    use crate::ui::sanitize::sanitize_inline;
+
+    // 8-bit OSC U+009D stripping with BEL and U+009C terminators.
+    assert_eq!(sanitize_inline("ok\u{009D}0;evil\x07!"), "ok!");
+    assert_eq!(sanitize_inline("a\u{009D}2;evil\u{009C}b"), "ab");
+
+    let mut t = Tui::with_size(120, 24);
+    t.connect();
+    let opts: Vec<String> = (0..25).map(|i| format!("Opt_{i:02}")).collect();
+    t.feed(vec![
+        (
+            "SmartDashboard/Auto/.type",
+            NtValue::Str("String Chooser".into()),
+        ),
+        ("SmartDashboard/Auto/options", NtValue::StringArray(opts)),
+        (
+            "SmartDashboard/Auto/selected",
+            NtValue::Str("Opt_01".into()),
+        ),
+        ("/.schema/struct:Hidden", NtValue::Raw(vec![1])),
+    ]);
+
+    // Default: no (internal hidden) badge.
+    let normal_hdr = t.render().into_iter().nth(1).expect("tree header");
+    assert!(normal_hdr.contains(" TOPIC TREE "), "{normal_hdr}");
+    assert!(!normal_hdr.contains("internal hidden"), "{normal_hdr}");
+
+    // Toggle internal hidden ON -> badge appears and search pinned_n excludes hidden pin.
+    t.app.watchlist = vec![
+        MatrixSource::Topic("/.schema/struct:Hidden".into()),
+        MatrixSource::Topic("SmartDashboard/Auto/selected".into()),
+    ];
+    t.app.bump_watchlist_gen();
+    t.app.hide_internal_topics = true;
+    t.app.bump_topology_gen();
+    let hidden_hdr = t.render().into_iter().nth(1).expect("tree header");
+    assert!(
+        hidden_hdr.contains(" TOPIC TREE (internal hidden) "),
+        "{hidden_hdr}"
+    );
+    t.key(KeyCode::Char('/'));
+    let search_lines = t.render();
+    let ov = t.app.layout.overlay_rect.expect("search rect");
+    let search_hdr = &search_lines[ov.y as usize];
+    assert!(search_hdr.contains("1 pinned"), "{search_hdr}");
+    t.key(KeyCode::Esc);
+
+    // Chooser cues in Tree and INSPECT (topic and folder), plus scroll indicator in PickOption.
+    t.app.hide_internal_topics = false;
+    t.app.bump_topology_gen();
+    t.jump("selected");
+    let topic_text = t.text();
+    assert!(topic_text.contains("[chooser]"), "{topic_text}");
+    assert!(
+        topic_text.contains("Chooser: press e to pick option"),
+        "{topic_text}"
+    );
+
+    let dir_idx = t
+        .app
+        .with_tree_rows(|rows| {
+            rows.iter()
+                .position(|r| !r.is_topic && r.path == "SmartDashboard/Auto")
+        })
+        .expect("chooser dir");
+    t.app.tree_cursor = dir_idx;
+    let dir_text = t.text();
+    assert!(
+        dir_text.contains("Chooser: press e to pick option"),
+        "{dir_text}"
+    );
+
+    t.key(KeyCode::Char('e'));
+    t.key(KeyCode::Char('G'));
+    let picker_text = t.text();
+    assert!(picker_text.contains("(25/25)"), "{picker_text}");
+}

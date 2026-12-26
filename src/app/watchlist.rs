@@ -78,7 +78,11 @@ impl App {
             MatrixSource::Glob(p) => !matches_glob(topic, p),
         });
         if let Some(p) = glob_removed.first() {
-            let cards = self.store.topics_with_prefix(p).count();
+            let cards = self
+                .store
+                .topics_with_prefix(p)
+                .filter(|(n, _)| !self.hide_internal_topics || !is_internal_topic(n))
+                .count();
             self.toast(
                 ToastKind::Info,
                 format!("unpinned glob {}/* ({} cards removed)", p, cards),
@@ -273,7 +277,7 @@ impl App {
     /// Expand `topic`'s ancestors, focus the tree, and move the tree cursor
     /// onto `topic`. Returns `false` with a warning when missing or filtered.
     pub(super) fn reveal_in_tree(&mut self, topic: &str) -> bool {
-        if !self.store.topics.contains_key(topic) {
+        if lookup_store_topic(&self.store, topic).is_none() {
             self.toast(ToastKind::Warn, "topic no longer announced");
             return false;
         }

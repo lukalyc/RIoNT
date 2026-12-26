@@ -3,7 +3,7 @@
 use riont_store::store::{NtType, NtValue, Store, TopicData};
 
 /// Look up a topic in `store` accepting keys stored with or without a leading `/`.
-pub(super) fn lookup_store_topic<'a>(
+pub(crate) fn lookup_store_topic<'a>(
     store: &'a Store,
     path: &str,
 ) -> Option<(&'a String, &'a TopicData)> {

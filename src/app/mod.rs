@@ -12,6 +12,7 @@ mod search;
 pub mod text_input;
 mod watchlist;
 
+pub(crate) use helpers::lookup_store_topic;
 #[cfg(test)]
 pub(crate) use helpers::parse_value;
 pub use helpers::resolve_target;
@@ -296,7 +297,6 @@ pub struct App {
     pub search_cursor: usize,
     pub edit_topic: Option<String>,
     pub edit_input: TextInput,
-    pub edit_initial: Option<String>,
     pub edit_error: Option<String>,
     pub connect_input: TextInput,
     /// Connection Picker: highlighted row in the saved-target list.
@@ -442,7 +442,6 @@ impl App {
             search_cursor: 0,
             edit_topic: None,
             edit_input: TextInput::new(),
-            edit_initial: None,
             edit_error: None,
             connect_input: TextInput::new(),
             connect_cursor: 0,

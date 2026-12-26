@@ -60,7 +60,7 @@ pub(super) fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 (2, "J/K order"),
                 (2, "r tree"),
                 (1, "i view"),
-                (2, "e edit"),
+                (1, "e edit"),
                 (2, "f field"),
                 (1, "v card"),
                 (3, "o overlay"),
@@ -84,7 +84,7 @@ pub(super) fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 (2, "J/K order"),
                 (2, "r tree"),
                 (1, "i view"),
-                (2, "e edit"),
+                (1, "e edit"),
                 (1, "v field"),
                 (3, "tab tree"),
                 (4, "g/G ends"),
@@ -101,7 +101,7 @@ pub(super) fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             (2, "J/K order"),
             (2, "r tree"),
             (1, "i view"),
-            (2, "e edit"),
+            (1, "e edit"),
             (2, "tab tree"),
             (4, "g/G ends"),
             (1, "1-9/p presets"),
@@ -151,105 +151,122 @@ fn fit_status_tokens(tokens: &[(u8, &str)], max_w: usize) -> String {
         .join("  ")
 }
 
-/// Render a [`TextInput`] with block-cursor highlighting (or full selection
-/// reversal when `input.select_all` is set). Overflow characters past
-/// `max_len` keep `overflow_style` so preset-name validation stays visible.
+/// Render a [`TextInput`] windowed horizontally to `max_w` columns with
+/// block-cursor highlighting (or full selection reversal when
+/// `input.select_all` is set). Overflow characters past `max_len` keep
+/// `overflow_style` so preset-name validation stays visible.
 fn text_input_spans(
     input: &TextInput,
     base_style: Style,
     overflow_style: Option<Style>,
     max_len: Option<usize>,
+    max_w: usize,
 ) -> Vec<Span<'static>> {
+    if max_w == 0 {
+        return Vec::new();
+    }
     let over_style = overflow_style.unwrap_or(base_style);
-    let mut spans = Vec::new();
     if input.select_all {
         if input.is_empty() {
-            spans.push(Span::styled(
+            return vec![Span::styled(
                 " ",
                 base_style.add_modifier(Modifier::REVERSED),
-            ));
-        } else {
-            push_styled_by_limit(
-                &mut spans,
-                input.as_str(),
-                0,
-                max_len,
-                base_style,
-                over_style,
-                true,
-            );
+            )];
         }
-        return spans;
+        let clean = sanitize_inline(input.as_str());
+        let cells: Vec<(char, bool, Option<usize>)> = clean
+            .chars()
+            .take(max_w)
+            .enumerate()
+            .map(|(i, c)| (c, true, Some(i)))
+            .collect();
+        return coalesce_input_cells(&cells, max_len, base_style, over_style);
     }
 
-    let (before, cur, after) = input.split_at_cursor();
-    let mut idx = push_styled_by_limit(
-        &mut spans, before, 0, max_len, base_style, over_style, false,
-    );
-    if let Some(ch) = cur {
-        let mut buf = [0u8; 4];
-        let s = ch.encode_utf8(&mut buf);
-        idx = push_styled_by_limit(&mut spans, s, idx, max_len, base_style, over_style, true);
-    } else {
-        spans.push(Span::styled(
-            " ",
-            base_style.add_modifier(Modifier::REVERSED),
-        ));
+    let (before_raw, cur_raw, after_raw) = input.split_at_cursor();
+    let before = sanitize_inline(before_raw);
+    let after = sanitize_inline(after_raw);
+
+    let mut cells: Vec<(char, bool, Option<usize>)> =
+        Vec::with_capacity(before.chars().count() + 1 + after.chars().count());
+    let mut orig = 0usize;
+    for ch in before.chars() {
+        cells.push((ch, false, Some(orig)));
+        orig += 1;
     }
-    push_styled_by_limit(
-        &mut spans, after, idx, max_len, base_style, over_style, false,
-    );
-    spans
+    let cursor_pos = cells.len();
+    if let Some(ch) = cur_raw {
+        let mut buf = [0u8; 4];
+        let clean_cur = sanitize_inline(ch.encode_utf8(&mut buf));
+        let mut cur_chars = clean_cur.chars();
+        if let Some(first) = cur_chars.next() {
+            cells.push((first, true, Some(orig)));
+            orig += 1;
+            for extra in cur_chars {
+                cells.push((extra, false, Some(orig)));
+                orig += 1;
+            }
+        } else {
+            cells.push((' ', true, None));
+        }
+    } else {
+        cells.push((' ', true, None));
+    }
+    for ch in after.chars() {
+        cells.push((ch, false, Some(orig)));
+        orig += 1;
+    }
+
+    let total = cells.len();
+    let (win_start, win_end) = if total <= max_w {
+        (0, total)
+    } else if cursor_pos < max_w {
+        (0, max_w)
+    } else {
+        (cursor_pos + 1 - max_w, cursor_pos + 1)
+    };
+    let mut window = cells[win_start..win_end].to_vec();
+    let wlen = window.len();
+    if win_start > 0 && wlen >= 3 && cursor_pos > win_start {
+        window[0] = ('…', false, None);
+    }
+    if win_end < total && wlen >= 3 && cursor_pos + 1 < win_end {
+        window[wlen - 1] = ('…', false, None);
+    }
+    coalesce_input_cells(&window, max_len, base_style, over_style)
 }
 
-fn push_styled_by_limit(
-    out: &mut Vec<Span<'static>>,
-    text: &str,
-    start_idx: usize,
+fn coalesce_input_cells(
+    cells: &[(char, bool, Option<usize>)],
     max_len: Option<usize>,
     base_style: Style,
     overflow_style: Style,
-    reversed: bool,
-) -> usize {
-    let clean = sanitize_inline(text);
-    let total = clean.chars().count();
-    if total == 0 {
-        return start_idx;
-    }
-    let style_ok = if reversed {
-        base_style.add_modifier(Modifier::REVERSED)
-    } else {
-        base_style
-    };
-    let style_over = if reversed {
-        overflow_style.add_modifier(Modifier::REVERSED)
-    } else {
-        overflow_style
-    };
-    if let Some(limit) = max_len {
-        if start_idx >= limit {
-            out.push(Span::styled(clean.into_owned(), style_over));
-        } else if start_idx + total <= limit {
-            out.push(Span::styled(clean.into_owned(), style_ok));
-        } else {
-            let take_ok = limit - start_idx;
-            let split_byte = clean
-                .char_indices()
-                .nth(take_ok)
-                .map(|(i, _)| i)
-                .unwrap_or(clean.len());
-            let (ok, over) = clean.split_at(split_byte);
-            if !ok.is_empty() {
-                out.push(Span::styled(ok.to_string(), style_ok));
-            }
-            if !over.is_empty() {
-                out.push(Span::styled(over.to_string(), style_over));
-            }
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut cur_style: Option<Style> = None;
+    let mut buf = String::new();
+    for &(ch, is_cursor, orig_idx) in cells {
+        let is_over = match (max_len, orig_idx) {
+            (Some(limit), Some(idx)) => idx >= limit,
+            _ => false,
+        };
+        let mut style = if is_over { overflow_style } else { base_style };
+        if is_cursor {
+            style = style.add_modifier(Modifier::REVERSED);
         }
-    } else {
-        out.push(Span::styled(clean.into_owned(), style_ok));
+        if cur_style == Some(style) {
+            buf.push(ch);
+        } else {
+            if let Some(st) = cur_style.replace(style) {
+                spans.push(Span::styled(std::mem::take(&mut buf), st));
+            }
+            buf.push(ch);
+        }
     }
-    start_idx + total
+    if let Some(st) = cur_style {
+        spans.push(Span::styled(buf, st));
+    }
+    spans
 }
 
 // ---------------------------------------------------------------------------
@@ -265,7 +282,13 @@ pub(super) fn draw_search(f: &mut Frame, app: &mut App) {
     // Glob-aware pinned count: is_pinned honors subtree pins, so the old
     // Topic-only count under-counted — the title said "0 pinned" while
     // the rows showed amber stars.
-    let pinned_n = app.store.topics.keys().filter(|n| app.is_pinned(n)).count();
+    let pinned_n = app
+        .store
+        .topics
+        .keys()
+        .filter(|n| !(app.hide_internal_topics && crate::app::is_internal_topic(n)))
+        .filter(|n| app.is_pinned(n))
+        .count();
     let title = if pinned_n == 0 {
         " search — space/tab pin · enter jump · esc close ".to_string()
     } else {
@@ -274,12 +297,14 @@ pub(super) fn draw_search(f: &mut Frame, app: &mut App) {
             pinned_n
         )
     };
+    let inner_w = area.width.saturating_sub(2) as usize;
     let mut query_spans = vec![plain("/")];
     query_spans.extend(text_input_spans(
         &app.query,
         Style::default().add_modifier(Modifier::BOLD),
         None,
         None,
+        inner_w.saturating_sub(1),
     ));
     let mut lines: Vec<Line> = vec![Line::from(query_spans)];
     // Never a silent blank box (the palette shows "no matching commands";
@@ -353,24 +378,41 @@ pub(super) fn draw_edit(f: &mut Frame, app: &mut App) {
     let inner_w = w.saturating_sub(2) as usize;
     let topic = app.edit_topic.clone().unwrap_or_default();
     let clean_topic = sanitize_inline(&topic);
+    let cursor_extra = if app.edit_input.select_all {
+        usize::from(app.edit_input.is_empty())
+    } else {
+        usize::from(app.edit_input.split_at_cursor().1.is_none())
+    };
+    let natural_input_w = app.edit_input.as_str().chars().count() + cursor_extra;
+    let topic_len = clean_topic.chars().count();
+    let hint = "enter=publish  esc=cancel";
+    let hint_with_gap = "   enter=publish  esc=cancel";
+    // "Set " (4) + ":  [ " (5) + " ]" (2) = 11 fixed chars around topic + input.
+    let hint_on_line1 = 11 + topic_len + natural_input_w + hint_with_gap.chars().count() <= inner_w;
+    let (topic_disp, input_max_w) = if hint_on_line1 {
+        (clean_topic.into_owned(), natural_input_w)
+    } else {
+        let min_topic = topic_len.min(20);
+        let max_topic_for_input = inner_w.saturating_sub(11 + natural_input_w);
+        let topic_budget = if natural_input_w <= inner_w.saturating_sub(11 + topic_len) {
+            topic_len
+        } else {
+            max_topic_for_input
+                .max(min_topic)
+                .min(inner_w.saturating_sub(12))
+                .min(topic_len)
+        };
+        let td = ellipsize_left(&clean_topic, topic_budget);
+        let imw = inner_w.saturating_sub(11 + td.chars().count());
+        (td, imw)
+    };
     let input_spans = text_input_spans(
         &app.edit_input,
         Style::default().add_modifier(Modifier::BOLD),
         None,
         None,
+        input_max_w,
     );
-    let input_w: usize = input_spans.iter().map(|s| s.content.chars().count()).sum();
-    let hint = "enter=publish  esc=cancel";
-    let hint_with_gap = "   enter=publish  esc=cancel";
-    // "Set " (4) + ":  [ " (5) + " ]" (2) = 11 fixed chars around topic + input.
-    let fixed_w = 11 + input_w;
-    let hint_on_line1 =
-        fixed_w + clean_topic.chars().count() + hint_with_gap.chars().count() <= inner_w;
-    let topic_disp = if hint_on_line1 {
-        clean_topic.into_owned()
-    } else {
-        ellipsize_left(&clean_topic, inner_w.saturating_sub(fixed_w))
-    };
 
     let mut line1 = vec![bold("Set "), plain(topic_disp), plain(":  [ ")];
     line1.extend(input_spans);
@@ -380,7 +422,7 @@ pub(super) fn draw_edit(f: &mut Frame, app: &mut App) {
     }
     let mut lines = vec![Line::from(line1)];
 
-    if let Some(t) = app.store.topics.get(&topic) {
+    if let Some((_, t)) = crate::app::lookup_store_topic(&app.store, &topic) {
         let cur = sanitize_inline(
             &t.current
                 .as_ref()
@@ -437,12 +479,14 @@ pub(super) fn draw_connect(f: &mut Frame, app: &mut App) {
     let th = &app.theme;
     f.render_widget(Clear, area);
 
+    let inner_w = area.width.saturating_sub(2) as usize;
     let mut input_spans = vec![dim("connect to: ", th)];
     input_spans.extend(text_input_spans(
         &app.connect_input,
         Style::default().add_modifier(Modifier::BOLD),
         None,
         None,
+        inner_w.saturating_sub(12),
     ));
     let mut lines: Vec<Line> = vec![Line::from(input_spans)];
     for (i, t) in targets.iter().enumerate() {
@@ -483,12 +527,14 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
             app.layout.overlay_rect = Some(area);
             let th = &app.theme;
             f.render_widget(Clear, area);
+            let inner_w = area.width.saturating_sub(2) as usize;
             let mut input_spans = vec![plain("[ ")];
             input_spans.extend(text_input_spans(
                 &app.prompt_input,
                 Style::default().add_modifier(Modifier::BOLD),
                 None,
                 None,
+                inner_w.saturating_sub(4),
             ));
             input_spans.push(plain(" ]"));
             let err_line = if let Some(e) = &app.prompt_error {
@@ -557,15 +603,18 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
             }
 
             let char_len = app.prompt_input.as_str().chars().count();
+            let counter = format!(" {}/{}", char_len, max_len);
+            let inner_w = area.width.saturating_sub(2) as usize;
+            let input_max_w = inner_w.saturating_sub(19 + 2 + counter.chars().count());
             let mut input_spans = vec![dim("Name (optional): ", th), plain("[ ")];
             input_spans.extend(text_input_spans(
                 &app.prompt_input,
                 Style::default().add_modifier(Modifier::BOLD),
                 Some(Style::default().fg(th.err).add_modifier(Modifier::BOLD)),
                 Some(max_len),
+                input_max_w,
             ));
             input_spans.push(plain(" ]"));
-            let counter = format!(" {}/{}", char_len, max_len);
             if char_len > max_len {
                 input_spans.push(err(counter, th));
             } else {
@@ -732,18 +781,28 @@ pub(super) fn draw_pick_option(f: &mut Frame, app: &mut App) {
     let opts = &app.chooser_options;
     let h = (opts.len().min(u16::MAX as usize) as u16)
         .saturating_add(4)
-        .min(root.height.saturating_sub(2))
-        .max(6);
+        .max(6)
+        .min(root.height.saturating_sub(2));
     let area = centered_rect(root, 56, h);
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
 
+    let list_h = area.height.saturating_sub(3) as usize;
+    let scroll_ind = if opts.len() > list_h {
+        format!(
+            " ({}/{})",
+            app.chooser_cursor.min(opts.len().saturating_sub(1)) + 1,
+            opts.len()
+        )
+    } else {
+        String::new()
+    };
     let title_dir = ellipsize_left(
         &sanitize_inline(dir),
-        area.width.saturating_sub(22) as usize,
+        area.width.saturating_sub(22 + scroll_ind.len() as u16) as usize,
     );
-    let title = format!(" [SELECT OPTION — {}] ", title_dir);
+    let title = format!(" [SELECT OPTION — {}]{} ", title_dir, scroll_ind);
     let block = Block::default().borders(Borders::ALL).title(Span::styled(
         title,
         Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
@@ -795,12 +854,7 @@ pub(super) fn draw_pick_option(f: &mut Frame, app: &mut App) {
                         rev(disp),
                     ];
                     if is_active {
-                        spans.push(Span::styled(
-                            suffix,
-                            Style::default()
-                                .fg(th.muted)
-                                .add_modifier(Modifier::REVERSED),
-                        ));
+                        spans.push(rev(suffix));
                     }
                     lines.push(Line::from(spans));
                 } else {
@@ -882,7 +936,7 @@ pub(super) fn draw_value_view(f: &mut Frame, app: &mut App) {
 
     let now = std::time::Instant::now();
     let mut body_lines: Vec<Line<'static>> = Vec::new();
-    if let Some(t) = app.store.topics.get(&topic) {
+    if let Some((_, t)) = crate::app::lookup_store_topic(&app.store, &topic) {
         let hz = t
             .hz_at(now)
             .map(|h| format!("{:.1} Hz", h))
@@ -909,36 +963,33 @@ pub(super) fn draw_value_view(f: &mut Frame, app: &mut App) {
                     body_lines.push(Line::from(plain(line)));
                 }
             }
-            Some(riont_store::store::NtValue::Raw(bytes))
-                if t.type_str
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("struct:")) =>
-            {
-                let type_str = t.type_str.as_deref().unwrap_or_default();
-                if t.allows_dynamic_registry_decode() {
-                    if let Some(fields) = riont_store::schema::decode_dynamic_struct(
-                        type_str,
-                        bytes,
-                        &app.store.schemas,
-                    )
-                    .filter(|fields| !fields.is_empty())
-                    {
-                        body_lines.push(Line::from(dim("Decoded fields:", th)));
-                        for (name, val) in fields {
-                            let line_text = if name == "\u{2026}" {
-                                format!("  \u{2026} {}", sanitize_multiline(&val))
-                            } else {
-                                format!(
-                                    "  {} = {}",
-                                    sanitize_multiline(&name),
-                                    sanitize_multiline(&val)
-                                )
-                            };
-                            for wrapped in wrap_multiline(&line_text, inner_w) {
-                                body_lines.push(Line::from(plain(wrapped)));
+            Some(riont_store::store::NtValue::Raw(bytes)) => {
+                if let Some(type_str) = t.type_str.as_deref().filter(|s| s.starts_with("struct:")) {
+                    if t.allows_dynamic_registry_decode() {
+                        if let Some(fields) = riont_store::schema::decode_dynamic_struct(
+                            type_str,
+                            bytes,
+                            &app.store.schemas,
+                        )
+                        .filter(|fields| !fields.is_empty())
+                        {
+                            body_lines.push(Line::from(dim("Decoded fields:", th)));
+                            for (name, val) in fields {
+                                let line_text = if name == "\u{2026}" {
+                                    format!("  \u{2026} {}", sanitize_multiline(&val))
+                                } else {
+                                    format!(
+                                        "  {} = {}",
+                                        sanitize_multiline(&name),
+                                        sanitize_multiline(&val)
+                                    )
+                                };
+                                for wrapped in wrap_multiline(&line_text, inner_w) {
+                                    body_lines.push(Line::from(plain(wrapped)));
+                                }
                             }
+                            body_lines.push(Line::from(""));
                         }
-                        body_lines.push(Line::from(""));
                     }
                 }
                 body_lines.push(Line::from(dim(format!("Raw bytes ({}):", bytes.len()), th)));
@@ -962,22 +1013,33 @@ pub(super) fn draw_value_view(f: &mut Frame, app: &mut App) {
         body_lines.push(Line::from(dim("(topic no longer present)", th)));
     }
 
-    let max_scroll = body_lines.len().saturating_sub(body_area.height as usize);
+    let max_scroll = body_lines
+        .len()
+        .saturating_sub(body_area.height as usize)
+        .min(u16::MAX as usize);
     app.value_view_max_scroll = Some(max_scroll);
     app.value_view_scroll = app.value_view_scroll.min(max_scroll);
     let scroll = app.value_view_scroll;
 
     if body_area.height > 0 {
         f.render_widget(
-            Paragraph::new(body_lines).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+            Paragraph::new(body_lines).scroll((scroll as u16, 0)),
             body_area,
         );
     }
     if footer_area.height > 0 {
-        let footer = ellipsize_right(
-            "j/k scroll  y copy  i/Esc close",
-            footer_area.width as usize,
-        );
+        let base_footer = "j/k scroll  y copy  i/Esc close";
+        let footer_text = if max_scroll > 0 {
+            let pos = format!("  [{}/{}]", scroll + 1, max_scroll + 1);
+            if base_footer.len() + pos.len() <= footer_area.width as usize {
+                format!("{base_footer}{pos}")
+            } else {
+                base_footer.to_string()
+            }
+        } else {
+            base_footer.to_string()
+        };
+        let footer = ellipsize_right(&footer_text, footer_area.width as usize);
         f.render_widget(
             Paragraph::new(Line::from(dim(footer, th))).alignment(Alignment::Left),
             footer_area,
@@ -1227,12 +1289,14 @@ pub(super) fn draw_palette(f: &mut Frame, app: &mut App) {
     let th = &app.theme;
     f.render_widget(Clear, area);
 
+    let inner_w = area.width.saturating_sub(2) as usize;
     let mut query_spans = vec![plain("> ")];
     query_spans.extend(text_input_spans(
         &app.palette_query,
         Style::default().add_modifier(Modifier::BOLD),
         None,
         None,
+        inner_w.saturating_sub(2),
     ));
     let mut lines: Vec<Line> = vec![Line::from(query_spans)];
     let visible = (area.height as usize).saturating_sub(3);

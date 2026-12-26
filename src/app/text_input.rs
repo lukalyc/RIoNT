@@ -95,17 +95,17 @@ impl TextInput {
                 self.cursor = self.buf.len();
                 true
             }
-            KeyCode::Char('a') if ctrl => {
+            KeyCode::Char('a' | 'A') if ctrl => {
                 self.select_all = false;
                 self.cursor = 0;
                 true
             }
-            KeyCode::Char('e') if ctrl => {
+            KeyCode::Char('e' | 'E') if ctrl => {
                 self.select_all = false;
                 self.cursor = self.buf.len();
                 true
             }
-            KeyCode::Char('u') if ctrl => {
+            KeyCode::Char('u' | 'U') if ctrl => {
                 if self.select_all {
                     self.clear();
                 } else {
@@ -114,7 +114,7 @@ impl TextInput {
                 }
                 true
             }
-            KeyCode::Char('k') if ctrl => {
+            KeyCode::Char('k' | 'K') if ctrl => {
                 if self.select_all {
                     self.clear();
                 } else {
@@ -122,7 +122,7 @@ impl TextInput {
                 }
                 true
             }
-            KeyCode::Char('w') if ctrl => {
+            KeyCode::Char('w' | 'W') if ctrl => {
                 if self.select_all {
                     self.clear();
                 } else {
@@ -286,5 +286,20 @@ mod tests {
         // Shift chars are accepted.
         assert!(ti.handle_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT)));
         assert_eq!(ti.as_str(), "Zo bar");
+
+        // Uppercase Ctrl shortcut letters work too.
+        ti.set("hello world".into());
+        assert!(ti.handle_key(ctrl('A')));
+        assert_eq!(ti.split_at_cursor(), ("", Some('h'), "ello world"));
+        assert!(ti.handle_key(ctrl('E')));
+        assert_eq!(ti.split_at_cursor(), ("hello world", None, ""));
+        assert!(ti.handle_key(ctrl('W')));
+        assert_eq!(ti.as_str(), "hello ");
+        assert!(ti.handle_key(ctrl('U')));
+        assert!(ti.is_empty());
+        ti.set("abc".into());
+        assert!(ti.handle_key(ctrl('A')));
+        assert!(ti.handle_key(ctrl('K')));
+        assert!(ti.is_empty());
     }
 }

@@ -83,6 +83,7 @@ fn sanitize_slow(s: &str, allow_newline: bool) -> String {
                 _ => {}
             },
             '\u{009B}' => skip_csi(&mut chars),
+            '\u{009D}' => skip_osc(&mut chars),
             '\n' if allow_newline => out.push('\n'),
             '\r' | '\n' | '\t' if !allow_newline => out.push(' '),
             c if c.is_control() => {}

@@ -222,7 +222,7 @@ impl NtValue {
             }
             NtValue::DoubleArray(v) => {
                 let shown = v.len().min(8);
-                let mut out = String::with_capacity(shown * 9 + 2);
+                let mut out = String::with_capacity(shown * 9 + 12);
                 out.push('[');
                 for (i, f) in v.iter().take(shown).enumerate() {
                     if i > 0 {
@@ -230,18 +230,24 @@ impl NtValue {
                     }
                     let _ = write!(out, "{:.3}", f);
                 }
+                if v.len() > shown {
+                    let _ = write!(out, " \u{2026} (+{})", v.len() - shown);
+                }
                 out.push(']');
                 out
             }
             NtValue::IntArray(v) => {
                 let shown = v.len().min(8);
-                let mut out = String::with_capacity(shown * 6 + 2);
+                let mut out = String::with_capacity(shown * 6 + 12);
                 out.push('[');
                 for (i, n) in v.iter().take(shown).enumerate() {
                     if i > 0 {
                         out.push(' ');
                     }
                     let _ = write!(out, "{}", n);
+                }
+                if v.len() > shown {
+                    let _ = write!(out, " \u{2026} (+{})", v.len() - shown);
                 }
                 out.push(']');
                 out
@@ -342,7 +348,9 @@ impl NtValue {
         }
     }
 
-    /// Uncapped, full-precision rendering for inspection and clipboard copy.
+    /// Uncapped rendering for inspection and clipboard copy. Scalars, arrays,
+    /// strings, JSON, and raw bytes use full precision/length; `Pose2dArray`
+    /// and other struct variants use fixed display precision (uncapped).
     pub fn format_full(&self) -> String {
         match self {
             NtValue::Boolean(b) => {
@@ -1802,12 +1810,24 @@ mod tests {
 
         let doubles = NtValue::DoubleArray((0..10).map(|i| i as f64 + 0.125).collect());
         assert_eq!(
+            doubles.format(),
+            "[0.125 1.125 2.125 3.125 4.125 5.125 6.125 7.125 \u{2026} (+2)]"
+        );
+        assert_eq!(
             doubles.format_full(),
             "[0.125 1.125 2.125 3.125 4.125 5.125 6.125 7.125 8.125 9.125]"
         );
+        let doubles_exact = NtValue::DoubleArray(vec![1.0; 8]);
+        assert_eq!(
+            doubles_exact.format(),
+            "[1.000 1.000 1.000 1.000 1.000 1.000 1.000 1.000]"
+        );
 
         let ints = NtValue::IntArray((0..10).collect());
+        assert_eq!(ints.format(), "[0 1 2 3 4 5 6 7 \u{2026} (+2)]");
         assert_eq!(ints.format_full(), "[0 1 2 3 4 5 6 7 8 9]");
+        let ints_exact = NtValue::IntArray((0..8).collect());
+        assert_eq!(ints_exact.format(), "[0 1 2 3 4 5 6 7]");
 
         assert_eq!(
             NtValue::Raw(vec![0x00, 0x0a, 0xff]).format_full(),

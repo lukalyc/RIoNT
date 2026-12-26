@@ -63,25 +63,27 @@ it by `scripts/release.sh` when the batch is ready to ship.
 - **Full-featured modal text editing, pre-filled values, and boolean shorthand.**
   All input prompts (search, value edit, connect, target/preset prompts, and
   palette) now support cursor movement (`Left`/`Right`/`Home`/`End`),
-  `Delete`, `Ctrl+A`/`E`/`U`/`K`/`W`, full-selection replacement on edit/rename
+  `Delete`, `Ctrl+A`/`E`/`U`/`K`/`W`, full-selection replacement on edit
   (press `Enter` untouched on `e` to leave the value unchanged), and `Ctrl+C`
   to cancel any modal without quitting. Editing pre-fills the topic's full
   precision (no rounding on doubles) and boolean topics accept `t`/`f`, `1`/`0`,
   `on`/`off`, and `yes`/`no`.
 - **Interactive `SendableChooser` picker (`e`).** Press `e` on a WPILib
-  `String Chooser` folder or its `selected`/`active`/`default`/`options` topic
-  to open a scrollable option picker highlighting the active choice and publish
-  straight to `<dir>/selected`.
+  `String Chooser` folder (marked `[chooser]` in the tree, with an `INSPECT`
+  hint) or its `selected`/`active`/`default`/`options` topic to open a
+  scrollable option picker highlighting the active choice and publish straight
+  to `<dir>/selected`.
 - **Full-value inspector modal (`i`).** Press `i` on any topic in the tree or
   watchlist to open a scrollable popup showing full scalar/array values,
   2-space pretty-printed JSON, or decoded struct fields with an extended hex
-  dump (up to 4,096 bytes); press `y` to copy the raw value or `i`/`Esc`/`q`
-  to close.
+  dump (up to 4,096 bytes for all raw payloads); press `y` to copy the raw
+  value or `i`/`Esc`/`q` to close.
 - **Tree and clipboard palette commands.** Added `Copy Active Topic Value`,
   `Tree: Collapse All`, `Tree: Expand All`, and `Tree: Toggle Internal Topics`.
-  Off by default; when enabled, internal metadata topics (`/.schema/*`, `.type`,
-  etc.) are hidden from the tree, search, and glob expansion while remaining
-  ingested for decoding and choosers.
+  Off by default; when enabled, the tree title shows `(internal hidden)` and
+  internal metadata topics (`/.schema/*`, `.type`, etc.) are hidden from the
+  tree, search, and glob expansion while remaining ingested for decoding and
+  choosers.
 - **Watchlist reordering (`J`/`K`) and reveal-in-tree (`r`).** Press `J`/`K`
   in the watchlist to reorder pinned cards/groups (skipping empty globs and
   collapsed overlays) and press `r` to jump straight to the active card's topic
@@ -116,9 +118,10 @@ it by `scripts/release.sh` when the batch is ready to ship.
   topic paths in `e` edit mode left-ellipsize so the input box and publish hint
   stay visible, and the Add Robot Target prompt stacks input and errors cleanly
   on separate rows.
-- **Capped `BooleanArray`/`StringArray` inline display summaries.** Large
-  boolean and string arrays now summarize only a bounded prefix like numeric
-  arrays so giant NT arrays stay snappy to inspect.
+- **Capped array inline display summaries.** Large `BooleanArray`,
+  `StringArray`, `DoubleArray`, and `IntArray` values now summarize only a
+  bounded prefix with a `… (+N)` tail so giant NT arrays stay snappy to inspect
+  (press `i` for the full array).
 
 ### Fixed
 

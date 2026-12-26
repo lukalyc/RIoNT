@@ -46,7 +46,10 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
             plain(sanitize_inline(&path)),
         ]));
         lines.push(Line::from(dim("(directory)", th)));
-    } else if let Some(t) = app.store.topics.get(&path) {
+        if app.is_chooser_dir(&path) {
+            lines.push(Line::from(dim("Chooser: press e to pick option", th)));
+        }
+    } else if let Some((_, t)) = crate::app::lookup_store_topic(&app.store, &path) {
         let clean_path = sanitize_inline(&path);
         lines.push(Line::from(vec![
             dim("Path:  ", th),
@@ -90,6 +93,9 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
             dim("Value: ", th),
             plain(ellipsize_right(&val, w.saturating_sub(7))),
         ]));
+        if app.is_chooser_topic(&path) {
+            lines.push(Line::from(dim("Chooser: press e to pick option", th)));
+        }
 
         // Struct topics whose wire value is still Raw(bytes): first try
         // dynamic decoding against the store's `.schema/struct:*` registry.

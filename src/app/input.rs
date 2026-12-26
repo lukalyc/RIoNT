@@ -680,19 +680,16 @@ impl App {
     }
 
     fn begin_edit_topic(&mut self, topic: String) {
-        let current_editable = self
-            .store
-            .topics
-            .get(&topic)
-            .and_then(|t| t.current.as_ref())
-            .map(|v| v.format_editable());
+        let (resolved_topic, current_editable) = match lookup_store_topic(&self.store, &topic) {
+            Some((k, t)) => (k.clone(), t.current.as_ref().map(|v| v.format_editable())),
+            None => (topic, None),
+        };
         self.mode = Mode::Edit;
-        self.edit_topic = Some(topic);
-        match &current_editable {
-            Some(s) => self.edit_input.set_selected(s.clone()),
+        self.edit_topic = Some(resolved_topic);
+        match current_editable {
+            Some(s) => self.edit_input.set_selected(s),
             None => self.edit_input.clear(),
         }
-        self.edit_initial = current_editable;
         self.edit_error = None;
     }
 
@@ -738,7 +735,6 @@ impl App {
                 self.mode = Mode::Normal;
                 self.edit_topic = None;
                 self.edit_input.clear();
-                self.edit_initial = None;
                 self.edit_error = None;
             }
             KeyCode::Enter => {
@@ -750,19 +746,17 @@ impl App {
                     self.mode = Mode::Normal;
                     self.edit_topic = None;
                     self.edit_input.clear();
-                    self.edit_initial = None;
                     self.edit_error = None;
                     return UiAction::None;
                 }
                 match parse_value(
                     self.edit_input.as_str(),
-                    self.store.topics.get(&topic).map(|t| t.data_type),
+                    lookup_store_topic(&self.store, &topic).map(|(_, t)| t.data_type),
                 ) {
                     Ok(v) => {
                         self.mode = Mode::Normal;
                         self.edit_topic = None;
                         self.edit_input.clear();
-                        self.edit_initial = None;
                         self.edit_error = None;
                         return self.publish_value(topic, v);
                     }
@@ -814,6 +808,19 @@ impl App {
             dir_norm.to_string()
         };
         Some((canonical_dir, options, active))
+    }
+
+    pub(crate) fn is_chooser_dir(&self, dir: &str) -> bool {
+        self.chooser_for_dir(dir).is_some()
+    }
+
+    pub(crate) fn is_chooser_topic(&self, path: &str) -> bool {
+        let norm = path.strip_prefix('/').unwrap_or(path);
+        let Some((parent, leaf)) = norm.rsplit_once('/') else {
+            return false;
+        };
+        matches!(leaf, "selected" | "active" | "default" | "options")
+            && self.chooser_for_dir(parent).is_some()
     }
 
     fn chooser_for_path(&self, path: &str) -> Option<(String, Vec<String>, Option<String>)> {
