@@ -33,6 +33,12 @@ detect_target() {
                 x86_64|amd64)
                     printf '%s' "x86_64-linux-gnu"
                     ;;
+                aarch64|arm64)
+                    if [ "$(getconf LONG_BIT 2>/dev/null || printf '64')" = "32" ]; then
+                        err "32-bit ARM userland (armhf) detected on a 64-bit kernel. Prebuilt Linux ARM64 binaries require 64-bit userland; build from source with: cargo install --git $REPO_URL.git"
+                    fi
+                    printf '%s' "aarch64-linux-gnu"
+                    ;;
                 *)
                     err "Unsupported Linux architecture '$arch'. Build from source with: cargo install --git $REPO_URL.git"
                     ;;
@@ -208,7 +214,12 @@ else
 
     ARCHIVE_FILE="$TMPDIR_WORK/$ASSET_NAME"
     printf 'Downloading %s (v%s)...\n' "$ASSET_NAME" "$VERSION"
-    fetch_url "$ASSET_URL" "$ARCHIVE_FILE"
+    if ! fetch_url "$ASSET_URL" "$ARCHIVE_FILE"; then
+        if [ "$TARGET" = "aarch64-linux-gnu" ]; then
+            err "Failed to download $ASSET_NAME (v$VERSION). Prebuilt aarch64-linux-gnu binaries start after v0.9.2; build from source with: cargo install --git $REPO_URL.git"
+        fi
+        err "Failed to download $ASSET_NAME (v$VERSION). Build from source with: cargo install --git $REPO_URL.git"
+    fi
 
     SUMS_FILE="$TMPDIR_WORK/SHA256SUMS.txt"
     if fetch_url "$SUMS_URL" "$SUMS_FILE" 2>/dev/null; then
@@ -230,6 +241,15 @@ tar -xzf "$ARCHIVE_FILE" -C "$EXTRACT_DIR"
 BIN_SRC=$(find "$EXTRACT_DIR" -type f -name riont | head -n 1 || true)
 [ -n "$BIN_SRC" ] && [ -f "$BIN_SRC" ] || err "riont binary was not found inside '$ARCHIVE_FILE'."
 
+chmod 755 "$BIN_SRC"
+if [ "$OS_NAME" = "Darwin" ]; then
+    xattr -d com.apple.quarantine "$BIN_SRC" 2>/dev/null || true
+fi
+
+if ! INSTALLED_VER=$("$BIN_SRC" --version); then
+    err "Downloaded binary failed to run on this system (for example, glibc < 2.35, musl, or a noexec temp dir). Build from source with: cargo install --git $REPO_URL.git"
+fi
+
 mkdir -p "$INSTALL_DIR"
 cp "$BIN_SRC" "$INSTALL_DIR/riont"
 chmod 755 "$INSTALL_DIR/riont"
@@ -242,6 +262,5 @@ if [ "$NO_MODIFY_PATH" != "1" ]; then
     add_to_path_profiles "$INSTALL_DIR" "$OS_NAME"
 fi
 
-INSTALLED_VER=$("$INSTALL_DIR/riont" --version)
 printf '\nInstalled %s to %s/riont\n' "$INSTALLED_VER" "$INSTALL_DIR"
 printf 'Open a new terminal and run: riont\n'

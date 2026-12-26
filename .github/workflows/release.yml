@@ -1,7 +1,7 @@
 name: Release
 
 # Fired by pushing a v* tag (scripts/release.sh cuts these). Builds
-# release binaries for Windows / Linux / macOS (Intel + Apple Silicon),
+# release binaries for Windows / Linux (x86_64 + ARM64) / macOS (Intel + Apple Silicon),
 # packages and verifies each archive with README + CHANGELOG + LICENSE,
 # generates SHA256SUMS.txt, and attaches them to the GitHub release —
 # so teammates run RIONT without a Rust toolchain.
@@ -23,6 +23,8 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu, ext: "",     rustflags: "",                             pkg_flags: "" }
+          # ubuntu-22.04 keeps the glibc floor at 2.35 (Pi OS Bookworm 2.36 / JetPack 6 2.35).
+          - { os: ubuntu-22.04,   target: aarch64-unknown-linux-gnu, ext: "",    rustflags: "",                             pkg_flags: "--skip-exec", cross_linux_arm64: "true" }
           - { os: windows-latest, target: x86_64-pc-windows-msvc,   ext: ".exe", rustflags: "-C target-feature=+crt-static", pkg_flags: "--require-static-crt" }
           - { os: macos-latest,   target: aarch64-apple-darwin,     ext: "",     rustflags: "",                             pkg_flags: "" }
           - { os: macos-latest,   target: x86_64-apple-darwin,      ext: "",     rustflags: "",                             pkg_flags: "--skip-exec" }
@@ -37,7 +39,16 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.os }}-${{ matrix.target }}
+
+      # Note: if any cc-built crate is added in the future, also export
+      # CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc here.
+      - name: install Linux ARM64 cross-linker
+        if: matrix.cross_linux_arm64 == 'true'
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y gcc-aarch64-linux-gnu
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
       - name: build release binary
         env:
@@ -103,6 +114,7 @@ jobs:
           for asset in \
             "riont-$VERSION-x86_64-pc-windows-msvc.zip" \
             "riont-$VERSION-x86_64-linux-gnu.tar.gz" \
+            "riont-$VERSION-aarch64-linux-gnu.tar.gz" \
             "riont-$VERSION-aarch64-apple-darwin.tar.gz" \
             "riont-$VERSION-x86_64-apple-darwin.tar.gz"; do
             [ -s "dist/$asset" ] || { echo "ERROR: missing or empty release asset dist/$asset" >&2; exit 1; }
