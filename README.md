@@ -1,6 +1,6 @@
 # RIoNT — Robot Inspection Over Network Tables
 
-A keyboard-only NetworkTables (NT4) dashboard for FRC. Rust + ratatui. Pronounced "RINT"
+A keyboard-first NetworkTables (NT4) dashboard for FRC (with optional additive mouse support). Rust + ratatui. Pronounced "RINT"
 
 ![RIONT connected to a robot](docs/screenshot-main.png)
 
@@ -164,6 +164,15 @@ the `RIONT_CONFIG` environment variable):
   "system": {
     "ssh_user": "admin",
     "restart_cmd": "/usr/local/frc/bin/frcRunRobot.sh restart"
+  },
+  "ui": {
+    "tree_width_pct": 35,
+    "tree_height_pct": 70,
+    "theme": "default",
+    "colors": {
+      "field_perimeter": "#B0A89C"
+    },
+    "mouse": true
   }
 }
 ```
@@ -174,6 +183,23 @@ Preset`), and load with `1`–`9`. Legacy name-keyed `"presets"` entries remain
 supported and migrate automatically when saved. Commit `config.json` to your
 team repo so everyone gets the same views. The live watchlist persists to
 `last_view` after every change and is restored on the next launch.
+
+The config-only `ui` block controls pane sizing, colors, and mouse input
+(live-reloaded when you save from `$EDITOR`, with a warning toast if any key
+is invalid or out of range):
+
+- `tree_width_pct` (`20`–`60`, default `35`) and `tree_height_pct` (`30`–`85`,
+  default `70`): topic-tree split percentages.
+- `theme`: `"default"` or `"colorblind"` (Okabe-Ito colorblind-safe palette).
+- `colors`: optional per-slot `"#RRGGBB"` hex overrides (for example
+  `muted`, `border_grey`, `mark_grey`, `field_perimeter`, `field_blue`,
+  `field_red`, `robot_blue`, `robot_red`, `amber`, `cyan`, `ok`, `err`,
+  `warn`, `bool_false`).
+- `mouse` (default `true`): enables additive mouse support (click-to-focus,
+  preset pills, scroll wheel, tree `[+]`/re-click fold, and click-outside
+  modal dismiss). Because terminal mouse capture intercepts plain click-drag
+  selection, hold `Shift` (or `Option` on macOS) to copy text — or set
+  `"mouse": false` to disable mouse capture completely.
 
 ## Development & releases
 

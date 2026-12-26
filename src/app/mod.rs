@@ -325,6 +325,8 @@ pub struct App {
 
     /// Vertical scroll offset for `Mode::SettingsView`.
     pub settings_scroll: usize,
+    /// Max vertical scroll offset computed by the last `SettingsView` render.
+    pub settings_max_scroll: Option<usize>,
 
     /// Last rendered pane/widget rects for mouse hit-testing and column math.
     pub layout: LayoutCache,
@@ -344,6 +346,8 @@ type LegacyPresetsCache = (
     Option<std::time::SystemTime>,
     Vec<(String, Vec<String>)>,
 );
+
+pub(crate) const TREE_INDENT_MAX: usize = 32;
 
 impl App {
     #[cfg(test)]
@@ -431,6 +435,7 @@ impl App {
             theme: crate::ui::theme::Theme::default_palette(),
             theme_gen: 0,
             settings_scroll: 0,
+            settings_max_scroll: None,
             layout: LayoutCache::default(),
             matcher: fuzzy_matcher::skim::SkimMatcherV2::default(),
             topology_gen: 0,
@@ -521,30 +526,29 @@ impl App {
 
     /// Re-resolve the active `Theme` and validate split bounds from `config.ui`.
     /// Any warnings are emitted in a single aggregated toast so the stack never overflows.
-    pub fn reload_ui_settings(&mut self) {
+    /// Returns `true` if any warnings were emitted.
+    pub fn reload_ui_settings(&mut self) -> bool {
         let (theme, mut warnings) = crate::ui::theme::Theme::from_settings(&self.config.ui);
         self.theme = theme;
         self.theme_gen = next_theme_gen();
         if !(20..=60).contains(&self.config.ui.tree_width_pct) {
-            warnings.push(format!(
-                "ui.tree_width_pct {} out of 20..=60 (clamped to {})",
-                self.config.ui.tree_width_pct,
-                self.config.ui.tree_width_pct.clamp(20, 60)
-            ));
+            let raw = self.config.ui.tree_width_pct;
+            let clamped = raw.clamp(20, 60);
+            warnings.push(format!("tree_width_pct {}→{}", raw, clamped));
         }
         if !(30..=85).contains(&self.config.ui.tree_height_pct) {
-            warnings.push(format!(
-                "ui.tree_height_pct {} out of 30..=85 (clamped to {})",
-                self.config.ui.tree_height_pct,
-                self.config.ui.tree_height_pct.clamp(30, 85)
-            ));
+            let raw = self.config.ui.tree_height_pct;
+            let clamped = raw.clamp(30, 85);
+            warnings.push(format!("tree_height_pct {}→{}", raw, clamped));
         }
         if !warnings.is_empty() {
             self.toast(
                 ToastKind::Warn,
                 format!("ui config: {}", warnings.join("; ")),
             );
+            return true;
         }
+        false
     }
 
     /// Test-only constructor: in-memory default config, never reads or

@@ -51,6 +51,9 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> UiAction {
+        if !self.config.ui.mouse {
+            return UiAction::None;
+        }
         let is_left_down = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
         let is_scroll_up = matches!(mouse.kind, MouseEventKind::ScrollUp);
         let is_scroll_down = matches!(mouse.kind, MouseEventKind::ScrollDown);
@@ -72,7 +75,11 @@ impl App {
             match self.mode {
                 Mode::SettingsView => {
                     if is_scroll_down {
-                        self.settings_scroll = self.settings_scroll.saturating_add(1);
+                        let next = self.settings_scroll.saturating_add(1);
+                        self.settings_scroll = match self.settings_max_scroll {
+                            Some(max) => next.min(max),
+                            None => next,
+                        };
                     } else {
                         self.settings_scroll = self.settings_scroll.saturating_sub(1);
                     }
@@ -149,7 +156,8 @@ impl App {
                     let hit = self
                         .with_tree_rows(|rows| rows.get(row_idx).map(|r| (r.is_topic, r.depth)));
                     if let Some((is_topic, depth)) = hit {
-                        let indent = u16::try_from(depth.saturating_mul(2)).unwrap_or(u16::MAX);
+                        let indent = u16::try_from(depth.saturating_mul(2).min(TREE_INDENT_MAX))
+                            .unwrap_or(u16::MAX);
                         let glyph_x = self.layout.tree_inner.x.saturating_add(indent);
                         let on_glyph =
                             !is_topic && col >= glyph_x && col < glyph_x.saturating_add(3);
@@ -205,11 +213,25 @@ impl App {
         } else if rect_contains(self.layout.watchlist_area, col, row) {
             let n = self.with_watchlist_grouped(|g| g.len());
             if n > 0 {
-                self.watchlist_cursor = if is_scroll_down {
-                    self.watchlist_cursor.saturating_add(1).min(n - 1)
+                let old_cursor = self.watchlist_cursor;
+                let next = if is_scroll_down {
+                    old_cursor.saturating_add(1).min(n - 1)
                 } else {
-                    self.watchlist_cursor.saturating_sub(1)
+                    old_cursor.saturating_sub(1)
                 };
+                self.watchlist_cursor = next;
+                if next != old_cursor {
+                    let cols = self.watch_cols_layout();
+                    let old_col = cols
+                        .iter()
+                        .position(|(s, cnt)| old_cursor >= *s && old_cursor < s + cnt);
+                    let new_col = cols
+                        .iter()
+                        .position(|(s, cnt)| next >= *s && next < s + cnt);
+                    if old_col != new_col {
+                        self.watchlist_vscroll = 0;
+                    }
+                }
             }
         }
         UiAction::None
@@ -917,9 +939,14 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                 self.mode = Mode::Normal;
                 self.settings_scroll = 0;
+                self.settings_max_scroll = None;
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                self.settings_scroll = self.settings_scroll.saturating_add(1);
+                let next = self.settings_scroll.saturating_add(1);
+                self.settings_scroll = match self.settings_max_scroll {
+                    Some(max) => next.min(max),
+                    None => next,
+                };
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.settings_scroll = self.settings_scroll.saturating_sub(1);
@@ -928,7 +955,7 @@ impl App {
                 self.settings_scroll = 0;
             }
             KeyCode::Char('G') => {
-                self.settings_scroll = usize::MAX;
+                self.settings_scroll = self.settings_max_scroll.unwrap_or(usize::MAX);
             }
             _ => {}
         }

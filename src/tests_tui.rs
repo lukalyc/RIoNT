@@ -2881,9 +2881,16 @@ fn theme_palettes_overrides_and_aggregated_warn_toast() {
     assert_eq!(resolved.ok, cb.ok);
 
     // Invalid theme, hex, unknown color key, and out-of-range splits emit ONE
-    // aggregated Warn toast on reload_ui_settings().
+    // aggregated Warn toast on reload_ui_settings(), return true, and wrap
+    // visibly on screen without dropping later keys.
     let mut t = Tui::new();
     t.app.toasts.clear();
+    assert!(
+        !t.app.reload_ui_settings(),
+        "default valid UI config must return false"
+    );
+    assert!(t.app.toasts.is_empty());
+
     t.app.config.ui.theme = "nonexistent".into();
     t.app.config.ui.colors.insert("ok".into(), "#ZZZZZZ".into());
     t.app
@@ -2893,7 +2900,10 @@ fn theme_palettes_overrides_and_aggregated_warn_toast() {
         .insert("bogus_slot".into(), "#010203".into());
     t.app.config.ui.tree_width_pct = 5;
     t.app.config.ui.tree_height_pct = 99;
-    t.app.reload_ui_settings();
+    assert!(
+        t.app.reload_ui_settings(),
+        "invalid UI config must return true"
+    );
     assert_eq!(t.app.toasts.len(), 1, "{:?}", t.app.toasts);
     assert_eq!(t.app.toasts[0].kind, ToastKind::Warn);
     let msg = &t.app.toasts[0].msg;
@@ -2902,6 +2912,13 @@ fn theme_palettes_overrides_and_aggregated_warn_toast() {
     assert!(msg.contains("bogus_slot"), "{msg}");
     assert!(msg.contains("tree_width_pct"), "{msg}");
     assert!(msg.contains("tree_height_pct"), "{msg}");
+
+    let screen = t.text();
+    assert!(screen.contains("nonexistent"), "{screen}");
+    assert!(screen.contains("#ZZZZZZ"), "{screen}");
+    assert!(screen.contains("bogus_slot"), "{screen}");
+    assert!(screen.contains("tree_width_pct"), "{screen}");
+    assert!(screen.contains("tree_height_pct"), "{screen}");
 }
 
 #[test]
@@ -2915,6 +2932,7 @@ fn settings_view_shows_ui_summary_link_diagnostic_and_scrolls_at_90x20() {
     t.app.config.ui.tree_width_pct = 40;
     t.app.config.ui.tree_height_pct = 65;
     t.app.config.ui.colors.insert("ok".into(), "#00AA88".into());
+    assert!(!t.app.reload_ui_settings());
     t.app.config.saved_targets = (0..14)
         .map(|i| SavedTarget {
             name: format!("RobotTarget{i:02}"),
@@ -3095,6 +3113,12 @@ fn mouse_navigation_preset_pills_tree_fold_watchlist_wheel_and_modal_dismiss() {
 
     // SettingsView wheel scrolls settings_scroll; click inside keeps modal open;
     // click outside dismisses AND swallows click without touching background pane.
+    t.app.config.saved_targets = (0..36)
+        .map(|i| crate::config::SavedTarget {
+            name: format!("Target{i:02}"),
+            ip: format!("10.99.86.{}", i + 2),
+        })
+        .collect();
     t.app.focus = Focus::Tree;
     t.app.settings_scroll = 0;
     t.app.mode = Mode::SettingsView;
@@ -3170,4 +3194,347 @@ fn theme_gen_change_invalidates_field_bg_cache_wall_color() {
         !has_fg(t.term.backend().buffer(), old_perim),
         "stale cached field perimeter color should be replaced"
     );
+}
+
+#[test]
+fn settings_view_scroll_jumps_diagnostics_theme_summary_and_zero_size() {
+    use crate::config::SavedTarget;
+    use std::time::{Duration, Instant};
+
+    let mut t = Tui::with_size(90, 20);
+    t.app.config.saved_targets = (0..18)
+        .map(|i| SavedTarget {
+            name: format!("LongRobotTargetName{i:02}"),
+            ip: format!("10.99.86.{}", i + 2),
+        })
+        .collect();
+    t.app.mode = Mode::SettingsView;
+
+    // Batched `G` before first render clamps on render so subsequent `k`
+    // steps back from max_scroll rather than remaining at usize::MAX - 1.
+    t.key(KeyCode::Char('G'));
+    assert_eq!(t.app.settings_scroll, usize::MAX);
+    let _ = t.render();
+    let max_scroll = t.app.settings_max_scroll.expect("settings_max_scroll set");
+    assert!(max_scroll > 0);
+    assert_eq!(t.app.settings_scroll, max_scroll);
+    t.key(KeyCode::Char('k'));
+    assert_eq!(t.app.settings_scroll, max_scroll - 1);
+
+    // `g` jumps to top, `G` jumps to bottom, `Esc` resets scroll & max_scroll.
+    t.key(KeyCode::Char('g'));
+    assert_eq!(t.app.settings_scroll, 0);
+    t.key(KeyCode::Char('G'));
+    assert_eq!(t.app.settings_scroll, max_scroll);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!(t.app.settings_scroll, 0);
+    assert_eq!(t.app.settings_max_scroll, None);
+
+    // Empty detail omits dangling colon/space while preserving age suffix.
+    t.app.connected = true;
+    t.app.config.ui.theme = "".into();
+    t.app.last_link_diagnostic = Some((
+        "timeout".into(),
+        "".into(),
+        Instant::now() - Duration::from_secs(5),
+    ));
+    t.app.mode = Mode::SettingsView;
+    let empty_detail_text = t.text();
+    assert!(
+        empty_detail_text.contains("CONNECTED"),
+        "{empty_detail_text}"
+    );
+    assert!(
+        empty_detail_text.contains("timeout ("),
+        "{empty_detail_text}"
+    );
+    assert!(
+        !empty_detail_text.contains("timeout:"),
+        "{empty_detail_text}"
+    );
+    assert!(empty_detail_text.contains("ago)"), "{empty_detail_text}");
+    assert!(
+        empty_detail_text.contains("theme=default  "),
+        "{empty_detail_text}"
+    );
+
+    // Invalid theme name and ignored color overrides are reported distinctly,
+    // and tight diagnostic budget still preserves the `ago)` age suffix.
+    let mut narrow = Tui::with_size(50, 20);
+    narrow.app.config.ui.theme = "neon".into();
+    narrow
+        .app
+        .config
+        .ui
+        .colors
+        .insert("ok".into(), "#00AA88".into());
+    narrow
+        .app
+        .config
+        .ui
+        .colors
+        .insert("bad".into(), "xyz".into());
+    narrow
+        .app
+        .config
+        .ui
+        .colors
+        .insert("nope".into(), "#112233".into());
+    assert!(narrow.app.reload_ui_settings());
+    narrow.app.last_link_diagnostic = Some((
+        "very_long_error_category_name_here".into(),
+        "extra detail that cannot fit".into(),
+        Instant::now() - Duration::from_secs(7),
+    ));
+    narrow.app.mode = Mode::SettingsView;
+    let narrow_text = narrow.text();
+    assert!(narrow_text.contains("ago)"), "{narrow_text}");
+    assert!(
+        narrow_text.contains("theme=default (from 'neon')"),
+        "{narrow_text}"
+    );
+
+    let mut wide = Tui::with_size(100, 20);
+    wide.app.config.ui = narrow.app.config.ui.clone();
+    assert!(wide.app.reload_ui_settings());
+    wide.app.mode = Mode::SettingsView;
+    let wide_text = wide.text();
+    assert!(
+        wide_text.contains("theme=default (from 'neon')"),
+        "{wide_text}"
+    );
+    assert!(wide_text.contains("overrides=1 (2 ignored)"), "{wide_text}");
+
+    // Zero-size terminal renders SettingsView and Edit safely without panicking.
+    let mut zero = Tui::with_size(0, 0);
+    zero.app.mode = Mode::SettingsView;
+    let _ = zero.render();
+    zero.app.mode = Mode::Edit;
+    let _ = zero.render();
+    assert_eq!(zero.app.layout.overlay_rect.expect("edit rect").height, 0);
+
+    // Short terminal clamps Edit overlay height to terminal height.
+    let mut short = Tui::with_size(80, 3);
+    short.app.mode = Mode::Edit;
+    let _ = short.render();
+    let edit_rect = short.app.layout.overlay_rect.expect("edit rect");
+    assert_eq!(edit_rect.height, 3);
+    assert_eq!(edit_rect.y, 0);
+}
+
+#[test]
+fn mouse_edge_cases_opt_out_zero_size_deep_indent_modal_wheels_and_dismiss() {
+    use crate::app::{PromptKind, TREE_INDENT_MAX};
+    use crate::config::SavedTarget;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let mouse = |kind: MouseEventKind, column: u16, row: u16| -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
+    };
+    let left_click = |col: u16, row: u16| mouse(MouseEventKind::Down(MouseButton::Left), col, row);
+
+    // Zero-size terminal and empty tree/watchlist handle mouse safely.
+    let mut zero = Tui::with_size(0, 0);
+    let _ = zero.render();
+    assert_eq!(zero.app.handle_mouse(left_click(0, 0)), UiAction::None);
+    assert_eq!(
+        zero.app
+            .handle_mouse(mouse(MouseEventKind::ScrollDown, 0, 0)),
+        UiAction::None
+    );
+
+    let mut empty = Tui::new();
+    let _ = empty.render();
+    let ti = empty.app.layout.tree_inner;
+    let wi = empty.app.layout.watchlist_area;
+    assert_eq!(
+        empty.app.handle_mouse(left_click(ti.x, ti.y)),
+        UiAction::None
+    );
+    assert_eq!(
+        empty
+            .app
+            .handle_mouse(mouse(MouseEventKind::ScrollDown, ti.x, ti.y)),
+        UiAction::None
+    );
+    assert_eq!(
+        empty
+            .app
+            .handle_mouse(mouse(MouseEventKind::ScrollDown, wi.x + 1, wi.y + 1)),
+        UiAction::None
+    );
+
+    // ui.mouse = false ignores all mouse events completely.
+    let mut disabled = Tui::new();
+    disabled.connect();
+    disabled.feed_battery();
+    seed_slot(
+        &mut disabled,
+        1,
+        "bringup",
+        &["SmartDashboard/Battery Voltage"],
+    );
+    disabled.app.config.ui.mouse = false;
+    disabled.render();
+    let pill1 = disabled.app.layout.preset_pills[0].expect("pill 1");
+    let watch_area = disabled.app.layout.watchlist_area;
+    disabled.app.handle_mouse(left_click(pill1.x, pill1.y));
+    assert_eq!(disabled.app.active_preset, None);
+    disabled
+        .app
+        .handle_mouse(left_click(watch_area.x + 2, watch_area.y + 2));
+    assert_eq!(disabled.app.focus, Focus::Tree);
+    disabled.app.mode = Mode::SettingsView;
+    disabled.render();
+    disabled.app.handle_mouse(left_click(0, 0));
+    assert_eq!(disabled.app.mode, Mode::SettingsView);
+
+    // Non-left clicks and drag/move events are ignored.
+    let mut t = Tui::new();
+    t.connect();
+    t.feed_battery();
+    t.app.config.ui.tree_width_pct = 50;
+    t.render();
+    let wa = t.app.layout.watchlist_area;
+    for kind in [
+        MouseEventKind::Down(MouseButton::Right),
+        MouseEventKind::Down(MouseButton::Middle),
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Moved,
+    ] {
+        assert_eq!(
+            t.app.handle_mouse(mouse(kind, wa.x + 2, wa.y + 2)),
+            UiAction::None
+        );
+        assert_eq!(t.app.focus, Focus::Tree);
+    }
+
+    // Deep nesting (depth > 16) clamps glyph hit-testing to TREE_INDENT_MAX.
+    let segs: Vec<String> = (0..20).map(|i| format!("d{i:02}")).collect();
+    let deep_topic = format!("{}/leaf", segs.join("/"));
+    t.feed_owned(vec![(deep_topic, NtValue::Double(1.0))]);
+    let mut prefix = String::new();
+    for seg in &segs[..19] {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        t.app.expanded.insert(prefix.clone());
+    }
+    let last_dir = segs.join("/");
+    assert!(!t.app.expanded.contains(&last_dir));
+    t.render();
+    let row_idx = t
+        .app
+        .with_tree_rows(|rows| rows.iter().position(|r| r.path == last_dir))
+        .expect("deep dir row");
+    t.app.tree_cursor = row_idx;
+    t.render();
+    let rel_row = row_idx - t.app.layout.tree_scroll_start;
+    let tree_inner = t.app.layout.tree_inner;
+    let glyph_col = tree_inner.x + TREE_INDENT_MAX as u16 + 1;
+    let row_y = tree_inner.y + rel_row as u16;
+    // Leave Tree focus without re-rendering so only `on_glyph` (not
+    // `reclick_dir`) can expand the deeply indented directory.
+    t.app.focus = Focus::Watchlist;
+    t.app.handle_mouse(left_click(glyph_col, row_y));
+    assert!(t.app.expanded.contains(&last_dir));
+
+    // Wheel scrolling works in Search, Palette, PickTarget, PickPreset, Connect.
+    t.key(KeyCode::Char('/'));
+    t.app.search_cursor = 0;
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 10));
+    assert_eq!(t.app.search_cursor, 1);
+    t.app.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 10));
+    assert_eq!(t.app.search_cursor, 0);
+    t.key(KeyCode::Esc);
+
+    t.key(KeyCode::Char(':'));
+    t.app.palette_cursor = 0;
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 10));
+    assert_eq!(t.app.palette_cursor, 1);
+    t.app.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 10));
+    assert_eq!(t.app.palette_cursor, 0);
+    t.key(KeyCode::Esc);
+
+    t.app.config.saved_targets = vec![
+        SavedTarget {
+            name: "A".into(),
+            ip: "127.0.0.1:5810".into(),
+        },
+        SavedTarget {
+            name: "B".into(),
+            ip: "10.99.86.2".into(),
+        },
+    ];
+    t.app.mode = Mode::PickTarget;
+    t.app.picker_cursor = 0;
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 10));
+    assert_eq!(t.app.picker_cursor, 1);
+    t.app.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 10));
+    assert_eq!(t.app.picker_cursor, 0);
+
+    seed_slot(&mut t, 1, "one", &["SmartDashboard/Battery Voltage"]);
+    seed_slot(&mut t, 2, "two", &["SmartDashboard/kP"]);
+    t.app.mode = Mode::PickPreset;
+    t.app.picker_cursor = 0;
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 10));
+    assert_eq!(t.app.picker_cursor, 1);
+    t.app.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 10));
+    assert_eq!(t.app.picker_cursor, 0);
+
+    t.app.mode = Mode::Connect;
+    t.app.connect_cursor = 0;
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 10));
+    assert_eq!(t.app.connect_cursor, 1);
+    t.app.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 10));
+    assert_eq!(t.app.connect_cursor, 0);
+    t.key(KeyCode::Esc);
+
+    // Click-outside dismisses and swallows click on Edit, Prompt, ConfirmClearPreset, FieldView.
+    t.app.focus = Focus::Tree;
+    t.app.edit_topic = Some("SmartDashboard/Battery Voltage".into());
+    t.app.mode = Mode::Edit;
+    t.render();
+    let edit_ov = t.app.layout.overlay_rect.expect("edit overlay");
+    assert!(edit_ov.y > 0);
+    t.app.handle_mouse(left_click(wa.x + 2, 1));
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!(t.app.focus, Focus::Tree);
+
+    t.app.prompt_kind = PromptKind::AddTarget;
+    t.app.mode = Mode::Prompt;
+    t.render();
+    t.app.handle_mouse(left_click(wa.x + 2, 1));
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!(t.app.focus, Focus::Tree);
+
+    t.app.clear_preset_slot = Some(0);
+    t.app.mode = Mode::ConfirmClearPreset;
+    t.render();
+    t.app.handle_mouse(left_click(wa.x + 2, 1));
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!(t.app.focus, Focus::Tree);
+
+    feed_pose2d(&mut t, "Drive/Pose2d", 2.0, 4.0, 0.0);
+    t.app.watchlist = vec![MatrixSource::Topic("Drive/Pose2d".into())];
+    t.app.field_view = Some("Drive/Pose2d".into());
+    t.app.mode = Mode::FieldView;
+    t.render();
+    let fv_ov = t.app.layout.overlay_rect.expect("field view overlay");
+    assert!(fv_ov.x > 0 || fv_ov.y > 0);
+    t.app.handle_mouse(left_click(0, 0));
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!(t.app.focus, Focus::Watchlist);
 }

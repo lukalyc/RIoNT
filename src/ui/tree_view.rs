@@ -49,7 +49,10 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time
             .enumerate()
             .map(|(i, row)| {
                 let idx = start + i;
-                let indent = &INDENT_SPACES[..row.depth.saturating_mul(2).min(INDENT_SPACES.len())];
+                let indent = &INDENT_SPACES[..row
+                    .depth
+                    .saturating_mul(2)
+                    .min(INDENT_SPACES.len().min(crate::app::TREE_INDENT_MAX))];
                 let selected = idx == app.tree_cursor && app.focus == Focus::Tree;
                 // Full row content (leaf, star, type tag, value, Hz) is built
                 // once; the selected row reuses the SAME spans so nothing gets

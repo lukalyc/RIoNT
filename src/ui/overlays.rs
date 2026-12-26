@@ -123,11 +123,12 @@ pub(super) fn draw_edit(f: &mut Frame, app: &mut App) {
     // off-screen (the error is the point of the screen); showing the type
     // and current value lets the operator compose the new value without
     // memorizing either.
+    let h = 5u16.min(root.height);
     let rect = Rect {
         x: 0,
-        y: root.height.saturating_sub(5),
+        y: root.height.saturating_sub(h),
         width: w,
-        height: 5,
+        height: h,
     };
     app.layout.overlay_rect = Some(rect);
     let th = &app.theme;
@@ -461,7 +462,7 @@ pub(super) fn draw_pick_preset(f: &mut Frame, app: &mut App) {
 /// Read-only configuration summary (Settings: View Settings).
 pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
     let root = f.area();
-    let w = root.width.saturating_sub(4).clamp(50, 86);
+    let w = root.width.saturating_sub(4).clamp(50, 96);
     let inner_w = w.min(root.width).saturating_sub(2) as usize;
 
     let body_lines: Vec<Line<'static>> = {
@@ -489,12 +490,19 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
             if budget > 0 {
                 let age = fmt_delta(when.elapsed().as_secs_f64());
                 let suffix = format!(" ({} ago)", age);
-                let diag = if detail.is_empty() {
-                    ellipsize_right(&format!("{}{}", cat, suffix), budget)
+                let suffix_w = suffix.chars().count();
+                let diag = if budget < suffix_w {
+                    if detail.is_empty() {
+                        ellipsize_right(&format!("{}{}", cat, suffix), budget)
+                    } else {
+                        ellipsize_right(&format!("{}: {}{}", cat, detail, suffix), budget)
+                    }
+                } else if detail.is_empty() {
+                    let cat_budget = budget - suffix_w;
+                    format!("{}{}", ellipsize_right(cat, cat_budget), suffix)
                 } else {
                     let prefix = format!("{}: ", cat);
                     let prefix_w = prefix.chars().count();
-                    let suffix_w = suffix.chars().count();
                     if let Some(detail_budget) = budget.checked_sub(prefix_w + suffix_w) {
                         if detail_budget == 0 {
                             format!("{}{}", cat, suffix)
@@ -507,7 +515,8 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
                             )
                         }
                     } else {
-                        ellipsize_right(&format!("{}{}{}", prefix, detail, suffix), budget)
+                        let cat_budget = budget - suffix_w;
+                        format!("{}{}", ellipsize_right(cat, cat_budget), suffix)
                     }
                 };
                 link_spans.push(plain("  "));
@@ -517,13 +526,21 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
 
         let (tree_w, tree_h) = app.clamped_tree_splits();
         let mouse_label = if cfg.ui.mouse { "on" } else { "off" };
+        let raw_theme = cfg.ui.theme.trim();
+        let theme_disp = if raw_theme.is_empty() || raw_theme.eq_ignore_ascii_case(th.name) {
+            th.name.to_string()
+        } else {
+            format!("{} (from '{}')", th.name, raw_theme)
+        };
+        let ignored = cfg.ui.colors.len().saturating_sub(th.overrides_applied);
+        let overrides_disp = if ignored > 0 {
+            format!("{} ({} ignored)", th.overrides_applied, ignored)
+        } else {
+            format!("{}", th.overrides_applied)
+        };
         let ui_summary = format!(
             "theme={}  split={}% / {}%  mouse={}  overrides={}",
-            cfg.ui.theme,
-            tree_w,
-            tree_h,
-            mouse_label,
-            cfg.ui.colors.len()
+            theme_disp, tree_w, tree_h, mouse_label, overrides_disp
         );
 
         let mut lines = vec![
@@ -553,12 +570,15 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
         for t in &cfg.saved_targets {
             let name_budget = inner_w.saturating_sub(4);
             let name_disp = ellipsize_right(&t.name, name_budget);
-            let ip_budget = inner_w.saturating_sub(2 + name_disp.chars().count() + 2);
-            lines.push(Line::from(vec![
-                plain("  "),
-                plain(name_disp),
-                dim(ellipsize_right(&format!("  {}", t.ip), ip_budget), th),
-            ]));
+            let ip_budget = inner_w.saturating_sub(2 + name_disp.chars().count());
+            let mut spans = vec![plain("  "), plain(name_disp)];
+            if ip_budget > 2 {
+                spans.push(dim(
+                    format!("  {}", ellipsize_right(&t.ip, ip_budget - 2)),
+                    th,
+                ));
+            }
+            lines.push(Line::from(spans));
         }
 
         let slots = cfg.occupied_slots();
@@ -601,7 +621,8 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
         lines
     };
 
-    let h = (body_lines.len() as u16 + 4)
+    let h = (body_lines.len().min(u16::MAX as usize) as u16)
+        .saturating_add(4)
         .min(root.height.saturating_sub(2))
         .max(8);
     let area = centered_rect(root, w, h);
@@ -620,12 +641,13 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
     let footer_area = chunks[1];
 
     let max_scroll = body_lines.len().saturating_sub(body_area.height as usize);
+    app.settings_max_scroll = Some(max_scroll);
     app.settings_scroll = app.settings_scroll.min(max_scroll);
     let scroll = app.settings_scroll;
 
     if body_area.height > 0 {
         f.render_widget(
-            Paragraph::new(body_lines).scroll((scroll as u16, 0)),
+            Paragraph::new(body_lines).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
             body_area,
         );
     }

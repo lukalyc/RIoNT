@@ -7,6 +7,8 @@ use std::borrow::Cow;
 /// Active UI color palette resolved from `config.ui.theme` and `config.ui.colors`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
+    pub name: &'static str,
+    pub overrides_applied: usize,
     pub muted: Color,
     pub border_grey: Color,
     pub mark_grey: Color,
@@ -28,6 +30,8 @@ impl Theme {
     /// Default RIONT dark-terminal palette (exact original colors).
     pub fn default_palette() -> Self {
         Theme {
+            name: "default",
+            overrides_applied: 0,
             muted: Color::Rgb(0x7C, 0x6F, 0x64), // rates, deltas, chrome text
             border_grey: Color::Rgb(0x3C, 0x38, 0x36), // inactive borders
             mark_grey: Color::Rgb(0x2E, 0x2B, 0x28), // field tape/game-line marks
@@ -54,12 +58,14 @@ impl Theme {
     /// Okabe-Ito colorblind-safe palette tuned for dark terminals.
     pub fn colorblind_palette() -> Self {
         Theme {
+            name: "colorblind",
+            overrides_applied: 0,
             muted: Color::Rgb(0x7C, 0x6F, 0x64),
             border_grey: Color::Rgb(0x3C, 0x38, 0x36),
             mark_grey: Color::Rgb(0x2E, 0x2B, 0x28),
             field_perimeter: Color::Rgb(0xB0, 0xA8, 0x9C),
             field_blue: Color::Rgb(0x3B, 0x7E, 0xB5),
-            field_red: Color::Rgb(0x9E, 0x4B, 0x1A),
+            field_red: Color::Rgb(0xC2, 0x5E, 0x24),
             robot_blue: Color::Rgb(0x56, 0xB4, 0xE9),
             robot_red: Color::Rgb(0xD5, 0x5E, 0x00),
             overlay_members: [
@@ -81,11 +87,12 @@ impl Theme {
     /// for unknown theme names, unknown override keys, or malformed hex values.
     pub fn from_settings(ui: &crate::config::UiSettings) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
-        let mut theme = match ui.theme.trim().to_ascii_lowercase().as_str() {
+        let trimmed = ui.theme.trim();
+        let mut theme = match trimmed.to_ascii_lowercase().as_str() {
             "default" | "" => Theme::default_palette(),
             "colorblind" => Theme::colorblind_palette(),
-            other => {
-                warnings.push(format!("unknown theme '{}' — using default", other));
+            _ => {
+                warnings.push(format!("theme '{}'→default", trimmed));
                 Theme::default_palette()
             }
         };
@@ -106,13 +113,16 @@ impl Theme {
                 "warn" => &mut theme.warn,
                 "bool_false" => &mut theme.bool_false,
                 other => {
-                    warnings.push(format!("unknown color key '{}'", other));
+                    warnings.push(format!("slot '{}'", other));
                     continue;
                 }
             };
             match parse_hex_color(raw) {
-                Some(c) => *slot = c,
-                None => warnings.push(format!("invalid color '{}' for '{}'", raw, key)),
+                Some(c) => {
+                    *slot = c;
+                    theme.overrides_applied += 1;
+                }
+                None => warnings.push(format!("{}='{}'", key, raw)),
             }
         }
         (theme, warnings)
@@ -189,9 +199,11 @@ mod tests {
         ui.colors.insert("err".into(), "bad".into());
         ui.colors.insert("nope".into(), "#abcdef".into());
         let (theme, warnings) = Theme::from_settings(&ui);
+        assert_eq!(theme.name, "colorblind");
+        assert_eq!(theme.overrides_applied, 1);
         assert_eq!(theme.ok, Color::Rgb(0x12, 0x34, 0x56));
         assert_eq!(theme.err, Theme::colorblind_palette().err);
-        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings, vec!["err='bad'", "slot 'nope'"]);
 
         let unknown = UiSettings {
             theme: "retro".into(),
@@ -199,6 +211,6 @@ mod tests {
         };
         let (fallback, w2) = Theme::from_settings(&unknown);
         assert_eq!(fallback, Theme::default_palette());
-        assert_eq!(w2.len(), 1);
+        assert_eq!(w2, vec!["theme 'retro'→default"]);
     }
 }

@@ -35,14 +35,32 @@ enum TermEvent {
 }
 
 fn set_mouse_capture(enable: bool) -> std::io::Result<()> {
-    if enable && !MOUSE_ENABLED.load(Ordering::Acquire) {
+    if enable && !MOUSE_ENABLED.load(Ordering::SeqCst) {
         stdout().execute(EnableMouseCapture)?;
-        MOUSE_ENABLED.store(true, Ordering::Release);
-    } else if !enable && MOUSE_ENABLED.load(Ordering::Acquire) {
+        MOUSE_ENABLED.store(true, Ordering::SeqCst);
+    } else if !enable && MOUSE_ENABLED.load(Ordering::SeqCst) {
         stdout().execute(DisableMouseCapture)?;
-        MOUSE_ENABLED.store(false, Ordering::Release);
+        MOUSE_ENABLED.store(false, Ordering::SeqCst);
     }
     Ok(())
+}
+
+fn restore_terminal() {
+    if MOUSE_ENABLED.swap(false, Ordering::SeqCst) {
+        let _ = stdout().execute(DisableMouseCapture);
+    }
+    if INTERACTIVE_TTY.swap(false, Ordering::SeqCst) {
+        let _ = stdout().execute(LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    }
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
 }
 
 /// CLI: `riont 9986` (team number) or `riont 172.22.11.2` (direct IP).
@@ -157,13 +175,7 @@ fn install_panic_hook() {
                 append_panic_evidence(&dir, &msg, &location, &backtrace);
             }
         }
-        if MOUSE_ENABLED.swap(false, Ordering::AcqRel) {
-            let _ = stdout().execute(DisableMouseCapture);
-        }
-        if INTERACTIVE_TTY.swap(false, Ordering::AcqRel) {
-            let _ = stdout().execute(LeaveAlternateScreen);
-            let _ = disable_raw_mode();
-        }
+        restore_terminal();
         default_hook(info);
     }));
 }
@@ -321,7 +333,7 @@ async fn async_main(
 
     let initial_mouse = loaded_cfg.ui.mouse;
 
-    let (mut terminal, mut key_rx, key_tx_closed) = if headless {
+    let (mut terminal, mut key_rx, term_guard) = if headless {
         let (w, h) = std::env::var("RIONT_SIZE")
             .ok()
             .and_then(|s| {
@@ -399,11 +411,12 @@ async fn async_main(
                 }
             }
         });
-        (terminal, key_rx, true)
+        (terminal, key_rx, None)
     } else {
         trace!("before raw mode");
         enable_raw_mode()?;
-        INTERACTIVE_TTY.store(true, Ordering::Release);
+        INTERACTIVE_TTY.store(true, Ordering::SeqCst);
+        let guard = TerminalGuard;
         stdout().execute(EnterAlternateScreen)?;
         if initial_mouse {
             set_mouse_capture(true)?;
@@ -442,7 +455,7 @@ async fn async_main(
                 Err(_) => break,
             }
         });
-        (terminal, key_rx, false)
+        (terminal, key_rx, Some(guard))
     };
 
     let mut app = App::from_loaded_config(target, loaded_cfg, loaded_err);
@@ -496,6 +509,11 @@ async fn async_main(
                             app.flush_config_saver();
                             match run_editor(&path, &mut terminal, headless) {
                                 Err(e) => {
+                                    if !headless && INTERACTIVE_TTY.load(Ordering::SeqCst) {
+                                        if let Err(me) = set_mouse_capture(app.config.ui.mouse) {
+                                            break 'main Err(me.into());
+                                        }
+                                    }
                                     app.toast(app::ToastKind::Error, format!("editor: {}", e));
                                 }
                                 Ok(()) => {
@@ -512,17 +530,30 @@ async fn async_main(
                                             // re-resolve geometry and
                                             // refresh cached watchlist views.
                                             app.reload_field_map();
-                                            app.reload_ui_settings();
+                                            let had_warnings = app.reload_ui_settings();
                                             app.bump_watchlist_gen();
                                             if !headless {
-                                                let _ = set_mouse_capture(app.config.ui.mouse);
+                                                if let Err(me) =
+                                                    set_mouse_capture(app.config.ui.mouse)
+                                                {
+                                                    break 'main Err(me.into());
+                                                }
                                             }
-                                            app.toast(
-                                                app::ToastKind::Success,
-                                                "config reloaded",
-                                            );
+                                            if !had_warnings {
+                                                app.toast(
+                                                    app::ToastKind::Success,
+                                                    "config reloaded",
+                                                );
+                                            }
                                         }
                                         Some(e) => {
+                                            if !headless {
+                                                if let Err(me) =
+                                                    set_mouse_capture(app.config.ui.mouse)
+                                                {
+                                                    break 'main Err(me.into());
+                                                }
+                                            }
                                             // Mark corrupt so the next routine save/connect
                                             // backs up the broken-but-fixable config.json to
                                             // config.json.bak before overwriting it.
@@ -614,15 +645,7 @@ async fn async_main(
     app.flush_config_saver();
     handle.abort();
     let _ = terminal.backend_mut().flush();
-    if !key_tx_closed && !headless {
-        if MOUSE_ENABLED.swap(false, Ordering::AcqRel) {
-            let _ = stdout().execute(DisableMouseCapture);
-        }
-        if INTERACTIVE_TTY.swap(false, Ordering::AcqRel) {
-            let _ = stdout().execute(LeaveAlternateScreen);
-            let _ = disable_raw_mode();
-        }
-    }
+    drop(term_guard);
     result
 }
 
@@ -648,20 +671,46 @@ fn run_editor<W: Write>(
         });
 
     let _ = terminal.backend_mut().flush();
-    let was_mouse = MOUSE_ENABLED.load(Ordering::Acquire);
-    if was_mouse {
-        let _ = set_mouse_capture(false);
+    set_mouse_capture(false)?;
+    let leave_res = stdout().execute(LeaveAlternateScreen).map(|_| ());
+    if leave_res.is_ok() {
+        INTERACTIVE_TTY.store(false, Ordering::SeqCst);
     }
-    disable_raw_mode()?;
-    stdout().execute(LeaveAlternateScreen)?;
+    let raw_off_res = disable_raw_mode();
+    if let Err(e) = leave_res {
+        if raw_off_res.is_ok() {
+            let _ = enable_raw_mode();
+        }
+        return Err(e.into());
+    }
+    if let Err(e) = raw_off_res {
+        if stdout().execute(EnterAlternateScreen).is_ok() {
+            INTERACTIVE_TTY.store(true, Ordering::SeqCst);
+        }
+        return Err(e.into());
+    }
+
     let status = std::process::Command::new(&editor)
         .arg(path)
         .status()
         .map_err(|e| anyhow::anyhow!("launch {}: {}", editor, e));
-    enable_raw_mode()?;
-    stdout().execute(EnterAlternateScreen)?;
-    if was_mouse {
-        let _ = set_mouse_capture(true);
+
+    let raw_on = enable_raw_mode();
+    let alt_on = if raw_on.is_ok() {
+        let r = stdout().execute(EnterAlternateScreen).map(|_| ());
+        if r.is_ok() {
+            INTERACTIVE_TTY.store(true, Ordering::SeqCst);
+        }
+        r
+    } else {
+        Ok(())
+    };
+    if let Err(e) = raw_on {
+        return Err(e.into());
+    }
+    if let Err(e) = alt_on {
+        let _ = disable_raw_mode();
+        return Err(e.into());
     }
     terminal.clear()?;
     status?;
