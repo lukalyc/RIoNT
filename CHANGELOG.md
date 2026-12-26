@@ -23,6 +23,23 @@ it by `scripts/release.sh` when the batch is ready to ship.
 - **Manual terminal repaint (`Ctrl+L`).** Press `Ctrl+L` in normal mode to
   force a full terminal clear and redraw if output is ever corrupted, replacing
   the old unconditional 500 ms reset.
+- **WPILib struct schema registry and dynamic `INSPECT` decoding.** Struct
+  definitions advertised on `.schema/struct:*` topics now decode binary payloads
+  into named `field = value` rows in the `INSPECT` dock, falling back to schema
+  leaves and hex when a schema is missing or undecodable.
+- **More WPILib struct and `Field2d` pose types.** Decodes `struct:Pose3d`
+  (showing elevation `z` in `INSPECT`, cards, and the enlarged field view),
+  `struct:Pose2d[]` (rendered as compact dots when >8 poses, without swerve
+  vectors), `struct:SwerveModuleState[]` / `struct:SwerveModuleVelocity[]`,
+  `struct:ChassisVelocities`, and conservative `Field2d` poses (only when
+  `.type = "Field2d"` is advertised).
+- **Proportional enlarged field view.** Pressing `f` on a field card scales the
+  popup to fit your terminal size and pins the `v card  f/Esc close` hint on
+  the bottom row even on compact windows.
+- **Field fetcher `--spec` and dimension validation (`scripts/fetch_field.py`).**
+  Accepts local or URL Choreo spec JSON via `--spec` and rejects SVGs whose wall
+  extents deviate from the expected field dimensions unless `--force` is
+  passed.
 
 ### Changed
 
@@ -53,6 +70,12 @@ it by `scripts/release.sh` when the batch is ready to ship.
 - **Panic logs fall back to the config directory.** If the launch directory is
   read-only, crash diagnostics are written to `~/.config/riont/riont-debug.log`
   instead of being discarded.
+- **Swerve module field order and reversed-wheel vector direction.** Decodes
+  `struct:SwerveModuleState[]` / `struct:SwerveModuleVelocity[]` in WPILib's
+  `(speed, angle)` order and flips drawn swerve vectors 180° for negative
+  wheel speeds in both blue- and red-alliance views.
+- **Narrow field-card legend overflow.** Multi-member overlay card legends now
+  ellipsize to the card width instead of overflowing on `90x20` terminals.
 
 ## [0.9.2] - 2026-11-21
 

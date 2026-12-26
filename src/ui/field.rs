@@ -62,10 +62,29 @@ impl ratatui::widgets::canvas::Shape for TrailShape<'_> {
     }
 }
 
+struct PosePointsShape<'a> {
+    poses: &'a [(f64, f64, f64)],
+    length: f64,
+    red: bool,
+    color: Color,
+}
+
+impl ratatui::widgets::canvas::Shape for PosePointsShape<'_> {
+    fn draw(&self, painter: &mut ratatui::widgets::canvas::Painter) {
+        for &(x, y, _) in self.poses {
+            let px = if self.red { self.length - x } else { x };
+            if let Some((gx, gy)) = painter.get_point(px, y) {
+                painter.paint(gx, gy, self.color);
+            }
+        }
+    }
+}
+
 /// A topic drawn on a field card: identity color, live reading.
 pub(super) struct FieldMember {
     topic: String,
     reading: Option<riont_store::pose::PoseReading>,
+    is_pose_array: bool,
     color: Color,
     trail: Color,
 }
@@ -89,9 +108,14 @@ pub(super) fn field_members_ui(app: &App, head: &str) -> Vec<FieldMember> {
                 };
                 (c, MUTED)
             };
+            let is_pose_array = matches!(
+                app.store.topics.get(t).and_then(|td| td.current.as_ref()),
+                Some(riont_store::store::NtValue::Pose2dArray(_))
+            );
             FieldMember {
                 topic: t.clone(),
                 reading: app.field_reading(t),
+                is_pose_array,
                 color,
                 trail,
             }
@@ -157,13 +181,40 @@ pub(super) fn render_field_card(
     paint_field_canvas(f, canvas_area, app, members);
 
     let meta = if multi {
-        let mut spans: Vec<Span> = vec![plain(" ")];
+        let max_w = meta_area.width as usize;
+        let mut used = 0usize;
+        let mut spans: Vec<Span> = Vec::new();
+        if max_w > 0 {
+            spans.push(plain(" "));
+            used = 1;
+        }
         for (i, m) in members.iter().enumerate() {
-            if i > 0 {
-                spans.push(muted(" "));
+            let sep = if i > 0 { " " } else { "" };
+            let dot = "\u{25cf} ";
+            let name = leaf_name(&m.topic);
+            let piece_w = sep.chars().count() + dot.chars().count() + name.chars().count();
+            if used + piece_w <= max_w {
+                if !sep.is_empty() {
+                    spans.push(muted(sep));
+                }
+                spans.push(Span::styled(dot, Style::default().fg(m.color)));
+                spans.push(plain(name));
+                used += piece_w;
+            } else {
+                let rem = max_w.saturating_sub(used);
+                let min_need = sep.chars().count() + dot.chars().count() + 1;
+                if rem >= min_need {
+                    if !sep.is_empty() {
+                        spans.push(muted(sep));
+                    }
+                    spans.push(Span::styled(dot, Style::default().fg(m.color)));
+                    let name_budget = rem - sep.chars().count() - dot.chars().count();
+                    spans.push(plain(super::watchlist::ellipsize(name, name_budget)));
+                } else if rem >= 1 {
+                    spans.push(dim("…"));
+                }
+                break;
             }
-            spans.push(Span::styled("\u{25cf} ", Style::default().fg(m.color)));
-            spans.push(plain(leaf_name(&m.topic)));
         }
         Line::from(spans)
     } else {
@@ -313,6 +364,9 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
                     if !app.show_pose_trail {
                         break;
                     }
+                    if m.is_pose_array {
+                        continue;
+                    }
                     if let Some(trail) = app.store.pose_trail(&m.topic) {
                         if !trail.is_empty() {
                             ctx.draw(&TrailShape {
@@ -325,6 +379,38 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
                     }
                 }
                 for m in members {
+                    if m.is_pose_array {
+                        if let Some(riont_store::store::NtValue::Pose2dArray(poses)) = app
+                            .store
+                            .topics
+                            .get(&m.topic)
+                            .and_then(|td| td.current.as_ref())
+                        {
+                            if poses.len() > 8 {
+                                ctx.draw(&PosePointsShape {
+                                    poses,
+                                    length,
+                                    red,
+                                    color: m.color,
+                                });
+                            } else {
+                                for &(px, py, pr) in poses {
+                                    let rad = if red { std::f64::consts::PI - pr } else { pr };
+                                    draw_robot(
+                                        ctx,
+                                        (fx(px), py),
+                                        rad,
+                                        m.color,
+                                        app.config.field.robot_length_m,
+                                        app.config.field.robot_width_m,
+                                        dpm,
+                                    );
+                                }
+                            }
+                        }
+                        // Never draw swerve vectors on Pose2d[] arrays.
+                        continue;
+                    }
                     if let Some(r) = &m.reading {
                         // Mirror the heading with the position. In WPILib field
                         // coordinates the heading unit vector is (cos θ, sin θ)
@@ -347,24 +433,26 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
                             app.config.field.robot_width_m,
                             dpm,
                         );
-                        // Swerve module vectors ride on every field card when
-                        // exactly one decoded SwerveModuleStates topic exists
-                        // (see `Store::single_swerve_states`). They are drawn in
-                        // the SAME mirrored frame as the robot glyph.
-                        if let Some(states) = swerve {
-                            draw_swerve_vectors(
-                                ctx,
-                                (fx(r.x), r.y),
-                                rad,
-                                states,
-                                m.color,
-                                &GlyphFrame {
-                                    len: app.config.field.robot_length_m,
-                                    wid: app.config.field.robot_width_m,
-                                    dpm,
-                                    mirror: red,
-                                },
-                            );
+                        // Swerve module vectors ride on every single-pose field
+                        // card when exactly one decoded SwerveModuleStates topic
+                        // exists (see `Store::single_swerve_states`). They are
+                        // drawn in the SAME mirrored frame as the robot glyph.
+                        if !matches!(r.source, riont_store::pose::PoseSource::Pose2dArray) {
+                            if let Some(states) = swerve {
+                                draw_swerve_vectors(
+                                    ctx,
+                                    (fx(r.x), r.y),
+                                    rad,
+                                    states,
+                                    m.color,
+                                    &GlyphFrame {
+                                        len: app.config.field.robot_length_m,
+                                        wid: app.config.field.robot_width_m,
+                                        dpm,
+                                        mirror: red,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -522,7 +610,7 @@ fn draw_swerve_vectors(
     ctx: &mut ratatui::widgets::canvas::Context,
     c: (f64, f64),
     rad: f64,
-    states: &[(f64, f64)],
+    states: &[riont_store::pose::SwerveModuleState],
     color: Color,
     frame: &GlyphFrame,
 ) {
@@ -548,15 +636,16 @@ fn draw_swerve_vectors(
 /// states come in WPILib order (FL, FR, RL, RR); module angles are
 /// ROBOT-RELATIVE, so the world direction is heading ± angle — and that
 /// sign FLIPS under the x-mirror (mirroring reverses relative angles,
-/// θ + a → π − θ − a), as does the left/right corner axis. Extra
-/// modules (up to the 8-module decode cap) have no corner and are not
-/// drawn. Pure geometry, unit-tested against the mirror identity.
+/// θ + a → π − θ − a), as does the left/right corner axis. Negative wheel
+/// speeds reverse the drawn vector by 180°. Extra modules (up to the
+/// 8-module decode cap) have no corner and are not drawn. Pure geometry,
+/// unit-tested against the mirror identity.
 type VectorSegs = [Option<((f64, f64), (f64, f64))>; 4];
 
 fn swerve_vector_segments(
     c: (f64, f64),
     rad: f64,
-    states: &[(f64, f64)],
+    states: &[riont_store::pose::SwerveModuleState],
     len: f64,
     wid: f64,
     mirror: bool,
@@ -575,12 +664,21 @@ fn swerve_vector_segments(
         at(-len / 2.0, -wid / 2.0), // rear right
     ];
     let mut out = [None; 4];
-    for (i, (corner, (angle, speed))) in corners.iter().zip(states).enumerate() {
-        if speed.abs() >= SWERVE_VEC_FLOOR_MPS {
-            let vlen = (speed.abs() * SWERVE_VEC_SCALE).clamp(SWERVE_VEC_FLOOR_MPS, SWERVE_VEC_MAX);
-            let dir = if mirror { rad - angle } else { rad + angle };
+    for (i, (corner, state)) in corners.iter().zip(states).enumerate() {
+        if state.speed_mps.abs() >= SWERVE_VEC_FLOOR_MPS {
+            let vlen = (state.speed_mps.abs() * SWERVE_VEC_SCALE)
+                .clamp(SWERVE_VEC_FLOOR_MPS, SWERVE_VEC_MAX);
+            let dir = if mirror {
+                rad - state.angle_rad
+            } else {
+                rad + state.angle_rad
+            };
+            let sign = state.speed_mps.signum();
             let (ddx, ddy) = (dir.cos(), dir.sin());
-            out[i] = Some((*corner, (corner.0 + ddx * vlen, corner.1 + ddy * vlen)));
+            out[i] = Some((
+                *corner,
+                (corner.0 + ddx * sign * vlen, corner.1 + ddy * sign * vlen),
+            ));
         }
     }
     out
@@ -600,7 +698,12 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
         return;
     }
     let members = field_members_ui(app, &head);
-    let area = centered_rect(f.area(), 96, 94);
+    let root = f.area();
+    let area = centered_rect(
+        root,
+        (root.width.saturating_mul(96) / 100).max(40),
+        (root.height.saturating_mul(94) / 100).max(12),
+    );
     f.render_widget(Clear, area);
     let title = if members.len() > 1 {
         format!(" FIELD VIEW - overlay ({} topics) ", members.len())
@@ -617,7 +720,7 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    // Bottom rows: one legend/readout line per member + a close hint.
+    // Bottom rows: one legend/readout line per member + a pinned close hint.
     let legend_h = (members.len() as u16 + 1).clamp(2, 6).min(inner.height);
     let canvas_h = inner.height.saturating_sub(legend_h);
     let canvas_area = Rect {
@@ -631,10 +734,38 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
     };
     paint_field_canvas(f, canvas_area, app, &members);
 
+    let footer_h = 1u16.min(value_area.height);
+    let legend_area = Rect {
+        height: value_area.height.saturating_sub(footer_h),
+        ..value_area
+    };
+    let footer_area = Rect {
+        y: value_area.y + legend_area.height,
+        height: footer_h,
+        ..value_area
+    };
+
     let length = app.field_map.length_m;
     let mut lines: Vec<Line> = Vec::new();
     for m in &members {
         let dot = Span::styled("\u{25cf} ", Style::default().fg(m.color));
+        if m.is_pose_array {
+            let count = match app
+                .store
+                .topics
+                .get(&m.topic)
+                .and_then(|td| td.current.as_ref())
+            {
+                Some(riont_store::store::NtValue::Pose2dArray(poses)) => poses.len(),
+                _ => 0,
+            };
+            lines.push(Line::from(vec![
+                dot,
+                plain(format!("{}  ", m.topic)),
+                bold(format!("{} poses", count)),
+            ]));
+            continue;
+        }
         match &m.reading {
             Some(r) => {
                 let dx = if app.config.field.alliance == "red" {
@@ -642,15 +773,30 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
                 } else {
                     r.x
                 };
-                lines.push(Line::from(vec![
-                    dot,
-                    plain(format!("{}  ", m.topic)),
-                    bold(format!(
+                let readout = match app
+                    .store
+                    .topics
+                    .get(&m.topic)
+                    .and_then(|td| td.current.as_ref())
+                {
+                    Some(riont_store::store::NtValue::Pose3d { z, .. }) => format!(
+                        "x: {:.2} m  y: {:.2} m  z: {:.2} m  theta: {:.1}\u{00b0}",
+                        dx,
+                        r.y,
+                        z,
+                        r.radians.to_degrees()
+                    ),
+                    _ => format!(
                         "x: {:.2} m  y: {:.2} m  theta: {:.1}",
                         dx,
                         r.y,
                         r.radians.to_degrees()
-                    )),
+                    ),
+                };
+                lines.push(Line::from(vec![
+                    dot,
+                    plain(format!("{}  ", m.topic)),
+                    bold(readout),
                 ]));
             }
             None => {
@@ -662,10 +808,17 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
             }
         }
     }
-    lines.push(Line::from(dim(
-        "                                                      v card  f/Esc close",
-    )));
-    f.render_widget(Paragraph::new(lines), value_area);
+    if legend_area.height > 0 {
+        f.render_widget(Paragraph::new(lines), legend_area);
+    }
+    if footer_area.height > 0 {
+        // Left-aligned so bottom-right toasts cannot cover the close hint.
+        f.render_widget(
+            Paragraph::new(Line::from(dim("v card  f/Esc close")))
+                .alignment(ratatui::layout::Alignment::Left),
+            footer_area,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -681,10 +834,28 @@ mod tests {
     #[test]
     fn swerve_vector_mirror_geometry_matches_mirrored_blue() {
         use super::swerve_vector_segments;
+        use riont_store::pose::SwerveModuleState;
         use std::f64::consts::PI;
         let length = 16.541;
         let (x, y, theta) = (5.0f64, 4.0f64, 0.75f64 * PI);
-        let modules = [(0.3f64, 4.0f64), (-0.5, 4.0), (1.2, 4.0), (0.0, 0.0)];
+        let modules = [
+            SwerveModuleState {
+                angle_rad: 0.3,
+                speed_mps: 4.0,
+            },
+            SwerveModuleState {
+                angle_rad: -0.5,
+                speed_mps: 4.0,
+            },
+            SwerveModuleState {
+                angle_rad: 1.2,
+                speed_mps: 4.0,
+            },
+            SwerveModuleState {
+                angle_rad: 0.0,
+                speed_mps: 0.0,
+            },
+        ];
 
         let blue: Vec<_> = swerve_vector_segments((x, y), theta, &modules, 0.9, 0.9, false)
             .into_iter()
@@ -712,11 +883,16 @@ mod tests {
     #[test]
     fn swerve_vector_cardinal_directions_match_wpilib() {
         use super::swerve_vector_segments;
+        use riont_store::pose::SwerveModuleState;
         use std::f64::consts::FRAC_PI_2;
         use std::f64::consts::PI;
         let vec_dir = |heading_rad: f64, mod_rad: f64| -> (f64, f64) {
+            let state = SwerveModuleState {
+                angle_rad: mod_rad,
+                speed_mps: 2.0,
+            };
             let segs: Vec<_> =
-                swerve_vector_segments((5.0, 4.0), heading_rad, &[(mod_rad, 2.0)], 0.9, 0.9, false)
+                swerve_vector_segments((5.0, 4.0), heading_rad, &[state], 0.9, 0.9, false)
                     .into_iter()
                     .flatten()
                     .collect();
@@ -736,6 +912,46 @@ mod tests {
         // 0° robot with +90° (CCW left) module steer -> +y.
         let (dx, dy) = vec_dir(0.0, FRAC_PI_2);
         assert!(dx.abs() < 1e-9 && dy > 0.0, "0° + 90° mod: ({dx}, {dy})");
+    }
+
+    #[test]
+    fn swerve_vector_negative_speed_reverses_direction_in_both_frames() {
+        use super::swerve_vector_segments;
+        use riont_store::pose::SwerveModuleState;
+        use std::f64::consts::PI;
+
+        let length = 16.541;
+        let (x, y, theta) = (5.0f64, 4.0f64, 0.4f64);
+        let pos = [SwerveModuleState {
+            angle_rad: 0.35,
+            speed_mps: 2.5,
+        }];
+        let neg = [SwerveModuleState {
+            angle_rad: 0.35,
+            speed_mps: -2.5,
+        }];
+
+        for (mirror, cx, rad) in [(false, x, theta), (true, length - x, PI - theta)] {
+            let (pa, pb) = swerve_vector_segments((cx, y), rad, &pos, 0.9, 0.9, mirror)[0]
+                .expect("positive segment");
+            let (na, nb) = swerve_vector_segments((cx, y), rad, &neg, 0.9, 0.9, mirror)[0]
+                .expect("negative segment");
+            assert_eq!(pa, na);
+            let (pdx, pdy) = (pb.0 - pa.0, pb.1 - pa.1);
+            let (ndx, ndy) = (nb.0 - na.0, nb.1 - na.1);
+            assert!((pdx + ndx).abs() < 1e-9, "mirror={mirror}: {pdx} vs {ndx}");
+            assert!((pdy + ndy).abs() < 1e-9, "mirror={mirror}: {pdy} vs {ndy}");
+        }
+
+        // And the negative segment obeys the blue/red mirror identity.
+        let (b1, b2) = swerve_vector_segments((x, y), theta, &neg, 0.9, 0.9, false)[0]
+            .expect("blue negative segment");
+        let (r1, r2) = swerve_vector_segments((length - x, y), PI - theta, &neg, 0.9, 0.9, true)[0]
+            .expect("red negative segment");
+        assert!((length - r1.0 - b1.0).abs() < 1e-9);
+        assert!((r1.1 - b1.1).abs() < 1e-9);
+        assert!((length - r2.0 - b2.0).abs() < 1e-9);
+        assert!((r2.1 - b2.1).abs() < 1e-9);
     }
 
     /// The offline animation must be a repeating 0→3-dot loop — not a
