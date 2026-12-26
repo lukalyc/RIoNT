@@ -73,9 +73,11 @@ fn non_empty(env: &impl Fn(&str) -> Option<String>, key: &str) -> bool {
 
 fn supports_osc11_reset_for(is_windows: bool, env: impl Fn(&str) -> Option<String>) -> bool {
     let term = env("TERM").map(|v| v.to_ascii_lowercase());
-    // `st` and the Linux VT do not handle OSC 111 cleanly.
-    if matches!(term.as_deref(), Some("dumb" | "linux" | "st"))
-        || term.as_deref().is_some_and(|t| t.starts_with("st-"))
+    // `st`, `stterm` (Debian), and the Linux VT do not handle OSC 111 cleanly.
+    if matches!(term.as_deref(), Some("dumb" | "linux" | "st" | "stterm"))
+        || term
+            .as_deref()
+            .is_some_and(|t| t.starts_with("st-") || t.starts_with("stterm-"))
     {
         return false;
     }
@@ -85,6 +87,7 @@ fn supports_osc11_reset_for(is_windows: bool, env: impl Fn(&str) -> Option<Strin
     }
     if is_windows {
         // Avoid tinting legacy Windows inbox conhost.exe when no modern VT host is detected.
+        // Do not trust bare `TERM` or `ConEmuPID` alone (they can be set globally or in conhost).
         const WINDOWS_MODERN_ENV_VARS: &[&str] = &[
             "WT_SESSION",
             "TERM_PROGRAM",
@@ -94,16 +97,15 @@ fn supports_osc11_reset_for(is_windows: bool, env: impl Fn(&str) -> Option<Strin
             "WEZTERM_EXECUTABLE",
             "KITTY_WINDOW_ID",
             "GHOSTTY_RESOURCES_DIR",
-            "ConEmuPID",
             "SSH_TTY",
             "SSH_CONNECTION",
-            "TERM",
         ];
         return WINDOWS_MODERN_ENV_VARS
             .iter()
             .any(|key| non_empty(&env, key));
     }
-    true
+    // On Unix, fail closed when TERM is unset or empty.
+    term.is_some_and(|t| !t.is_empty())
 }
 
 /// Returns whether the current terminal is expected to handle both OSC 11 and OSC 111.
@@ -142,12 +144,17 @@ fn queue_sync_with<W: io::Write>(
     }
     if let Some((r, g, b)) = decode_rgb(desired) {
         emit(writer, BgOp::Set(r, g, b))?;
-        // Record conservatively so a panic before flush still emits OSC 111 on restore.
+        // Record conservatively before flush so a panic or flush error still
+        // emits OSC 111 during terminal restore.
         state.store(desired, Ordering::SeqCst);
+        // Flush immediately so buffered OSC 11 bytes can never outlive
+        // `reset_now()` and get flushed by `BufWriter::drop` after teardown.
+        writer.flush()?;
         Ok(PendingBgCommit::None)
     } else {
         emit(writer, BgOp::Reset)?;
-        // Defer clearing until `terminal.draw(...)` flushes so a panic before flush still resets.
+        // Defer clearing until `terminal.draw(...)` flushes so a panic before
+        // flush still resets; a duplicate OSC 111 on `BufWriter::drop` is idempotent.
         Ok(PendingBgCommit::ClearActive)
     }
 }
@@ -225,7 +232,7 @@ mod tests {
         out
     }
 
-    fn emit_ansi(writer: &mut Vec<u8>, op: BgOp) -> io::Result<()> {
+    fn emit_ansi<W: Write>(writer: &mut W, op: BgOp) -> io::Result<()> {
         let seq = match op {
             BgOp::Set(r, g, b) => format_cmd(SetTerminalBg(r, g, b)),
             BgOp::Reset => format_cmd(ResetTerminalBg),
@@ -280,10 +287,6 @@ mod tests {
         ));
         assert!(supports_osc11_reset_for(
             true,
-            env_from(&[("TERM", "xterm-256color")])
-        ));
-        assert!(supports_osc11_reset_for(
-            true,
             env_from(&[("WEZTERM_PANE", "0")])
         ));
         assert!(supports_osc11_reset_for(
@@ -308,11 +311,11 @@ mod tests {
         ));
         assert!(supports_osc11_reset_for(
             true,
-            env_from(&[("ConEmuPID", "4242")])
+            env_from(&[("TERM_PROGRAM", "vscode")])
         ));
         assert!(supports_osc11_reset_for(
             true,
-            env_from(&[("TERM_PROGRAM", "vscode")])
+            env_from(&[("TERM_PROGRAM", "mintty")])
         ));
         assert!(supports_osc11_reset_for(
             true,
@@ -323,14 +326,24 @@ mod tests {
             env_from(&[("SSH_CONNECTION", "10.0.0.1 1234 10.0.0.2 22")])
         ));
 
-        // Windows legacy conhost and empty env vars.
+        // Windows legacy conhost, empty env vars, bare TERM, and ConEmuPID alone.
         assert!(!supports_osc11_reset_for(true, env_from(&[])));
         assert!(!supports_osc11_reset_for(
             true,
-            env_from(&[("WT_SESSION", ""), ("TERM", "")])
+            env_from(&[("WT_SESSION", ""), ("TERM_PROGRAM", ""), ("TERM", "")])
+        ));
+        for term in ["xterm-256color", "cygwin", "msys", "ansi", "vt100"] {
+            assert!(
+                !supports_osc11_reset_for(true, env_from(&[("TERM", term)])),
+                "expected Windows bare TERM={term} to disable OSC 11"
+            );
+        }
+        assert!(!supports_osc11_reset_for(
+            true,
+            env_from(&[("ConEmuPID", "4242")])
         ));
 
-        // Unix defaults and tmux.
+        // Unix defaults, tmux, and fail-closed empty/unset TERM.
         assert!(supports_osc11_reset_for(
             false,
             env_from(&[("TERM", "xterm-256color")])
@@ -346,17 +359,23 @@ mod tests {
             false,
             env_from(&[("STY", ""), ("TERM", "xterm-256color")])
         ));
+        assert!(!supports_osc11_reset_for(false, env_from(&[])));
+        assert!(!supports_osc11_reset_for(false, env_from(&[("TERM", "")])));
 
-        // Unsupported terminals and GNU Screen (including uppercase TERM).
+        // Unsupported terminals and GNU Screen (including uppercase TERM and stterm).
         for term in [
             "dumb",
             "linux",
             "st",
             "st-256color",
+            "stterm",
+            "stterm-256color",
             "DUMB",
             "LINUX",
             "ST",
             "ST-256color",
+            "STTERM",
+            "STTERM-256color",
         ] {
             assert!(
                 !supports_osc11_reset_for(false, env_from(&[("TERM", term)])),
@@ -373,6 +392,14 @@ mod tests {
         assert!(!supports_osc11_reset_for(
             false,
             env_from(&[("STY", "1234.pts"), ("TERM", "screen-256color")])
+        ));
+        assert!(!supports_osc11_reset_for(
+            false,
+            env_from(&[
+                ("STY", "1234.pts"),
+                ("TMUX", "/tmp/tmux-1000/default,1,0"),
+                ("TERM", "xterm-256color")
+            ])
         ));
         assert!(!supports_osc11_reset_for(
             true,
@@ -405,12 +432,12 @@ mod tests {
         assert_eq!(pending, PendingBgCommit::None);
         assert!(buf.is_empty());
 
-        // default -> RGB emits OSC 11 once.
+        // UNSET -> RGB with force_reemit=true emits OSC 11 once.
         let pending = queue_sync_with(
             &state,
             &mut buf,
             Color::Rgb(0xef, 0xf1, 0xf5),
-            false,
+            true,
             true,
             emit_ansi,
         )
@@ -460,6 +487,13 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&buf), "\x1b]11;#282828\x1b\\");
         buf.clear();
 
+        // PendingBgCommit::None leaves active state intact.
+        commit_sync_with(&state, PendingBgCommit::None);
+        assert_eq!(
+            state.load(Ordering::SeqCst),
+            encode_color(Color::Rgb(0x28, 0x28, 0x28))
+        );
+
         // switching back to Reset emits OSC 111 and defers clearing state.
         let pending =
             queue_sync_with(&state, &mut buf, Color::Reset, false, true, emit_ansi).unwrap();
@@ -474,7 +508,11 @@ mod tests {
         assert_eq!(state.load(Ordering::SeqCst), UNSET);
         buf.clear();
 
-        // normal reset + commit leaves state unset so reset_now_with emits 0 bytes.
+        // reset_now_with called a second time is idempotent and emits 0 bytes.
+        reset_now_with(&state, &mut buf, emit_ansi);
+        assert!(buf.is_empty());
+
+        // RGB -> non-RGB indexed color emits OSC 111; commit clears state.
         queue_sync_with(
             &state,
             &mut buf,
@@ -486,7 +524,7 @@ mod tests {
         .unwrap();
         buf.clear();
         let pending =
-            queue_sync_with(&state, &mut buf, Color::Reset, false, true, emit_ansi).unwrap();
+            queue_sync_with(&state, &mut buf, Color::Indexed(1), false, true, emit_ansi).unwrap();
         assert_eq!(pending, PendingBgCommit::ClearActive);
         assert_eq!(String::from_utf8_lossy(&buf), "\x1b]111\x1b\\");
         buf.clear();
@@ -500,5 +538,111 @@ mod tests {
             queue_sync_with(&state, &mut buf, Color::Reset, true, true, emit_ansi).unwrap();
         assert_eq!(pending, PendingBgCommit::None);
         assert!(buf.is_empty());
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedWriter(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingFlushWriter {
+        inner: Vec<u8>,
+    }
+
+    impl Write for FailingFlushWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush failed"))
+        }
+    }
+
+    #[test]
+    fn bufwriter_drop_cannot_retint_after_reset() {
+        let state = AtomicU32::new(UNSET);
+        let shared = SharedWriter::default();
+        let mut out = shared.clone();
+        let mut bw = io::BufWriter::new(shared.clone());
+
+        let pending = queue_sync_with(
+            &state,
+            &mut bw,
+            Color::Rgb(0xef, 0xf1, 0xf5),
+            false,
+            true,
+            emit_ansi,
+        )
+        .unwrap();
+        assert_eq!(pending, PendingBgCommit::None);
+        // Set must already be flushed before returning so BufWriter::drop cannot
+        // replay a stale OSC 11 after reset_now().
+        assert_eq!(
+            String::from_utf8_lossy(&shared.0.borrow()),
+            "\x1b]11;#eff1f5\x1b\\"
+        );
+
+        reset_now_with(&state, &mut out, emit_ansi);
+        drop(bw);
+        assert_eq!(
+            String::from_utf8_lossy(&shared.0.borrow()),
+            "\x1b]11;#eff1f5\x1b\\\x1b]111\x1b\\"
+        );
+    }
+
+    #[test]
+    fn io_errors_preserve_safe_active_state() {
+        let state = AtomicU32::new(UNSET);
+        let mut buf = Vec::new();
+        let fail_emit = |_w: &mut Vec<u8>, _op: BgOp| {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "emit failed"))
+        };
+
+        // emit error on Set leaves state unchanged.
+        assert!(queue_sync_with(
+            &state,
+            &mut buf,
+            Color::Rgb(0xef, 0xf1, 0xf5),
+            false,
+            true,
+            fail_emit,
+        )
+        .is_err());
+        assert_eq!(state.load(Ordering::SeqCst), UNSET);
+
+        // flush error on Set returns Err and still marks desired state so reset_now emits OSC 111.
+        let mut failing_flush = FailingFlushWriter { inner: Vec::new() };
+        let desired = Color::Rgb(0xaa, 0xbb, 0xcc);
+        assert!(
+            queue_sync_with(&state, &mut failing_flush, desired, false, true, emit_ansi).is_err()
+        );
+        assert_eq!(state.load(Ordering::SeqCst), encode_color(desired));
+        assert_eq!(
+            String::from_utf8_lossy(&failing_flush.inner),
+            "\x1b]11;#aabbcc\x1b\\"
+        );
+        reset_now_with(&state, &mut buf, emit_ansi);
+        assert_eq!(String::from_utf8_lossy(&buf), "\x1b]111\x1b\\");
+        assert_eq!(state.load(Ordering::SeqCst), UNSET);
+        buf.clear();
+
+        // emit error on Reset leaves active state intact.
+        queue_sync_with(&state, &mut buf, desired, false, true, emit_ansi).unwrap();
+        buf.clear();
+        assert!(queue_sync_with(&state, &mut buf, Color::Reset, false, true, fail_emit).is_err());
+        assert_eq!(state.load(Ordering::SeqCst), encode_color(desired));
+
+        // emit error in reset_now_with is swallowed and still clears state.
+        reset_now_with(&state, &mut buf, fail_emit);
+        assert_eq!(state.load(Ordering::SeqCst), UNSET);
     }
 }

@@ -633,15 +633,20 @@ async fn async_main(
             let sync_bg_enabled = !headless
                 && INTERACTIVE_TTY.load(Ordering::SeqCst)
                 && term_bg::supports_osc11_reset();
-            let pending_bg = term_bg::queue_sync(
+            let pending_bg = match term_bg::queue_sync(
                 terminal.backend_mut(),
                 app.theme.bg,
                 force_term_bg_sync,
                 sync_bg_enabled,
-            )?;
-            terminal.draw(|f| {
+            ) {
+                Ok(p) => p,
+                Err(e) => break 'main Err(e.into()),
+            };
+            if let Err(e) = terminal.draw(|f| {
                 ui::draw(f, &mut app);
-            })?;
+            }) {
+                break 'main Err(e.into());
+            }
             term_bg::commit_sync(pending_bg);
             force_term_bg_sync = false;
             dirty = false;
