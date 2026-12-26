@@ -71,7 +71,85 @@ fn non_empty(env: &impl Fn(&str) -> Option<String>, key: &str) -> bool {
     env(key).is_some_and(|v| !v.is_empty())
 }
 
-fn supports_osc11_reset_for(is_windows: bool, env: impl Fn(&str) -> Option<String>) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// PseudoConsole and VisibleLegacyConhost are constructed via Win32 FFI on Windows (and in tests).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+enum WindowsConsoleKind {
+    PseudoConsole,
+    VisibleLegacyConhost,
+    Other,
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_console_class(class_name: &str, visible: bool) -> WindowsConsoleKind {
+    if class_name.eq_ignore_ascii_case("PseudoConsoleWindow") {
+        WindowsConsoleKind::PseudoConsole
+    } else if class_name.eq_ignore_ascii_case("ConsoleWindowClass") {
+        if visible {
+            WindowsConsoleKind::VisibleLegacyConhost
+        } else {
+            WindowsConsoleKind::Other
+        }
+    } else {
+        WindowsConsoleKind::Other
+    }
+}
+
+/// Inspect the attached Windows console window class.
+///
+/// `PseudoConsoleWindow` catches Windows Terminal sessions launched via Windows 11 Default
+/// Terminal (`defterm`) handoff where `WT_SESSION` is unset (`microsoft/terminal#13006`).
+/// `VisibleLegacyConhost` blocks standalone legacy `conhost.exe` even when `WT_SESSION` or
+/// `TERM_PROGRAM` leaked into the child environment via `start cmd`.
+#[cfg(windows)]
+fn detect_windows_console() -> WindowsConsoleKind {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClassNameW(hwnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+    }
+
+    // SAFETY: `GetConsoleWindow` takes no arguments and returns either null or a console HWND.
+    let hwnd = unsafe { GetConsoleWindow() };
+    if hwnd.is_null() {
+        return WindowsConsoleKind::Other;
+    }
+
+    let mut buf = [0u16; 64];
+    // SAFETY: `hwnd` is non-null from `GetConsoleWindow`, `buf` is valid writable UTF-16 storage
+    // of length `buf.len()`, and `buf.len()` (64) fits in `i32`.
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 || (len as usize) >= buf.len() {
+        return WindowsConsoleKind::Other;
+    }
+
+    let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+    let visible = if class_name.eq_ignore_ascii_case("ConsoleWindowClass") {
+        // SAFETY: `hwnd` is the non-null window handle returned by `GetConsoleWindow`.
+        unsafe { IsWindowVisible(hwnd) != 0 }
+    } else {
+        false
+    };
+    classify_windows_console_class(&class_name, visible)
+}
+
+#[cfg(not(windows))]
+fn detect_windows_console() -> WindowsConsoleKind {
+    WindowsConsoleKind::Other
+}
+
+fn supports_osc11_reset_for(
+    is_windows: bool,
+    windows_console: WindowsConsoleKind,
+    env: impl Fn(&str) -> Option<String>,
+) -> bool {
     let term = env("TERM").map(|v| v.to_ascii_lowercase());
     // `st`, `stterm` (Debian), and the Linux VT do not handle OSC 111 cleanly.
     if matches!(term.as_deref(), Some("dumb" | "linux" | "st" | "stterm"))
@@ -86,23 +164,29 @@ fn supports_osc11_reset_for(is_windows: bool, env: impl Fn(&str) -> Option<Strin
         return false;
     }
     if is_windows {
-        // Avoid tinting legacy Windows inbox conhost.exe when no modern VT host is detected.
-        // Do not trust bare `TERM` or `ConEmuPID` alone (they can be set globally or in conhost).
-        const WINDOWS_MODERN_ENV_VARS: &[&str] = &[
-            "WT_SESSION",
-            "TERM_PROGRAM",
-            "ALACRITTY_WINDOW_ID",
-            "ALACRITTY_SOCKET",
-            "WEZTERM_PANE",
-            "WEZTERM_EXECUTABLE",
-            "KITTY_WINDOW_ID",
-            "GHOSTTY_RESOURCES_DIR",
-            "SSH_TTY",
-            "SSH_CONNECTION",
-        ];
-        return WINDOWS_MODERN_ENV_VARS
-            .iter()
-            .any(|key| non_empty(&env, key));
+        match windows_console {
+            WindowsConsoleKind::PseudoConsole => return true,
+            WindowsConsoleKind::VisibleLegacyConhost => return false,
+            WindowsConsoleKind::Other => {
+                // Avoid tinting legacy Windows inbox conhost.exe when no modern VT host is detected.
+                // Do not trust bare `TERM` or `ConEmuPID` alone (they can be set globally or in conhost).
+                const WINDOWS_MODERN_ENV_VARS: &[&str] = &[
+                    "WT_SESSION",
+                    "TERM_PROGRAM",
+                    "ALACRITTY_WINDOW_ID",
+                    "ALACRITTY_SOCKET",
+                    "WEZTERM_PANE",
+                    "WEZTERM_EXECUTABLE",
+                    "KITTY_WINDOW_ID",
+                    "GHOSTTY_RESOURCES_DIR",
+                    "SSH_TTY",
+                    "SSH_CONNECTION",
+                ];
+                return WINDOWS_MODERN_ENV_VARS
+                    .iter()
+                    .any(|key| non_empty(&env, key));
+            }
+        }
     }
     // On Unix, fail closed when TERM is unset or empty.
     term.is_some_and(|t| !t.is_empty())
@@ -111,7 +195,11 @@ fn supports_osc11_reset_for(is_windows: bool, env: impl Fn(&str) -> Option<Strin
 /// Returns whether the current terminal is expected to handle both OSC 11 and OSC 111.
 pub(crate) fn supports_osc11_reset() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| supports_osc11_reset_for(cfg!(windows), |k| std::env::var(k).ok()))
+    *SUPPORTED.get_or_init(|| {
+        supports_osc11_reset_for(cfg!(windows), detect_windows_console(), |k| {
+            std::env::var(k).ok()
+        })
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,73 +371,96 @@ mod tests {
         // Windows modern terminals / SSH.
         assert!(supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("WT_SESSION", "guid")])
         ));
         assert!(supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("WEZTERM_PANE", "0")])
         ));
         assert!(supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("WEZTERM_EXECUTABLE", "wezterm-gui.exe")])
         ));
         assert!(supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("ALACRITTY_WINDOW_ID", "1")])
         ));
         assert!(supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("ALACRITTY_SOCKET", "pipe")])
         ));
         assert!(supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("KITTY_WINDOW_ID", "1")])
         ));
         assert!(supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("GHOSTTY_RESOURCES_DIR", "C:\\ghostty")])
         ));
         assert!(supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("TERM_PROGRAM", "vscode")])
         ));
         assert!(supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("TERM_PROGRAM", "mintty")])
         ));
         assert!(supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("SSH_TTY", "/dev/pts/0")])
         ));
         assert!(supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("SSH_CONNECTION", "10.0.0.1 1234 10.0.0.2 22")])
         ));
 
         // Windows legacy conhost, empty env vars, bare TERM, and ConEmuPID alone.
-        assert!(!supports_osc11_reset_for(true, env_from(&[])));
         assert!(!supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
+            env_from(&[])
+        ));
+        assert!(!supports_osc11_reset_for(
+            true,
+            WindowsConsoleKind::Other,
             env_from(&[("WT_SESSION", ""), ("TERM_PROGRAM", ""), ("TERM", "")])
         ));
         for term in ["xterm-256color", "cygwin", "msys", "ansi", "vt100"] {
             assert!(
-                !supports_osc11_reset_for(true, env_from(&[("TERM", term)])),
+                !supports_osc11_reset_for(
+                    true,
+                    WindowsConsoleKind::Other,
+                    env_from(&[("TERM", term)])
+                ),
                 "expected Windows bare TERM={term} to disable OSC 11"
             );
         }
         assert!(!supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("ConEmuPID", "4242")])
         ));
 
         // Unix defaults, tmux, and fail-closed empty/unset TERM.
         assert!(supports_osc11_reset_for(
             false,
+            WindowsConsoleKind::Other,
             env_from(&[("TERM", "xterm-256color")])
         ));
         assert!(supports_osc11_reset_for(
             false,
+            WindowsConsoleKind::Other,
             env_from(&[
                 ("TMUX", "/tmp/tmux-1000/default,1,0"),
                 ("TERM", "tmux-256color")
@@ -357,10 +468,19 @@ mod tests {
         ));
         assert!(supports_osc11_reset_for(
             false,
+            WindowsConsoleKind::Other,
             env_from(&[("STY", ""), ("TERM", "xterm-256color")])
         ));
-        assert!(!supports_osc11_reset_for(false, env_from(&[])));
-        assert!(!supports_osc11_reset_for(false, env_from(&[("TERM", "")])));
+        assert!(!supports_osc11_reset_for(
+            false,
+            WindowsConsoleKind::Other,
+            env_from(&[])
+        ));
+        assert!(!supports_osc11_reset_for(
+            false,
+            WindowsConsoleKind::Other,
+            env_from(&[("TERM", "")])
+        ));
 
         // Unsupported terminals and GNU Screen (including uppercase TERM and stterm).
         for term in [
@@ -378,12 +498,17 @@ mod tests {
             "STTERM-256color",
         ] {
             assert!(
-                !supports_osc11_reset_for(false, env_from(&[("TERM", term)])),
+                !supports_osc11_reset_for(
+                    false,
+                    WindowsConsoleKind::Other,
+                    env_from(&[("TERM", term)])
+                ),
                 "expected Unix TERM={term} to disable OSC 11"
             );
             assert!(
                 !supports_osc11_reset_for(
                     true,
+                    WindowsConsoleKind::Other,
                     env_from(&[("WT_SESSION", "guid"), ("TERM", term)])
                 ),
                 "expected Windows TERM={term} to disable OSC 11"
@@ -391,10 +516,12 @@ mod tests {
         }
         assert!(!supports_osc11_reset_for(
             false,
+            WindowsConsoleKind::Other,
             env_from(&[("STY", "1234.pts"), ("TERM", "screen-256color")])
         ));
         assert!(!supports_osc11_reset_for(
             false,
+            WindowsConsoleKind::Other,
             env_from(&[
                 ("STY", "1234.pts"),
                 ("TMUX", "/tmp/tmux-1000/default,1,0"),
@@ -403,7 +530,105 @@ mod tests {
         ));
         assert!(!supports_osc11_reset_for(
             true,
+            WindowsConsoleKind::Other,
             env_from(&[("STY", "1234.pts"), ("WT_SESSION", "guid")])
+        ));
+    }
+
+    #[test]
+    fn windows_console_class_classification() {
+        assert_eq!(
+            classify_windows_console_class("PseudoConsoleWindow", true),
+            WindowsConsoleKind::PseudoConsole
+        );
+        assert_eq!(
+            classify_windows_console_class("PseudoConsoleWindow", false),
+            WindowsConsoleKind::PseudoConsole
+        );
+        assert_eq!(
+            classify_windows_console_class("pSeUdOcOnSoLeWiNdOw", false),
+            WindowsConsoleKind::PseudoConsole
+        );
+        assert_eq!(
+            classify_windows_console_class("ConsoleWindowClass", true),
+            WindowsConsoleKind::VisibleLegacyConhost
+        );
+        assert_eq!(
+            classify_windows_console_class("consolewindowclass", true),
+            WindowsConsoleKind::VisibleLegacyConhost
+        );
+        assert_eq!(
+            classify_windows_console_class("ConsoleWindowClass", false),
+            WindowsConsoleKind::Other
+        );
+        assert_eq!(
+            classify_windows_console_class("", true),
+            WindowsConsoleKind::Other
+        );
+        assert_eq!(
+            classify_windows_console_class("CascadiaHostingWindowClass", true),
+            WindowsConsoleKind::Other
+        );
+    }
+
+    #[test]
+    fn windows_console_kind_osc11_detection() {
+        // Windows 11 defterm handoff: PseudoConsoleWindow with no WT_SESSION or other modern env.
+        assert!(supports_osc11_reset_for(
+            true,
+            WindowsConsoleKind::PseudoConsole,
+            env_from(&[])
+        ));
+        // Blocklisted TERM and GNU Screen STY still override PseudoConsole.
+        for term in [
+            "dumb",
+            "linux",
+            "st",
+            "stterm",
+            "st-256color",
+            "stterm-256color",
+            "DUMB",
+            "LINUX",
+            "ST",
+            "STTERM",
+            "ST-256color",
+            "STTERM-256color",
+        ] {
+            assert!(
+                !supports_osc11_reset_for(
+                    true,
+                    WindowsConsoleKind::PseudoConsole,
+                    env_from(&[("TERM", term)])
+                ),
+                "expected PseudoConsole TERM={term} to disable OSC 11"
+            );
+        }
+        assert!(!supports_osc11_reset_for(
+            true,
+            WindowsConsoleKind::PseudoConsole,
+            env_from(&[("STY", "1234.pts")])
+        ));
+
+        // Visible legacy conhost.exe is always excluded, even with leaked modern env vars.
+        assert!(!supports_osc11_reset_for(
+            true,
+            WindowsConsoleKind::VisibleLegacyConhost,
+            env_from(&[])
+        ));
+        assert!(!supports_osc11_reset_for(
+            true,
+            WindowsConsoleKind::VisibleLegacyConhost,
+            env_from(&[("WT_SESSION", "guid"), ("TERM_PROGRAM", "vscode")])
+        ));
+        assert!(!supports_osc11_reset_for(
+            true,
+            WindowsConsoleKind::VisibleLegacyConhost,
+            env_from(&[("WT_SESSION", "guid")])
+        ));
+        assert!(!supports_osc11_reset_for(
+            true,
+            WindowsConsoleKind::VisibleLegacyConhost,
+            env_from(&[("TERM_PROGRAM", "mintty")])
         ));
     }
 
