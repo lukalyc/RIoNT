@@ -3,6 +3,7 @@ mod config;
 // `field` is the product-side facade over the riont-field engine crate.
 mod field;
 mod ops;
+mod term_bg;
 mod ui;
 
 #[cfg(test)]
@@ -50,6 +51,7 @@ fn restore_terminal() {
     if MOUSE_ENABLED.swap(false, Ordering::SeqCst) {
         let _ = stdout().execute(DisableMouseCapture);
     }
+    term_bg::reset_now();
     if INTERACTIVE_TTY.swap(false, Ordering::SeqCst) {
         let _ = stdout().execute(LeaveAlternateScreen);
         let _ = disable_raw_mode();
@@ -445,6 +447,7 @@ async fn async_main(
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
     let mut force_immediate = true;
+    let mut force_term_bg_sync = false;
     let mut last_dot_bucket: Option<u128> = None;
 
     let result = 'main: loop {
@@ -479,6 +482,7 @@ async fn async_main(
                         }
                         UiAction::ClearTerminal => {
                             terminal.clear()?;
+                            force_term_bg_sync = true;
                         }
                         UiAction::SyncMouse(enabled) => {
                             if !headless && INTERACTIVE_TTY.load(Ordering::SeqCst) {
@@ -626,9 +630,25 @@ async fn async_main(
         if dirty && (force_immediate || last_draw.elapsed() >= FRAME_COALESCE) {
             trace!("draw mode={:?} topics={}", app.mode, app.store.topics.len());
             let draw_dot_bucket = (!app.connected).then(disconnected_dot_bucket);
-            terminal.draw(|f| {
+            let sync_bg_enabled = !headless
+                && INTERACTIVE_TTY.load(Ordering::SeqCst)
+                && term_bg::supports_osc11_reset();
+            let pending_bg = match term_bg::queue_sync(
+                terminal.backend_mut(),
+                app.theme.bg,
+                force_term_bg_sync,
+                sync_bg_enabled,
+            ) {
+                Ok(p) => p,
+                Err(e) => break 'main Err(e.into()),
+            };
+            if let Err(e) = terminal.draw(|f| {
                 ui::draw(f, &mut app);
-            })?;
+            }) {
+                break 'main Err(e.into());
+            }
+            term_bg::commit_sync(pending_bg);
+            force_term_bg_sync = false;
             dirty = false;
             force_immediate = false;
             last_draw = Instant::now();
@@ -730,6 +750,7 @@ fn run_editor<W: Write>(
 
     let _ = terminal.backend_mut().flush();
     set_mouse_capture(false).map_err(|e| EditorError::Recoverable(e.into()))?;
+    term_bg::reset_now();
     if let Err(e) = disable_raw_mode() {
         return Err(EditorError::Recoverable(e.into()));
     }
