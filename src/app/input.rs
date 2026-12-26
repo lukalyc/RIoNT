@@ -1,0 +1,782 @@
+//! Keyboard input routing for normal mode, panes, and overlays.
+
+use super::helpers::parse_value;
+use super::*;
+use crate::config::SavedTarget;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+impl App {
+    pub fn handle_key(&mut self, key: KeyEvent) -> UiAction {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            // Ctrl-C carries shell "cancel" muscle memory: in text-entry
+            // modes it cancels the input exactly like Esc (a stray Ctrl-C
+            // mid-edit must not quit and lose unpinned work); outside them
+            // it quits.
+            return match self.mode {
+                Mode::Search
+                | Mode::Edit
+                | Mode::Connect
+                | Mode::Palette
+                | Mode::Prompt
+                | Mode::ConfirmClearPreset => {
+                    self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
+                }
+                // FieldView is a passive readout: Ctrl-C closes it like
+                // Esc rather than quitting the app mid-inspection.
+                Mode::FieldView => {
+                    self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
+                }
+                Mode::Normal | Mode::PickTarget | Mode::PickPreset | Mode::SettingsView => {
+                    UiAction::Quit
+                }
+            };
+        }
+
+        match self.mode {
+            Mode::Normal => self.handle_normal(key),
+            Mode::Search => self.handle_search(key),
+            Mode::Edit => self.handle_edit(key),
+            Mode::Connect => self.handle_connect(key),
+            Mode::Palette => self.handle_palette(key),
+            Mode::Prompt => self.handle_prompt(key),
+            Mode::PickTarget => self.handle_pick_target(key),
+            Mode::PickPreset => self.handle_pick_preset(key),
+            Mode::ConfirmClearPreset => self.handle_confirm_clear_preset(key),
+            Mode::SettingsView => self.handle_settings_view(key),
+            Mode::FieldView => self.handle_field_view(key),
+        }
+    }
+
+    fn handle_normal(&mut self, key: KeyEvent) -> UiAction {
+        match key.code {
+            KeyCode::Char('q') => return UiAction::Quit,
+            // Global commands available from either focus.
+            KeyCode::Char(':') => {
+                self.open_palette();
+                return UiAction::None;
+            }
+            KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return UiAction::ClearTerminal;
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_palette();
+                return UiAction::None;
+            }
+            KeyCode::Char('p') => {
+                if self.focus == Focus::Presets {
+                    self.focus = self.prev_focus;
+                } else {
+                    self.refresh_legacy_presets_now();
+                    self.prev_focus = self.focus;
+                    self.focus = Focus::Presets;
+                    if let Some(a) = self.active_preset {
+                        self.preset_cursor = a.min(8);
+                    }
+                }
+                return UiAction::None;
+            }
+            KeyCode::Char('/') => {
+                self.mode = Mode::Search;
+                self.query.clear();
+                self.search_matches.clear();
+                self.search_cursor = 0;
+                // Seed with every topic path.
+                self.recompute_matches();
+                return UiAction::None;
+            }
+            KeyCode::Char('c') => {
+                // Connection Picker: select and connect only.
+                self.mode = Mode::Connect;
+                self.connect_input.clear();
+                self.connect_cursor = 0;
+                return UiAction::None;
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                // Workspace presets: 1-9 load numbered preset slots.
+                self.apply_preset(c.to_digit(10).unwrap() as usize - 1);
+                return UiAction::None;
+            }
+            KeyCode::Char('u') => {
+                // One-level undo for the last destructive watchlist
+                // transition (preset load / Clear All). Global, like the
+                // preset digits, so it works from either pane.
+                self.restore_previous_watchlist();
+                return UiAction::None;
+            }
+            _ => {}
+        }
+        match self.focus {
+            Focus::Tree => self.handle_tree_key(key),
+            Focus::Watchlist => self.handle_watchlist_key(key),
+            Focus::Presets => self.handle_presets_key(key),
+        }
+    }
+
+    fn handle_presets_key(&mut self, key: KeyEvent) -> UiAction {
+        match key.code {
+            KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = self.prev_focus;
+            }
+            KeyCode::Char('k') | KeyCode::Right | KeyCode::Char('l') => {
+                self.preset_cursor = (self.preset_cursor + 1).min(8);
+            }
+            KeyCode::Char('j') | KeyCode::Left | KeyCode::Char('h') => {
+                self.preset_cursor = self.preset_cursor.saturating_sub(1);
+            }
+            KeyCode::Char('g') => {
+                self.preset_cursor = 0;
+            }
+            KeyCode::Char('G') => {
+                self.preset_cursor = 8;
+            }
+            KeyCode::Char(' ') => {
+                self.open_save_preset(self.preset_cursor);
+            }
+            KeyCode::Enter => {
+                if self.with_preset_slots(|s| s[self.preset_cursor].is_some()) {
+                    self.apply_preset(self.preset_cursor);
+                } else {
+                    self.open_save_preset(self.preset_cursor);
+                }
+            }
+            KeyCode::Char('r') => {
+                self.open_rename_preset(self.preset_cursor);
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if self.with_preset_slots(|s| s[self.preset_cursor].is_some()) {
+                    self.clear_preset_slot = Some(self.preset_cursor);
+                    self.mode = Mode::ConfirmClearPreset;
+                } else {
+                    self.toast(
+                        ToastKind::Info,
+                        format!("preset slot {} is empty", self.preset_cursor + 1),
+                    );
+                }
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn handle_tree_key(&mut self, key: KeyEvent) -> UiAction {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                let n = self.with_tree_rows(|r| r.len());
+                if self.tree_cursor + 1 < n {
+                    self.tree_cursor += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.tree_cursor = self.tree_cursor.saturating_sub(1);
+            }
+            KeyCode::Char('g') => self.tree_cursor = 0,
+            KeyCode::Char('G') => {
+                let n = self.with_tree_rows(|r| r.len());
+                self.tree_cursor = n.saturating_sub(1);
+            }
+
+            // h toggles: collapsed dir unfolds, expanded dir folds. l and
+            // Left/Right are aliases so the fold direction never has to be
+            // memorized.
+            KeyCode::Char('h') | KeyCode::Char('l') | KeyCode::Left | KeyCode::Right => {
+                self.toggle_fold();
+            }
+
+            // Enter edits the cursor topic, as the README keymap documents
+            // and the watchlist pane already does; on a directory it folds
+            // like h/l.
+            KeyCode::Enter => {
+                if let Some((path, is_topic)) = self.cursor_path() {
+                    if is_topic {
+                        if self.is_writable(&path) {
+                            self.begin_edit_topic(path);
+                        } else {
+                            self.toast(ToastKind::Error, "topic type not editable");
+                        }
+                    } else {
+                        self.toggle_fold();
+                    }
+                }
+            }
+
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = Focus::Watchlist;
+            }
+
+            KeyCode::Char(' ') => {
+                // Pin/unpin the cursor item to the watchlist.
+                self.toggle_pin_cursor();
+            }
+
+            KeyCode::Char('W') => {
+                // Alias of Space on a directory: pin the whole subtree.
+                if let Some((path, is_topic)) = self.cursor_path() {
+                    let src = if is_topic {
+                        MatrixSource::Topic(path.clone())
+                    } else {
+                        MatrixSource::Glob(path.clone())
+                    };
+                    if !self.watchlist.contains(&src) {
+                        self.watchlist.push(src);
+                        self.bump_watchlist_gen();
+                        self.toast(ToastKind::Success, format!("pinned {} to watchlist", path));
+                    }
+                    self.persist_watchlist();
+                    self.clamp_watchlist_cursor();
+                }
+            }
+
+            KeyCode::Char('e') => {
+                if let Some((topic, true)) = self.cursor_path() {
+                    if self.is_writable(&topic) {
+                        self.begin_edit_topic(topic);
+                    } else {
+                        self.toast(ToastKind::Error, "topic type not editable");
+                    }
+                }
+            }
+
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn handle_watchlist_key(&mut self, key: KeyEvent) -> UiAction {
+        let n = self.with_watchlist_grouped(|g| g.len());
+        if n == 0 {
+            // Card keys are all dead on an empty canvas, but the global
+            // keys (q / / : c 1-9) still work — handle_normal intercepts
+            // them before focus dispatch. Tab/Esc return focus to the tree.
+            if matches!(key.code, KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc) {
+                self.focus = Focus::Tree;
+            }
+            return UiAction::None;
+        }
+        let c = self.watchlist_cursor;
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc => {
+                self.focus = Focus::Tree;
+            }
+            KeyCode::Char('j')
+            | KeyCode::Down
+            | KeyCode::Char('k')
+            | KeyCode::Up
+            | KeyCode::Char('h')
+            | KeyCode::Left
+            | KeyCode::Char('l')
+            | KeyCode::Right
+            | KeyCode::Char('g')
+            | KeyCode::Char('G') => {
+                // Column-major reading order: j/k step through cards down a column
+                // (and into the next column at the bottom); h/l jump between columns.
+                let cols = self.watch_cols_layout();
+                let cur_col = cols
+                    .iter()
+                    .position(|(s, cnt)| c >= *s && c < s + cnt)
+                    .unwrap_or(0);
+                let mut next = c;
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        next = (c + 1).min(n.saturating_sub(1));
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        next = c.saturating_sub(1);
+                    }
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        if cur_col > 0 {
+                            let offset = c - cols[cur_col].0;
+                            let (ps, pc) = cols[cur_col - 1];
+                            next = ps + offset.min(pc.saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        if cur_col + 1 < cols.len() {
+                            let offset = c - cols[cur_col].0;
+                            let (ps, pc) = cols[cur_col + 1];
+                            next = ps + offset.min(pc.saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Char('g') => next = 0,
+                    KeyCode::Char('G') => next = n.saturating_sub(1),
+                    _ => unreachable!(),
+                }
+                self.watchlist_cursor = next;
+                let new_col = cols
+                    .iter()
+                    .position(|(s, cnt)| next >= *s && next < s + cnt)
+                    .unwrap_or(0);
+                if new_col != cur_col {
+                    // Column change: the vertical follow restarts from the top of
+                    // the newly entered column.
+                    self.watchlist_vscroll = 0;
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char(' ') => {
+                // Dismiss the active card. On an overlay COMPOSITE that
+                // means every member — destructive, so stash the previous
+                // watchlist into the `u` undo slot and say so honestly.
+                if let Some(topic) =
+                    self.with_watchlist_grouped(|g| g.get(c).map(|(t, _)| t.clone()))
+                {
+                    let members = self.field_members(&topic);
+                    if members.len() > 1 {
+                        self.last_watchlist = Some(self.watchlist.clone());
+                        for m in &members {
+                            self.unpin_topic_inner(m, false);
+                        }
+                        self.persist_watchlist();
+                        self.toast(
+                            ToastKind::Warn,
+                            format!("removed overlay: {} topics — u restores", members.len()),
+                        );
+                    } else {
+                        self.unpin_topic(&topic);
+                    }
+                }
+                // NOTE: the clamp can move the cursor into another column
+                // without the h/l reset above running — the renderer's
+                // scroll-into-view clamp self-corrects the v offset.
+                self.clamp_watchlist_cursor();
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                if let Some(topic) =
+                    self.with_watchlist_grouped(|g| g.get(c).map(|(t, _)| t.clone()))
+                {
+                    if self.is_writable(&topic) {
+                        self.begin_edit_topic(topic);
+                    } else {
+                        self.toast(ToastKind::Error, "topic type not editable");
+                    }
+                }
+            }
+            KeyCode::Char('o') => {
+                // Overlay membership: merges field cards into ONE composite
+                // field. Individual cards stay the default — o is opt-in
+                // per topic, reversible with o, persisted in config.
+                if let Some(topic) =
+                    self.with_watchlist_grouped(|g| g.get(c).map(|(t, _)| t.clone()))
+                {
+                    if !self.is_field_card(&topic) {
+                        self.toast(ToastKind::Info, "not a field topic");
+                    } else {
+                        let overlaid = &mut self.config.field.overlay_topics;
+                        let msg = match overlaid.iter().position(|t| t == &topic) {
+                            Some(pos) => {
+                                overlaid.remove(pos);
+                                "removed from overlay".to_string()
+                            }
+                            None => {
+                                overlaid.push(topic.clone());
+                                "added to overlay".to_string()
+                            }
+                        };
+                        self.bump_watchlist_gen();
+                        self.save_config_sync_err();
+                        self.toast(ToastKind::Success, msg);
+                    }
+                }
+            }
+            KeyCode::Char('f') => {
+                // Enlarged field view: only meaningful over a field card.
+                if let Some(topic) =
+                    self.with_watchlist_grouped(|g| g.get(c).map(|(t, _)| t.clone()))
+                {
+                    if self.is_field_card(&topic) {
+                        self.field_view = Some(topic);
+                        self.mode = Mode::FieldView;
+                    } else {
+                        self.toast(ToastKind::Info, "not a field topic");
+                    }
+                }
+            }
+            KeyCode::Char('v') => {
+                // Toggle pose card between the braille field map and a
+                // compact numeric card.
+                if let Some(topic) =
+                    self.with_watchlist_grouped(|g| g.get(c).map(|(t, _)| t.clone()))
+                {
+                    if self.can_toggle_field_card(&topic) {
+                        self.toggle_pose_view_on(&topic);
+                    } else {
+                        self.toast(ToastKind::Info, "not a pose topic");
+                    }
+                }
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    /// Enlarged field view: `f` closes (same key that opened it); Esc is
+    /// the standard overlay escape; `v` collapses back to a compact numeric
+    /// card. Everything else is ignored — the popup is a passive readout.
+    fn handle_field_view(&mut self, key: KeyEvent) -> UiAction {
+        match key.code {
+            KeyCode::Char('f') | KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.field_view = None;
+                self.focus = Focus::Watchlist;
+            }
+            KeyCode::Char('v') => {
+                let topic = self.field_view.take();
+                self.mode = Mode::Normal;
+                self.focus = Focus::Watchlist;
+                if let Some(t) = topic {
+                    self.toggle_pose_view_on(&t);
+                }
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn begin_edit_topic(&mut self, topic: String) {
+        self.mode = Mode::Edit;
+        self.edit_topic = Some(topic);
+        self.edit_input.clear();
+        self.edit_error = None;
+    }
+
+    fn handle_edit(&mut self, key: KeyEvent) -> UiAction {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.edit_topic = None;
+                self.edit_input.clear();
+                self.edit_error = None;
+            }
+            KeyCode::Backspace => {
+                self.edit_input.pop();
+            }
+            KeyCode::Enter => {
+                let Some(topic) = self.edit_topic.clone() else {
+                    self.mode = Mode::Normal;
+                    return UiAction::None;
+                };
+                match parse_value(
+                    &self.edit_input,
+                    self.store.topics.get(&topic).map(|t| t.data_type),
+                ) {
+                    Ok(v) => {
+                        self.mode = Mode::Normal;
+                        self.edit_topic = None;
+                        self.edit_input.clear();
+                        self.edit_error = None;
+                        // Honesty: the client re-queues offline publishes for
+                        // the next successful session, so claiming
+                        // "published" while disconnected would be a lie the
+                        // pit crew acts on. Warn that it is queued instead.
+                        if self.connected {
+                            // Local echo: the NT4 server never sends a
+                            // client's own publish back to it (verified
+                            // against ntcore), so without this the tree and
+                            // inspector would keep showing the pre-edit
+                            // value forever even though the write landed on
+                            // the robot. Apply optimistically; the engine
+                            // then verifies the write with a read-back
+                            // (NtUpdate::PublishVerified).
+                            let server_ts = self
+                                .store
+                                .topics
+                                .get(&topic)
+                                .and_then(|t| t.last_server_ts)
+                                .unwrap_or(0);
+                            self.store.apply_value(
+                                &topic,
+                                v.clone(),
+                                server_ts,
+                                std::time::Instant::now(),
+                            );
+                            self.toast(
+                                ToastKind::Success,
+                                format!("published {} = {}", topic, v.format()),
+                            );
+                        } else {
+                            self.toast(
+                                ToastKind::Warn,
+                                format!(
+                                    "queued {} = {} — offline, will send on reconnect",
+                                    topic,
+                                    v.format()
+                                ),
+                            );
+                        }
+                        return UiAction::Client(ClientCommand::Publish { topic, value: v });
+                    }
+                    Err(e) => {
+                        self.edit_error = Some(e);
+                    }
+                }
+            }
+            KeyCode::Char(c) => {
+                self.edit_input.push(c);
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    /// Connection Picker: select a saved target or type a fresh one.
+    /// Single purpose — connect. Enter confirms, Esc cancels. No
+    /// add/edit/delete here (Settings owns management). Digits are
+    /// ORDINARY input: addresses and team numbers start with digits, so
+    /// any bare-digit quick-jump would hijack the first keystroke of
+    /// exactly the text it must never touch. Selection moves with
+    /// arrows; Enter connects.
+    fn handle_connect(&mut self, key: KeyEvent) -> UiAction {
+        let targets = self.config.picker_targets();
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.connect_input.clear();
+            }
+            KeyCode::Backspace => {
+                self.connect_input.pop();
+            }
+            // Arrows only: j/k are typed into the address, not movement
+            // (hostnames contain those letters).
+            KeyCode::Down => {
+                self.connect_cursor =
+                    (self.connect_cursor + 1).min(targets.len().saturating_sub(1));
+            }
+            KeyCode::Up => {
+                self.connect_cursor = self.connect_cursor.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                // Typed input wins; otherwise connect to the highlighted
+                // (most recently used first) saved target.
+                let input = self.connect_input.trim().to_string();
+                self.mode = Mode::Normal;
+                self.connect_input.clear();
+                if !input.is_empty() {
+                    return self.connect_to(resolve_target(&input));
+                }
+                if let Some(t) = targets.get(self.connect_cursor) {
+                    return self.connect_to(t.ip.clone());
+                }
+            }
+            KeyCode::Char(c) => {
+                self.connect_input.push(c);
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn connect_to(&mut self, target: String) -> UiAction {
+        self.target = target.clone();
+        // The new target is (almost always) a different robot: keeping the
+        // old store would render the previous robot's ghost topics, frozen
+        // values and wrong topic count. Start clean; the watchlist
+        // survives, globs re-expand as the new robot publishes, and stale
+        // explicit pins simply show "-" until re-announced (or forever for
+        // topics this robot never has — acceptable, visible as a dead card).
+        self.store.clear();
+        self.fms_red = None;
+        self.reconcile_deadline = None;
+        self.reconcile_max_deadline = None;
+        self.last_announce_at = None;
+        self.session_announced.clear();
+        self.last_link_diagnostic = None;
+        self.connected_since = None;
+        self.runtime_at_disconnect = None;
+        self.tree_cursor = 0;
+        self.tree_scroll = 0;
+        self.bump_topology_gen();
+        self.bump_watchlist_gen();
+        self.clamp_watchlist_cursor();
+        self.toast(ToastKind::Info, format!("connecting to {}...", target));
+        UiAction::Client(ClientCommand::Retarget(target))
+    }
+
+    fn handle_prompt(&mut self, key: KeyEvent) -> UiAction {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.prompt_input.clear();
+                self.prompt_error = None;
+            }
+            KeyCode::Backspace => {
+                self.prompt_input.pop();
+                self.prompt_error = None;
+            }
+            KeyCode::Enter => {
+                let input = self.prompt_input.trim().to_string();
+                match self.prompt_kind {
+                    PromptKind::AddTarget => {
+                        if input.is_empty() {
+                            self.prompt_error = Some("empty".into());
+                            return UiAction::None;
+                        }
+                        // "Practice 10.99.86.2" -> name + address; a bare
+                        // team number or IP names itself.
+                        let (name, addr) = match input.split_once(' ') {
+                            Some((nm, rest)) if !rest.trim().is_empty() => {
+                                let _ = nm;
+                                (
+                                    input[..input.len() - rest.len()].trim().to_string(),
+                                    rest.trim().to_string(),
+                                )
+                            }
+                            _ => {
+                                let addr = resolve_target(&input);
+                                let name = if input.parse::<u32>().is_ok() {
+                                    format!("Team {}", input)
+                                } else {
+                                    format!("Host {}", addr)
+                                };
+                                (name, addr)
+                            }
+                        };
+                        let addr = resolve_target(&addr);
+                        // Replace an existing entry for the same address.
+                        self.config.saved_targets.retain(|t| t.ip != addr);
+                        self.config.saved_targets.push(SavedTarget {
+                            name: name.clone(),
+                            ip: addr,
+                        });
+                        self.save_config_sync_err();
+                        self.toast(ToastKind::Success, format!("Added {}", name));
+                        self.mode = Mode::Normal;
+                        self.prompt_input.clear();
+                        self.prompt_error = None;
+                    }
+                    PromptKind::SavePreset { slot } => {
+                        let name = input;
+                        let max_len = self.preset_name_max_len();
+                        let len = name.chars().count();
+                        if len > max_len {
+                            self.prompt_error = Some(format!("too long ({}/{})", len, max_len));
+                            return UiAction::None;
+                        }
+                        self.save_preset_slot(slot, name);
+                        self.mode = Mode::Normal;
+                        self.prompt_input.clear();
+                        self.prompt_error = None;
+                    }
+                    PromptKind::RenamePreset { slot } => {
+                        let name = input;
+                        let max_len = self.preset_name_max_len();
+                        let len = name.chars().count();
+                        if len > max_len {
+                            self.prompt_error = Some(format!("too long ({}/{})", len, max_len));
+                            return UiAction::None;
+                        }
+                        self.rename_preset_slot(slot, name);
+                        self.mode = Mode::Normal;
+                        self.prompt_input.clear();
+                        self.prompt_error = None;
+                    }
+                }
+            }
+            KeyCode::Char(c) => {
+                self.prompt_input.push(c);
+                self.prompt_error = None;
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn handle_confirm_clear_preset(&mut self, key: KeyEvent) -> UiAction {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                if let Some(slot) = self.clear_preset_slot.take() {
+                    self.clear_preset_slot_at(slot);
+                }
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.clear_preset_slot = None;
+                self.mode = Mode::Normal;
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn handle_pick_target(&mut self, key: KeyEvent) -> UiAction {
+        let targets = self.config.saved_targets.clone();
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.picker_cursor = (self.picker_cursor + 1).min(targets.len().saturating_sub(1));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.picker_cursor = self.picker_cursor.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                if let Some(t) = targets.get(self.picker_cursor).cloned() {
+                    self.config.saved_targets.retain(|x| x.ip != t.ip);
+                    self.save_config_sync_err();
+                    self.toast(ToastKind::Success, format!("Removed {}", t.name));
+                }
+                self.mode = Mode::Normal;
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn handle_pick_preset(&mut self, key: KeyEvent) -> UiAction {
+        let presets = self.occupied_preset_slots();
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.picker_cursor = (self.picker_cursor + 1).min(presets.len().saturating_sub(1));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.picker_cursor = self.picker_cursor.saturating_sub(1);
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                let idx = c.to_digit(10).unwrap() as usize - 1;
+                self.mode = Mode::Normal;
+                self.apply_preset(idx);
+            }
+            KeyCode::Enter => {
+                if let Some((idx, ps)) = presets.get(self.picker_cursor).cloned() {
+                    self.mode = Mode::Normal;
+                    self.load_preset_slot(idx, &ps);
+                }
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn handle_settings_view(&mut self, key: KeyEvent) -> UiAction {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
+            self.mode = Mode::Normal;
+        }
+        UiAction::None
+    }
+
+    /// h toggles the directory under the cursor: collapsed unfolds, expanded
+    /// folds. On a topic row, toggles the topic's parent directory. Silent:
+    /// folding is visually self-evident, so no toast fires.
+    fn toggle_fold(&mut self) {
+        let Some((path, is_topic)) = self.cursor_path() else {
+            return;
+        };
+        let dir = if is_topic {
+            match path.rsplit_once('/') {
+                Some((parent, _)) => parent.to_string(),
+                None => return, // top-level topic: nothing to fold
+            }
+        } else {
+            path
+        };
+        if !self.expanded.remove(&dir) {
+            self.expanded.insert(dir);
+        }
+        self.bump_topology_gen();
+    }
+
+    fn is_writable(&self, topic: &str) -> bool {
+        self.store
+            .topics
+            .get(topic)
+            .map(|t| t.data_type.is_writable())
+            .unwrap_or(false)
+    }
+}

@@ -233,25 +233,37 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::path();
+        self.save_to(&Self::path())
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
         // Data-loss guard: if this in-memory config came from the
         // defaults-on-parse-error path, writing it would replace the
         // user's (fixable) file with defaults. Back the original up to
         // config.json.bak first; if it parses now the user already fixed
         // it in $EDITOR, and a plain overwrite of a valid file is fine.
         if self.was_corrupt {
-            if let Ok(txt) = std::fs::read_to_string(&path) {
+            if let Ok(txt) = std::fs::read_to_string(path) {
                 if serde_json::from_str::<Config>(&txt).is_err() {
                     let bak = path.with_extension("json.bak");
-                    std::fs::copy(&path, &bak).map_err(|e| e.to_string())?;
+                    std::fs::copy(path, &bak).map_err(|e| e.to_string())?;
                 }
             }
         }
-        if let Some(dir) = path.parent() {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if dir != std::path::Path::new(".") {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let txt = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, txt).map_err(|e| e.to_string())
+        let tmp = dir.join(format!("config.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &txt).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(path, txt).map_err(|e| e.to_string())
     }
 
     /// Saved targets for the picker, most recently used first.

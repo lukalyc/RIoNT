@@ -1,0 +1,123 @@
+//! Topic tree pane rendering.
+
+use super::theme::{bold, dim, ok, plain, AMBER, BORDER_GREY, MUTED};
+use crate::app::{App, Focus};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem};
+use ratatui::Frame;
+
+const INDENT_SPACES: &str = "                                ";
+
+pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time::Instant) {
+    let border = if app.focus == Focus::Tree {
+        Style::default().fg(AMBER).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(BORDER_GREY)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border)
+        .title(Span::styled(
+            " TOPIC TREE ",
+            if app.focus == Focus::Tree {
+                Style::default().fg(AMBER).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(MUTED)
+            },
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let height = inner.height as usize;
+    let start = app.with_tree_rows(|rows| {
+        let mut start = app.tree_scroll;
+        if height > 0 {
+            if app.tree_cursor < start {
+                start = app.tree_cursor;
+            } else if app.tree_cursor >= start + height {
+                start = app.tree_cursor + 1 - height;
+            }
+        }
+        start = start.min(rows.len().saturating_sub(height));
+        let end = (start + height).min(rows.len());
+
+        let items: Vec<ListItem<'_>> = rows[start..end]
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let idx = start + i;
+                let indent = &INDENT_SPACES[..row.depth.saturating_mul(2).min(INDENT_SPACES.len())];
+                let selected = idx == app.tree_cursor && app.focus == Focus::Tree;
+                // Full row content (leaf, star, type tag, value, Hz) is built
+                // once; the selected row reuses the SAME spans so nothing gets
+                // clipped out of the highlight — the REVERSED modifier is
+                // applied per-span so tag/value/rate all invert with the row.
+                let mut spans: Vec<Span<'_>> = if row.is_topic {
+                    let td = app.store.topics.get(&row.path);
+                    let val = td
+                        .and_then(|t| t.current.as_ref())
+                        .map(|v| v.format_bounded(inner.width as usize))
+                        .unwrap_or(std::borrow::Cow::Borrowed("-"));
+                    let ty = td.map(|t| t.data_type.as_str()).unwrap_or("?");
+                    let hz = td
+                        .and_then(|t| t.hz_at(now))
+                        .map(|h| format!("{:.0}Hz", h))
+                        .unwrap_or_default();
+                    let leaf = row.path.rsplit('/').next().unwrap_or(&row.path);
+                    // Green type tag = editable (e works); dim = read-only type.
+                    let type_tag = if td.map(|t| t.data_type.is_writable()).unwrap_or(false) {
+                        ok(format!(" [{}] ", ty))
+                    } else {
+                        dim(format!(" [{}] ", ty))
+                    };
+                    // Amber bold star = direct pin; dim star = covered by a
+                    // subtree (glob) pin — so the tree shows inherited pins too
+                    // and Space/x on them is never a surprise.
+                    let star = if app.is_direct_pinned(&row.path) {
+                        Span::styled(
+                            "* ",
+                            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                        )
+                    } else if app.is_glob_pinned(&row.path) {
+                        Span::styled("* ", Style::default().fg(MUTED))
+                    } else {
+                        plain("")
+                    };
+                    vec![
+                        plain(indent),
+                        star,
+                        plain(leaf),
+                        type_tag,
+                        plain(val),
+                        dim(format!(" {}", hz)),
+                    ]
+                } else {
+                    vec![plain(indent), plain(row.label.as_str())]
+                };
+                if selected {
+                    // Cursor marker takes the place of the first indent spaces;
+                    // REVERSED on every span inverts the entire row uniformly.
+                    spans[0] = bold("> ");
+                    for s in spans.iter_mut() {
+                        s.style = s.style.add_modifier(Modifier::REVERSED);
+                    }
+                    ListItem::new(Line::from(spans))
+                        .style(Style::default().add_modifier(Modifier::REVERSED))
+                } else {
+                    ListItem::new(Line::from(spans))
+                }
+            })
+            .collect();
+
+        let list = List::new(items);
+        f.render_widget(list, inner);
+        start
+    });
+
+    app.tree_scroll = start;
+    app.layout.tree_area = area;
+    app.layout.tree_inner = inner;
+    app.layout.tree_scroll_start = start;
+}

@@ -52,3 +52,78 @@ pub fn spawn_restart(toasts: ToastTx, host: String, user: String, cmd: String) {
         toasts.send(result).ok();
     });
 }
+
+/// Coalesced background config writer: pin/unpin/toggle mutations enqueue a
+/// snapshot without blocking the UI thread on disk I/O (Windows Defender / slow
+/// disks). Intermediate snapshots are skipped when newer ones arrive, and
+/// `flush()` drains the final snapshot synchronously on clean exit.
+#[derive(Clone)]
+pub struct ConfigSaver {
+    tx: std::sync::mpsc::Sender<SaveMsg>,
+}
+
+enum SaveMsg {
+    Save(Box<crate::config::Config>),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+impl ConfigSaver {
+    pub fn spawn(path: std::path::PathBuf, toasts: ToastTx) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<SaveMsg>();
+        std::thread::Builder::new()
+            .name("riont-config-save".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    let mut latest: Option<Box<crate::config::Config>> = None;
+                    let mut flush_ack: Option<std::sync::mpsc::SyncSender<()>> = None;
+                    match msg {
+                        SaveMsg::Save(cfg) => latest = Some(cfg),
+                        SaveMsg::Flush(ack) => flush_ack = Some(ack),
+                    }
+                    // Coalesce any queued snapshots to avoid redundant writes.
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            SaveMsg::Save(cfg) => latest = Some(cfg),
+                            SaveMsg::Flush(ack) => {
+                                if let Some(prev) = flush_ack.replace(ack) {
+                                    let _ = prev.send(());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cfg) = latest {
+                        if let Err(e) = cfg.save_to(&path) {
+                            toasts
+                                .send((ToastKind::Warn, format!("save config: {}", e)))
+                                .ok();
+                        }
+                    }
+                    if let Some(ack) = flush_ack {
+                        let _ = ack.send(());
+                    }
+                }
+            })
+            .expect("spawn config saver");
+        ConfigSaver { tx }
+    }
+
+    pub fn enqueue(&self, cfg: crate::config::Config) {
+        let _ = self.tx.send(SaveMsg::Save(Box::new(cfg)));
+    }
+
+    pub fn save_and_flush(&self, cfg: crate::config::Config) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(SaveMsg::Save(Box::new(cfg))).is_ok()
+            && self.tx.send(SaveMsg::Flush(ack_tx)).is_ok()
+        {
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(SaveMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+}

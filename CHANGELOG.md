@@ -11,6 +11,43 @@ it by `scripts/release.sh` when the batch is ready to ship.
 ### Added
 
 - Prebuilt Linux ARM64 (`aarch64-linux-gnu`, glibc 2.35+) release binaries and `install.sh` support for coprocessors like Raspberry Pi OS Bookworm (64-bit) and Jetson Orin JetPack 6.
+- **NT 4.1 negotiation and active dead-link detection.** RIONT now negotiates
+  the `v4.1.networktables.first.wpi.edu` subprotocol (falling back cleanly to
+  NT 4.0) and actively probes idle links (WebSocket ping on 4.1, RTT echo
+  timeout on 4.0) so silently dropped robot connections transition to
+  `DISCONNECTED` promptly.
+- **Reconnect stale-topic reconciliation.** After reconnecting to a restarted
+  robot program, topics left over from the previous session are cleared once
+  the new session finishes announcing — and disconnecting mid-window cancels
+  the cleanup so live views are never wiped unexpectedly.
+
+### Changed
+
+- **Lower CPU usage and snappier rendering.** The event loop is now
+  dirty-driven with buffered terminal writes, static field-map geometry is
+  cached instead of redrawn from scratch every frame, topic tree/watchlist
+  layouts and struct schemas are cached, and very large arrays or strings
+  format only the visible prefix.
+- **Atomic, coalesced `config.json` saves.** Configuration writes now replace
+  the file via a temporary file rename so crashes or power loss cannot leave a
+  truncated config behind; routine pin/toggle saves coalesce on a background
+  thread and flush before suspending to `$EDITOR` or exiting.
+- **Scroll-into-view topic tree.** Navigating the topic tree now shifts the
+  viewport only when the cursor reaches the top or bottom edge instead of
+  recentering on every step.
+- **Inspector `Value:` line keeps the start visible.** Long values (structs,
+  arrays, JSON) now right-ellipsize instead of left-ellipsizing in the
+  `INSPECT` dock.
+
+### Fixed
+
+- **Invalid `config.json` after `$EDITOR` no longer wipes active settings.**
+  If you save invalid JSON in the editor, RIONT keeps your previous valid
+  configuration in memory and shows an error toast reminding you to fix the
+  file before restarting.
+- **Panic logs fall back to the config directory.** If the launch directory is
+  read-only, crash diagnostics are written to `~/.config/riont/riont-debug.log`
+  instead of being discarded.
 
 ## [0.9.2] - 2026-11-21
 
