@@ -553,7 +553,7 @@ def tree_pane_lines(lines):
     header_idx = None
     right_col = None
     for idx, ln in enumerate(lines):
-        pos = ln.find(" TOPIC TREE ")
+        pos = ln.find(" TOPIC TREE")
         if pos != -1:
             header_idx = idx
             col = ln.find("┐", pos)
@@ -822,16 +822,19 @@ def run_capture(binary, out_dir):
                 # 1. Connected with live telemetry and Hz samples (single snapshot).
                 def connected_ready():
                     lines = get_lines()
-                    text = "\n".join(lines)
+                    tree_text = "\n".join(tree_pane_lines(lines))
                     return (
                         "[CONNECTED (" in lines[0]
-                        and "SmartDashboard" in text
-                        and "Hz" in text
+                        and all(
+                            folder in tree_text
+                            for folder in ("FMSInfo", "SmartDashboard", "Swerve")
+                        )
+                        and "Hz" in "\n".join(lines)
                     )
 
                 require(
                     connected_ready,
-                    "connected with SmartDashboard telemetry and Hz",
+                    "connected with root folders in TOPIC TREE and Hz",
                     timeout=20.0,
                 )
 
