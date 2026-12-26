@@ -579,6 +579,38 @@ def tree_pane_lines(lines):
     return out
 
 
+def inspect_pane_text(lines):
+    """Slice left INSPECT dock interior rows and return joined text."""
+    header_idx = None
+    right_col = None
+    for idx, ln in enumerate(lines):
+        if not ln.startswith("┌"):
+            continue
+        end_col = ln.find("┐", 1)
+        pos = ln.find(" INSPECT ", 0, end_col if end_col > 1 else None)
+        if pos != -1:
+            header_idx = idx
+            if end_col > 1:
+                right_col = end_col
+            break
+    if header_idx is None:
+        return ""
+    start = header_idx + 1
+    if right_col is None:
+        if start < len(lines):
+            col = lines[start].find("│", 1)
+            if col > 1:
+                right_col = col
+        if right_col is None:
+            right_col = max(20, (COLS * 35) // 100)
+    out = []
+    for ln in lines[start:]:
+        if ln.startswith("└"):
+            break
+        out.append(ln[1:right_col])
+    return "\n".join(out)
+
+
 def tree_cursor_row(lines):
     for i, ln in enumerate(tree_pane_lines(lines)):
         if "> " in ln:
@@ -752,26 +784,6 @@ def run_capture(binary, out_dir):
                 dump_failure(f"failed sending key {keys!r}: {exc}")
                 raise CaptureError(f"failed sending key {keys!r}: {exc}") from exc
 
-        def step_tree_until(target_label, desc):
-            def on_target():
-                return any(
-                    "> " in ln and target_label in ln
-                    for ln in tree_pane_lines(get_lines())
-                )
-
-            for _ in range(10):
-                if on_target():
-                    break
-                prev_row = tree_cursor_row(get_lines())
-                send("j")
-                wait(
-                    lambda r=prev_row: (
-                        on_target() or tree_cursor_row(get_lines()) != r
-                    ),
-                    timeout=0.5,
-                )
-            require(on_target, desc, timeout=3.0)
-
         try:
             with open(server_log_path, "w", encoding="utf-8") as server_log, open(
                 riont_log_path, "w", encoding="utf-8"
@@ -838,45 +850,56 @@ def run_capture(binary, out_dir):
                     timeout=20.0,
                 )
 
-                # 2. Activate preset slot 1 ([1:Match]) and return focus to Tree.
-                # load_preset_slot moves focus to Watchlist, so send TAB back.
+                # 2. Activate preset slot 1 ([1:Match]).
                 send("1")
                 require(
                     lambda: "[1:Match]" in get_lines()[0],
                     "preset slot 1 ([1:Match]) active in HUD",
                     timeout=5.0,
                 )
-                send("TAB")
-                require(
-                    lambda: tree_cursor_row(get_lines()) is not None,
-                    "focus returned to TOPIC TREE with visible cursor row",
-                    timeout=5.0,
-                )
 
-                # 3. Expand SmartDashboard and select live Battery Voltage topic.
-                step_tree_until(
-                    "SmartDashboard",
-                    "tree cursor positioned on SmartDashboard",
-                )
-                send("l")
+                # 3. Jump to SmartDashboard/Battery Voltage via search ('/' works
+                # globally from Watchlist; RET focuses Tree, expands SmartDashboard,
+                # selects the topic, and populates INSPECT).
+                send("/")
                 require(
-                    lambda: any(
-                        "Battery Voltage" in ln
-                        for ln in tree_pane_lines(get_lines())
-                    ),
-                    "Battery Voltage visible in expanded SmartDashboard subtree",
+                    lambda: "search —" in get_text(),
+                    "search overlay open",
                     timeout=5.0,
                 )
-                step_tree_until(
-                    "Battery Voltage",
-                    "tree cursor positioned on live Battery Voltage topic",
+                send("Battery")
+                require(
+                    lambda: (
+                        "/Battery" in get_text()
+                        and "no matches" not in get_text()
+                    ),
+                    "search query '/Battery' matched",
+                    timeout=5.0,
+                )
+                send("RET")
+                require(
+                    lambda: (
+                        "search —" not in get_text()
+                        and any(
+                            "> " in ln and "Battery Voltage" in ln
+                            for ln in tree_pane_lines(get_lines())
+                        )
+                    ),
+                    "tree cursor jumped to expanded SmartDashboard/Battery Voltage",
+                    timeout=5.0,
                 )
                 require(
                     lambda: all(
-                        label in get_text()
-                        for label in ("Path:", "Type:", "Rate:", "Value:")
+                        label in inspect_pane_text(get_lines())
+                        for label in (
+                            "SmartDashboard/Battery Voltage",
+                            "Path:",
+                            "Type:",
+                            "Rate:",
+                            "Value:",
+                        )
                     ),
-                    "INSPECT dock populated with live topic metadata",
+                    "INSPECT dock populated with SmartDashboard/Battery Voltage metadata",
                     timeout=5.0,
                 )
 
@@ -901,9 +924,20 @@ def run_capture(binary, out_dir):
 
                 # 4. Enlarged field view: focus Watchlist, jump to pose card, press f.
                 send("TAB")
-                time.sleep(0.2)
+                require(
+                    lambda: tree_cursor_row(get_lines()) is None,
+                    "focus moved to WATCHLIST",
+                    timeout=5.0,
+                )
                 send("G")
-                time.sleep(0.2)
+                require(
+                    lambda: (
+                        "SmartDashboard/botpose_wpiblue"
+                        in inspect_pane_text(get_lines())
+                    ),
+                    "watchlist cursor moved to botpose_wpiblue",
+                    timeout=5.0,
+                )
                 send("f")
                 require(
                     lambda: "FIELD VIEW" in get_text(),
@@ -944,12 +978,13 @@ def run_capture(binary, out_dir):
                     "command palette opened",
                     timeout=5.0,
                 )
-                for ch in ("s", "e", "t"):
-                    send(ch)
-                    time.sleep(0.08)
+                send("set")
                 require(
-                    lambda: "Settings: Open Configuration" in get_text(),
-                    "command palette filtered to Settings: Open Configuration",
+                    lambda: (
+                        "> set" in get_text()
+                        and "Settings: Open Configuration" in get_text()
+                    ),
+                    "command palette filtered to '> set' / Settings: Open Configuration",
                     timeout=5.0,
                 )
                 time.sleep(0.15)
