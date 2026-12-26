@@ -326,6 +326,7 @@ impl App {
             .get(topic)
             .map(|t| t.is_pose_source())
             .unwrap_or(false)
+            || self.store.field2d_pose(topic).is_some()
             || self
                 .config
                 .field
@@ -372,7 +373,8 @@ impl App {
                     .store
                     .topics
                     .get(t)
-                    .is_some_and(|td| td.is_pose_source());
+                    .is_some_and(|td| td.is_pose_source())
+                    || self.store.field2d_pose(t).is_some();
                 if auto && !self.config.field.disable_pose_topics.iter().any(|x| x == t) {
                     self.config.field.disable_pose_topics.push(t.clone());
                 }
@@ -383,7 +385,8 @@ impl App {
                 .store
                 .topics
                 .get(topic)
-                .is_some_and(|td| td.is_pose_source());
+                .is_some_and(|td| td.is_pose_source())
+                || self.store.field2d_pose(topic).is_some();
             if !auto
                 && !self
                     .config
@@ -412,7 +415,8 @@ impl App {
             .force_pose_topics
             .iter()
             .any(|t| t == topic);
-        let auto = riont_store::pose::classify(topic, td.type_str.as_deref(), v);
+        let auto = riont_store::pose::classify(topic, td.type_str.as_deref(), v)
+            .or_else(|| self.store.field2d_pose(topic));
         // Forced only widens for topics the user explicitly opted in.
         if forced {
             auto.or_else(|| crate::field::forced_reading(v))

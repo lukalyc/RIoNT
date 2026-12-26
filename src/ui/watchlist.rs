@@ -114,11 +114,14 @@ fn value_lines(v: &riont_store::store::NtValue, width: usize) -> Vec<Line<'stati
             ellipsize(&v.format_bounded(w.saturating_add(1)), w),
             Style::default().fg(AMBER),
         ))],
-        // Decoded structs (Pose2d, ChassisSpeeds, Twist2d,
-        // SwerveModuleStates): string-like single-line card, warm amber
-        // like strings — each variant's `format()` carries its NAMED
-        // fields (vx / dx / per-module angle+speed), not `<N bytes>`.
+        // Decoded structs (Pose2d, Pose3d, Pose2dArray, ChassisSpeeds,
+        // Twist2d, SwerveModuleStates): string-like single-line card, warm
+        // amber like strings — each variant's `format()` carries its NAMED
+        // fields (vx / dx / per-module angle+speed / z / pose count), not
+        // `<N bytes>`.
         V::Pose2d { .. }
+        | V::Pose3d { .. }
+        | V::Pose2dArray(_)
         | V::ChassisSpeeds { .. }
         | V::Twist2d { .. }
         | V::SwerveModuleStates(_) => vec![Line::from(Span::styled(

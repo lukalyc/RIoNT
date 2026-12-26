@@ -81,53 +81,97 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
             .unwrap_or(std::borrow::Cow::Borrowed("-"));
         lines.push(Line::from(vec![
             dim("Value: "),
-            plain(super::watchlist::ellipsize(&val, w.saturating_sub(8))),
+            plain(ellipsize_right(&val, w.saturating_sub(7))),
         ]));
 
-        // Undecoded struct topic (wire type binary, `type_str` `struct:*`):
-        // instead of a bare `<N bytes>`, show the advertised structSchema
-        // flattened to its leaf fields plus a hex view of the raw bytes.
-        // Decoded structs (e.g. struct:Pose2d) keep the plain value display.
-        if t.type_str
-            .as_deref()
-            .is_some_and(|s| s.starts_with("struct:"))
-        {
+        // Struct topics whose wire value is still Raw(bytes): first try
+        // dynamic decoding against the store's `.schema/struct:*` registry.
+        // If decoded, render clean `name = value` lines (no hex); otherwise
+        // fall back to the advertised structSchema leaves plus hex view.
+        // Pre-decoded structs (Pose2d, Pose3d, etc.) keep the plain Value line.
+        if let Some(type_str) = t.type_str.as_deref().filter(|s| s.starts_with("struct:")) {
             if let Some(riont_store::store::NtValue::Raw(bytes)) = &t.current {
-                if let Some(schema) = t.struct_schema.as_deref() {
-                    let leaves: std::borrow::Cow<'_, [riont_store::schema::SchemaLeaf]> =
-                        match t.parsed_schema.as_deref() {
-                            Some(cached) => std::borrow::Cow::Borrowed(cached),
-                            None => std::borrow::Cow::Owned(
-                                riont_store::schema::parse_struct_schema(schema),
-                            ),
+                let dynamic_fields = if t.allows_dynamic_registry_decode() {
+                    riont_store::schema::decode_dynamic_struct(type_str, bytes, &app.store.schemas)
+                        .filter(|fields| !fields.is_empty())
+                } else {
+                    None
+                };
+                if let Some(fields) = dynamic_fields {
+                    let budget = inner.height.saturating_sub(4) as usize;
+                    if budget > 0 {
+                        let (shown, remaining) = if fields.len() > budget {
+                            let show = budget.saturating_sub(1);
+                            (show, fields.len() - show)
+                        } else {
+                            (fields.len(), 0)
                         };
-                    if leaves.is_empty() {
-                        // Malformed/empty schema: degrade to the raw string.
-                        lines.push(Line::from(vec![
-                            dim("Schema: "),
-                            dim(ellipsize_left(schema, w.saturating_sub(8))),
-                        ]));
-                    } else {
-                        // Cap the leaf list so a wide schema can't push the
-                        // hex view below the dock's fixed pane.
-                        const MAX_SCHEMA_LEAVES: usize = 8;
-                        for leaf in leaves.iter().take(MAX_SCHEMA_LEAVES) {
+                        for (name, val) in fields.iter().take(shown) {
+                            if name == "\u{2026}" {
+                                lines.push(Line::from(dim(ellipsize_right(
+                                    &format!("  \u{2026} {}", val),
+                                    w,
+                                ))));
+                                continue;
+                            }
+                            let prefix = "  ";
+                            let sep = " = ";
+                            let val_budget = w.saturating_sub(prefix.len() + sep.len() + 4);
+                            let val_disp = ellipsize_right(val, val_budget);
+                            let val_len = val_disp.chars().count();
+                            let name_budget = w.saturating_sub(prefix.len() + sep.len() + val_len);
+                            let name_disp = ellipsize_left(name, name_budget);
                             lines.push(Line::from(vec![
-                                plain("  "),
-                                plain(leaf.name.clone()),
-                                dim(format!(" {}", leaf.ty)),
+                                plain(prefix),
+                                plain(name_disp),
+                                dim(sep),
+                                plain(val_disp),
                             ]));
                         }
-                        if leaves.len() > MAX_SCHEMA_LEAVES {
-                            lines.push(Line::from(dim(format!(
-                                "  … {} more fields",
-                                leaves.len() - MAX_SCHEMA_LEAVES
+                        if remaining > 0 {
+                            lines.push(Line::from(dim(ellipsize_right(
+                                &format!("… +{} more", remaining),
+                                w,
                             ))));
                         }
                     }
-                }
-                for row in hex_rows(bytes) {
-                    lines.push(Line::from(dim(row)));
+                } else {
+                    if let Some(schema) = t.struct_schema.as_deref() {
+                        let leaves: std::borrow::Cow<'_, [riont_store::schema::SchemaLeaf]> =
+                            match t.parsed_schema.as_deref() {
+                                Some(cached) => std::borrow::Cow::Borrowed(cached),
+                                None => std::borrow::Cow::Owned(
+                                    riont_store::schema::parse_struct_schema(schema),
+                                ),
+                            };
+                        if leaves.is_empty() {
+                            // Malformed/empty schema: degrade to the raw string.
+                            lines.push(Line::from(vec![
+                                dim("Schema: "),
+                                dim(ellipsize_left(schema, w.saturating_sub(8))),
+                            ]));
+                        } else {
+                            // Cap the leaf list so a wide schema can't push the
+                            // hex view below the dock's fixed pane.
+                            const MAX_SCHEMA_LEAVES: usize = 8;
+                            for leaf in leaves.iter().take(MAX_SCHEMA_LEAVES) {
+                                lines.push(Line::from(vec![
+                                    plain("  "),
+                                    plain(leaf.name.clone()),
+                                    dim(format!(" {}", leaf.ty)),
+                                ]));
+                            }
+                            if leaves.len() > MAX_SCHEMA_LEAVES {
+                                lines.push(Line::from(dim(format!(
+                                    "  … {} more fields",
+                                    leaves.len() - MAX_SCHEMA_LEAVES
+                                ))));
+                            }
+                        }
+                    }
+                    for row in hex_rows(bytes) {
+                        lines.push(Line::from(dim(row)));
+                    }
                 }
             }
         }
@@ -136,11 +180,32 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Right-ellipsize to fit within `width` display chars (`""` at 0, `"…"` at 1).
+fn ellipsize_right(s: &str, width: usize) -> String {
+    let n = s.chars().count();
+    if n <= width {
+        return s.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    if width == 1 {
+        return "…".to_string();
+    }
+    format!("{}…", s.chars().take(width - 1).collect::<String>())
+}
+
 /// Left-ellipsize: keep the tail (most specific path segments) visible.
 fn ellipsize_left(s: &str, width: usize) -> String {
     let n = s.chars().count();
-    if n <= width || width < 2 {
+    if n <= width {
         return s.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    if width == 1 {
+        return "…".to_string();
     }
     format!("…{}", s.chars().skip(n - width + 1).collect::<String>())
 }
