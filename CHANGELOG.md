@@ -8,6 +8,10 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ## [Unreleased]
 
+### Added
+
+- Prebuilt Linux ARM64 (`aarch64-linux-gnu`, glibc 2.35+) release binaries and `install.sh` support for coprocessors like Raspberry Pi OS Bookworm (64-bit) and Jetson Orin JetPack 6.
+
 ## [0.9.2] - 2026-11-21
 
 ### Added
