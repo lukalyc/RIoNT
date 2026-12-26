@@ -3565,6 +3565,7 @@ fn palette_harness_queries_rank_exact_commands_first() {
         ("save", Command::WatchlistSavePreset),
         ("restart", Command::RestartRobotCode),
         ("togglepose", Command::FieldTogglePoseView),
+        ("toggle pose", Command::FieldTogglePoseView),
         ("set", Command::SettingsOpen),
         ("set editor", Command::SettingsSetEditor),
         ("theme", Command::ThemeMenu),
@@ -5055,4 +5056,169 @@ fn theme_picker_live_previews_reverts_on_cancel_and_commits_on_enter() {
     open_picker(&mut zero);
     let _ = zero.render();
     assert!(zero.app.layout.overlay_rect.is_none());
+}
+
+#[test]
+fn theme_picker_wrap_clamp_overrides_and_responsive_sizes() {
+    use crate::ui::theme::THEME_PRESETS;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::style::{Color, Modifier};
+
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::empty(),
+    };
+    let open_picker = |t: &mut Tui| {
+        t.key(KeyCode::Char(':'));
+        t.type_str("theme");
+        assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+        assert_eq!(t.app.mode, Mode::ThemePicker);
+    };
+
+    let mut t = Tui::with_size(90, 20);
+    open_picker(&mut t);
+
+    // At 90x20, Dracula and Monokai descriptions fit completely without ellipsis,
+    // and the selected saved '* ' marker carries REVERSED (no dark notch).
+    let lines = t.render();
+    let ov = t.app.layout.overlay_rect.expect("theme overlay rect");
+    assert_overlay_borders_intact(&lines, ov, 90);
+    let default_y = lines
+        .iter()
+        .position(|l| l.contains("Default"))
+        .expect("Default row");
+    let buf = t.term.backend().buffer();
+    let bw = buf.area.width as usize;
+    let star_cell = (ov.x as usize..(ov.x + ov.width) as usize)
+        .map(|x| &buf.content[default_y * bw + x])
+        .find(|cell| cell.symbol() == "*")
+        .expect("saved '*' marker on selected Default row");
+    assert!(
+        star_cell.modifier.contains(Modifier::REVERSED),
+        "saved '*' marker on selected row should be REVERSED"
+    );
+    let dracula_line = lines
+        .iter()
+        .find(|l| l.contains("Dracula"))
+        .expect("Dracula row");
+    let monokai_line = lines
+        .iter()
+        .find(|l| l.contains("Monokai"))
+        .expect("Monokai row");
+    assert!(!dracula_line.contains('…'), "{dracula_line}");
+    assert!(!monokai_line.contains('…'), "{monokai_line}");
+
+    // Up and wheel-up clamp at 0 without bumping theme_gen.
+    let gen0 = t.app.theme_gen;
+    t.key(KeyCode::Up);
+    assert_eq!(t.app.theme_cursor, 0);
+    assert_eq!(t.app.theme_gen, gen0);
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollUp, ov.x + 2, ov.y + 3));
+    assert_eq!(t.app.theme_cursor, 0);
+    assert_eq!(t.app.theme_gen, gen0);
+
+    // BackTab wraps 0 -> 8; Tab wraps 8 -> 0.
+    t.key(KeyCode::BackTab);
+    assert_eq!(t.app.theme_cursor, 8);
+    assert_eq!(t.app.theme.name, THEME_PRESETS[t.app.theme_matches[8]].id);
+
+    // Down and wheel-down clamp at 8 without bumping theme_gen.
+    let gen8 = t.app.theme_gen;
+    t.key(KeyCode::Down);
+    assert_eq!(t.app.theme_cursor, 8);
+    assert_eq!(t.app.theme_gen, gen8);
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollDown, ov.x + 2, ov.y + 3));
+    assert_eq!(t.app.theme_cursor, 8);
+    assert_eq!(t.app.theme_gen, gen8);
+
+    t.key(KeyCode::Tab);
+    assert_eq!(t.app.theme_cursor, 0);
+    assert_eq!(t.app.theme.name, "default");
+
+    // Space-containing queries match multi-word theme labels.
+    t.type_str("tokyo night");
+    assert_eq!(t.app.theme_query.as_str(), "tokyo night");
+    assert_eq!(t.app.theme.name, "tokyo-night");
+    t.app.handle_key(ctrl('u'));
+    t.type_str("high contrast");
+    assert_eq!(t.app.theme_query.as_str(), "high contrast");
+    assert_eq!(t.app.theme.name, "high-contrast");
+
+    // Click inside overlay_rect keeps Mode::ThemePicker open.
+    let _ = t.render();
+    let ov = t.app.layout.overlay_rect.expect("theme overlay rect");
+    assert_eq!(
+        t.app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            ov.x + 2,
+            ov.y + 1
+        )),
+        UiAction::None
+    );
+    assert_eq!(t.app.mode, Mode::ThemePicker);
+    t.key(KeyCode::Esc);
+
+    // config.ui.colors overrides survive reload_ui_settings -> preview -> Esc and Enter.
+    t.app
+        .config
+        .ui
+        .colors
+        .insert("amber".into(), "#123456".into());
+    assert!(!t.app.reload_ui_settings());
+    assert_eq!(t.app.theme.amber, Color::Rgb(0x12, 0x34, 0x56));
+    assert_eq!(t.app.theme.overrides_applied, 1);
+    let saved_override_state = (t.app.theme.name, t.app.theme_gen);
+
+    open_picker(&mut t);
+    t.type_str("nord");
+    assert_eq!(t.app.theme.name, "nord");
+    assert_eq!(t.app.theme.amber, Color::Rgb(0x12, 0x34, 0x56));
+    assert_eq!(t.app.theme.overrides_applied, 1);
+    assert_eq!(t.key(KeyCode::Esc), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!((t.app.theme.name, t.app.theme_gen), saved_override_state);
+    assert_eq!(t.app.theme.amber, Color::Rgb(0x12, 0x34, 0x56));
+    assert_eq!(t.app.theme.overrides_applied, 1);
+
+    open_picker(&mut t);
+    t.type_str("nord");
+    assert_eq!(t.app.theme.name, "nord");
+    assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!(t.app.theme.name, "nord");
+    assert_eq!(t.app.config.ui.theme, "nord");
+    assert_eq!(t.app.theme.amber, Color::Rgb(0x12, 0x34, 0x56));
+    assert_eq!(t.app.theme.overrides_applied, 1);
+
+    // Narrow widths (48x14, 20x12) keep borders intact.
+    for (w, h) in [(48u16, 14u16), (20, 12)] {
+        let mut narrow = Tui::with_size(w, h);
+        open_picker(&mut narrow);
+        let nlines = narrow.render();
+        let nov = narrow.app.layout.overlay_rect.expect("narrow overlay rect");
+        assert_overlay_borders_intact(&nlines, nov, w as usize);
+    }
+
+    // Short scrolled height (90x10) shows (1/9).
+    let mut short = Tui::with_size(90, 10);
+    open_picker(&mut short);
+    let slines = short.render();
+    let sov = short.app.layout.overlay_rect.expect("short overlay rect");
+    assert_overlay_borders_intact(&slines, sov, 90);
+    let sfull = slines.join("\n");
+    assert!(sfull.contains("(1/9)"), "{sfull}");
+
+    // Ultra-short height (90x4) renders zero list rows and must NOT show (1/9).
+    let mut ultra = Tui::with_size(90, 4);
+    open_picker(&mut ultra);
+    let ulines = ultra.render();
+    let uov = ultra.app.layout.overlay_rect.expect("ultra overlay rect");
+    assert_overlay_borders_intact(&ulines, uov, 90);
+    let ufull = ulines.join("\n");
+    assert!(!ufull.contains("(1/9)"), "{ufull}");
 }

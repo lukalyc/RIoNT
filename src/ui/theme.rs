@@ -31,7 +31,7 @@ pub const THEME_PRESETS: &[ThemePreset] = &[
     ThemePreset {
         id: "dracula",
         label: "Dracula",
-        description: "Vibrant purple, cyan, and pink accents",
+        description: "Vibrant purple, cyan, pink accents",
     },
     ThemePreset {
         id: "catppuccin",
@@ -46,7 +46,7 @@ pub const THEME_PRESETS: &[ThemePreset] = &[
     ThemePreset {
         id: "monokai",
         label: "Monokai",
-        description: "Classic high-energy lime, cyan, and gold",
+        description: "High-energy lime, cyan, and gold",
     },
     ThemePreset {
         id: "solarized",
@@ -176,7 +176,7 @@ impl Theme {
             border_grey: Color::Rgb(0x44, 0x47, 0x5A),
             mark_grey: Color::Rgb(0x34, 0x37, 0x46),
             field_perimeter: Color::Rgb(0xF8, 0xF8, 0xF2),
-            field_blue: Color::Rgb(0x62, 0x72, 0xA4),
+            field_blue: Color::Rgb(0x4E, 0x7D, 0xB8),
             field_red: Color::Rgb(0xC9, 0x4A, 0x6D),
             robot_blue: Color::Rgb(0x8B, 0xE9, 0xFD),
             robot_red: Color::Rgb(0xFF, 0x55, 0x55),
@@ -293,10 +293,10 @@ impl Theme {
             robot_blue: Color::Rgb(0x58, 0xA6, 0xE0),
             robot_red: Color::Rgb(0xE8, 0x5A, 0x4F),
             overlay_members: [
-                (Color::Rgb(0x2A, 0xA1, 0x98), Color::Rgb(0x11, 0x3A, 0x38)), // cyan
-                (Color::Rgb(0xB5, 0x89, 0x00), Color::Rgb(0x3E, 0x2F, 0x00)), // yellow
-                (Color::Rgb(0x85, 0x99, 0x00), Color::Rgb(0x2C, 0x35, 0x00)), // green
-                (Color::Rgb(0xD3, 0x36, 0x82), Color::Rgb(0x45, 0x14, 0x2D)), // magenta
+                (Color::Rgb(0x2A, 0xA1, 0x98), Color::Rgb(0x20, 0x62, 0x5C)), // cyan
+                (Color::Rgb(0xB5, 0x89, 0x00), Color::Rgb(0x69, 0x50, 0x12)), // yellow
+                (Color::Rgb(0x85, 0x99, 0x00), Color::Rgb(0x50, 0x5E, 0x16)), // green
+                (Color::Rgb(0xD3, 0x36, 0x82), Color::Rgb(0x8A, 0x33, 0x5E)), // magenta
             ],
             amber: Color::Rgb(0xB5, 0x89, 0x00),
             cyan: Color::Rgb(0x2A, 0xA1, 0x98),

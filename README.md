@@ -221,9 +221,11 @@ supported and migrate automatically when saved. Commit `config.json` to your
 team repo so everyone gets the same views. The live watchlist persists to
 `last_view` after every change and is restored on the next launch.
 
-The config-only `ui` block controls pane sizing, colors, and mouse input
-(live-reloaded when you save from your external editor, with a warning toast if any key
-is invalid or out of range):
+The `ui` block controls pane sizing, themes, colors, and mouse input (built-in
+`ui.theme` presets are also selectable in-app via `Theme: Select Theme`, while
+pane sizing and `ui.colors` hex overrides stay in `config.json`; all entries
+are live-reloaded when you save from your external editor, with a warning toast
+if any key is invalid or out of range):
 
 - `tree_width_pct` (`20`–`60`, default `35`) and `tree_height_pct` (`30`–`85`,
   default `70`): topic-tree split percentages.

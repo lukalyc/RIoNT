@@ -52,7 +52,10 @@ season-tested reason:
    timestamped latest disconnect diagnostics surfaced in `SettingsView`
    while keeping the HUD minimal.
 
-### UX / configuration (config-only by policy)
+### UX / configuration
+
+Split sizing and `ui.colors` hex overrides remain config-file only; built-in
+`ui.theme` presets are selectable in-app via `Theme: Select Theme`.
 
 5. **Tree/watchlist split sizing via config.** ✅ **Done** (pending release in
    `[Unreleased]`) — `ui.tree_width_pct` (`20`–`60`, default `35`) and

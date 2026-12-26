@@ -111,12 +111,15 @@ impl App {
                 Mode::ThemePicker => {
                     let len = self.theme_matches.len();
                     if len > 0 {
+                        let old_cursor = self.theme_cursor;
                         if is_scroll_down {
                             self.theme_cursor = (self.theme_cursor + 1).min(len - 1);
                         } else {
                             self.theme_cursor = self.theme_cursor.saturating_sub(1);
                         }
-                        self.apply_theme_preview();
+                        if self.theme_cursor != old_cursor {
+                            self.apply_theme_preview();
+                        }
                     }
                 }
                 Mode::PickTarget => {

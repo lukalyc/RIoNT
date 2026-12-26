@@ -10,8 +10,9 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ### Added
 
-- **Live-preview theme picker (`Theme: Select Theme`).** Open `:theme` in the
-  command palette to fuzzy-filter and live-preview themes across the dashboard
+- **Live-preview theme picker (`Theme: Select Theme`).** Open
+  `Theme: Select Theme` from the command palette (`:` / `Ctrl-P`) to
+  fuzzy-filter and live-preview themes across the dashboard
   with inline color swatches before saving (`Enter` applies to `config.json`;
   `Esc`, `Ctrl+C`, or clicking outside reverts cleanly). Supports arrow keys,
   `Tab`/`Shift+Tab`, `Ctrl+N`/`Ctrl+P`, and mouse wheel scrolling.

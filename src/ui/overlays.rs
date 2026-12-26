@@ -1506,7 +1506,7 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
         app.layout.overlay_rect = None;
         return;
     }
-    let w = root.width.saturating_sub(4).clamp(48, 66).min(root.width);
+    let w = root.width.saturating_sub(4).clamp(48, 70).min(root.width);
     let desired_h = (crate::ui::theme::THEME_PRESETS.len() as u16).saturating_add(5);
     let h = desired_h.min(root.height.saturating_sub(2).max(8).min(root.height));
     let area = centered_rect(root, w, h);
@@ -1517,7 +1517,7 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
     let list_h = area.height.saturating_sub(5) as usize;
     let total_matches = app.theme_matches.len();
     let cursor = app.theme_cursor.min(total_matches.saturating_sub(1));
-    let scroll_ind = if total_matches > list_h {
+    let scroll_ind = if list_h > 0 && total_matches > list_h {
         format!(" ({}/{})", cursor + 1, total_matches)
     } else {
         String::new()
@@ -1644,7 +1644,9 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
                     if is_saved {
                         spans.push(Span::styled(
                             "* ",
-                            Style::default().fg(th.ok).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(th.ok)
+                                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
                         ));
                     } else {
                         spans.push(rev("  "));

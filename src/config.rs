@@ -139,8 +139,9 @@ pub struct PresetSlot {
     pub topics: Vec<String>,
 }
 
-/// UI split, theme, and mouse settings (config-only: zero UI controls for
-/// split or theme per `ROADMAP.md` policy).
+/// UI split, theme, and mouse settings. Built-in `ui.theme` presets are
+/// selectable in-app via `Theme: Select Theme`, while split sizing and
+/// `ui.colors` hex overrides remain config-file only.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UiSettings {
     #[serde(default = "default_tree_width_pct")]

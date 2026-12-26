@@ -153,8 +153,11 @@ impl App {
         self.mode = Mode::ThemePicker;
         self.theme_query.clear();
         self.theme_matches = (0..THEME_PRESETS.len()).collect();
-        self.theme_cursor = self.active_theme_preset_index();
-        self.apply_theme_preview();
+        let active_idx = self.active_theme_preset_index();
+        self.theme_cursor = active_idx;
+        if self.theme.name != THEME_PRESETS[active_idx].id {
+            self.apply_theme_preview();
+        }
     }
 
     pub(super) fn recompute_theme_matches(&mut self) {
@@ -210,32 +213,44 @@ impl App {
                 if key.code == KeyCode::Down || key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
                 if !self.theme_matches.is_empty() {
+                    let old_cursor = self.theme_cursor;
                     self.theme_cursor = (self.theme_cursor + 1).min(self.theme_matches.len() - 1);
-                    self.apply_theme_preview();
+                    if self.theme_cursor != old_cursor {
+                        self.apply_theme_preview();
+                    }
                 }
             }
             KeyCode::Up | KeyCode::Char('p')
                 if key.code == KeyCode::Up || key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
                 if !self.theme_matches.is_empty() {
+                    let old_cursor = self.theme_cursor;
                     self.theme_cursor = self.theme_cursor.saturating_sub(1);
-                    self.apply_theme_preview();
+                    if self.theme_cursor != old_cursor {
+                        self.apply_theme_preview();
+                    }
                 }
             }
             KeyCode::Tab => {
                 if !self.theme_matches.is_empty() {
+                    let old_cursor = self.theme_cursor;
                     self.theme_cursor = (self.theme_cursor + 1) % self.theme_matches.len();
-                    self.apply_theme_preview();
+                    if self.theme_cursor != old_cursor {
+                        self.apply_theme_preview();
+                    }
                 }
             }
             KeyCode::BackTab => {
                 if !self.theme_matches.is_empty() {
+                    let old_cursor = self.theme_cursor;
                     self.theme_cursor = if self.theme_cursor == 0 {
                         self.theme_matches.len() - 1
                     } else {
                         self.theme_cursor - 1
                     };
-                    self.apply_theme_preview();
+                    if self.theme_cursor != old_cursor {
+                        self.apply_theme_preview();
+                    }
                 }
             }
             KeyCode::Enter => {
