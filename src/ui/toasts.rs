@@ -136,6 +136,7 @@ pub(super) fn draw_toasts(f: &mut Frame, app: &App) {
         let color = toast_color(toast.kind, &app.theme);
         let block = Block::default()
             .borders(Borders::ALL)
+            .style(app.theme.surface_style())
             .border_style(Style::default().fg(color));
         f.render_widget(block, rect);
         let inner = Rect {
@@ -148,7 +149,10 @@ pub(super) fn draw_toasts(f: &mut Frame, app: &App) {
             .into_iter()
             .map(|l| Line::from(Span::styled(l, Style::default().fg(color))))
             .collect();
-        f.render_widget(Paragraph::new(lines), inner);
+        f.render_widget(
+            Paragraph::new(lines).style(app.theme.surface_style()),
+            inner,
+        );
         bottom = bottom.saturating_sub(h);
     }
 }

@@ -28,6 +28,8 @@ const OFFLINE_FRAMES: [&str; 4] = [
 
 pub(super) fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, now: std::time::Instant) {
     let th = &app.theme;
+    let hud_style = th.hud_style();
+    f.buffer_mut().set_style(area, hud_style);
     let ip = sanitize_inline(app.target.split(':').next().unwrap_or(&app.target)).into_owned();
     let comm = if app.connected {
         Span::styled(
@@ -109,7 +111,7 @@ pub(super) fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, now: std::time:
         }
     }
 
-    f.render_widget(Paragraph::new(Line::from(line)), area);
+    f.render_widget(Paragraph::new(Line::from(line)).style(hud_style), area);
 }
 
 /// Return the preset label to display after `N:`, suppressing empty names or a

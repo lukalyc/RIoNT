@@ -21,14 +21,18 @@ it by `scripts/release.sh` when the batch is ready to ship.
   mouse wheel supported).
 - **Live-preview theme picker (`Theme: Select Theme`).** Open
   `Theme: Select Theme` from the command palette (`:` / `Ctrl-P`) to
-  fuzzy-filter and live-preview themes across the dashboard
-  with inline color swatches before saving (`Enter` applies to `config.json`;
-  `Esc`, `Ctrl+C`, or clicking outside reverts cleanly). Supports arrow keys,
-  `Tab`/`Shift+Tab`, `Ctrl+N`/`Ctrl+P`, and mouse wheel scrolling.
-- **Seven new built-in color themes.** Added `nord`, `dracula`, `catppuccin`,
-  `tokyo-night`, `monokai`, `solarized`, and `high-contrast` alongside `default`
-  and `colorblind` (Okabe-Ito) — all available in `Theme: Select Theme` and via
-  `ui.theme` in `config.json`.
+  fuzzy-filter and live-preview full-surface themes across the dashboard
+  with background-tinted color swatch pills before saving (`Enter` applies to
+  `config.json`; `Esc`, `Ctrl+C`, or clicking outside reverts cleanly). Supports
+  arrow keys, `Tab`/`Shift+Tab`, `Ctrl+N`/`Ctrl+P`, and mouse wheel scrolling.
+- **Fourteen new built-in color themes (16 total).** Added `gruvbox`, `nord`,
+  `dracula`, `catppuccin`, `catppuccin-latte` (light), `tokyo-night`,
+  `monokai`, `solarized`, `solarized-light` (light), `rose-pine`, `cyberpunk`,
+  `matrix`, `amber-crt`, and `high-contrast` alongside `default` and
+  `colorblind` (Okabe-Ito) — spanning dark, colorblind-safe, retro/neon
+  (Cyberpunk, Matrix, Amber CRT), and light (Catppuccin Latte, Solarized Light)
+  palettes, all available in `Theme: Select Theme` and via `ui.theme` in
+  `config.json`.
 - **Automatic README screenshots on release and CI.** Every new release
   regenerates `docs/screenshot-*.png` from the built binary (skipping older or
   backport tags safely and opening a PR if `master` is protected), passing CI
@@ -122,6 +126,12 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ### Changed
 
+- **Full-surface theming and six new `ui.colors` slots.** Every preset except
+  `default` and `colorblind` now paints the dashboard canvas background,
+  card/modal surfaces, HUD/status ribbon, and selection highlights — and
+  `config.json` accepts optional `#RRGGBB` overrides for `bg`, `surface`,
+  `hud_bg`, `fg`, `selection_bg`, and `selection_fg`. `default` and `colorblind`
+  keep terminal-default backgrounds.
 - **Lower CPU usage and snappier rendering.** RIONT now redraws only when input
   or data changes with buffered terminal writes, caches static field-map
   geometry and topic/watchlist layouts, and formats only the visible prefix of

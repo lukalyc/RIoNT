@@ -65,15 +65,17 @@ overrides remain in `config.json`.
    Settings Table (`,`) or directly in `config.json` (live-reloaded from
    `$EDITOR`).
 6. **Customizable color themes.** ✅ **Done** (pending release in
-   `[Unreleased]`) — 9 built-in presets are selectable in-app via
+   `[Unreleased]`) — 16 built-in presets are selectable in-app via
    `Theme: Select Theme` with live preview, while `ui.colors` semantic
    `"#RRGGBB"` hex overrides remain in `config.json` (live-reloaded with a
    warning toast on invalid keys).
 7. **Colorblind-safe theme & built-in presets.** ✅ **Done** (pending release
-   in `[Unreleased]`) — built-in Okabe-Ito `"colorblind"` palette plus 7
-   additional themes (`nord`, `dracula`, `catppuccin`, `tokyo-night`,
-   `monokai`, `solarized`, `high-contrast`), all selectable in-app via
-   `Theme: Select Theme` with live preview or via `ui.theme` in `config.json`.
+   in `[Unreleased]`) — built-in Okabe-Ito `"colorblind"` palette plus 14
+   additional full-surface themes (`gruvbox`, `nord`, `dracula`, `catppuccin`,
+   `catppuccin-latte`, `tokyo-night`, `monokai`, `solarized`, `solarized-light`,
+   `rose-pine`, `cyberpunk`, `matrix`, `amber-crt`, `high-contrast`), all
+   selectable in-app via `Theme: Select Theme` with live preview or via
+   `ui.theme` in `config.json`.
 
 ### Mouse tolerance
 

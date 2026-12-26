@@ -156,6 +156,7 @@ pub(super) fn render_field_card(
     }
     let block = Block::default()
         .borders(Borders::ALL)
+        .style(th.surface_style())
         .border_style(border_style)
         .title(Span::styled(format!(" {} ", title), title_style));
     let inner = block.inner(rect);
@@ -236,7 +237,7 @@ pub(super) fn render_field_card(
             muted(format!("  \u{394} {}", age), th),
         ])
     };
-    f.render_widget(Paragraph::new(meta), meta_area);
+    f.render_widget(Paragraph::new(meta).style(th.surface_style()), meta_area);
 }
 
 /// The bare field drawing (marks, walls, per-member trails and robots)
@@ -292,6 +293,7 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
         } else {
             let mut bg_buf = ratatui::buffer::Buffer::empty(local_area);
             let bg_canvas = Canvas::default()
+                .background_color(th.surface)
                 .x_bounds([bx0, bx1])
                 .y_bounds([by0, by1])
                 .marker(Marker::Braille)
@@ -349,6 +351,7 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
         }
         scratch.reset();
         let dyn_canvas = Canvas::default()
+            .background_color(th.surface)
             .x_bounds([bx0, bx1])
             .y_bounds([by0, by1])
             .marker(Marker::Braille)
@@ -708,6 +711,7 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &mut App) {
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
     let title = if members.len() > 1 {
         format!(" FIELD VIEW - overlay ({} topics) ", members.len())
     } else {
@@ -715,6 +719,7 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &mut App) {
     };
     let block = Block::default()
         .borders(Borders::ALL)
+        .style(th.surface_style())
         .border_style(Style::default().fg(th.cyan).add_modifier(Modifier::BOLD))
         .title(Span::styled(
             title,
@@ -824,12 +829,13 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &mut App) {
             };
             lines.push(Line::from(dim(more_disp, th)));
         }
-        f.render_widget(Paragraph::new(lines), legend_area);
+        f.render_widget(Paragraph::new(lines).style(th.surface_style()), legend_area);
     }
     if footer_area.height > 0 {
         // Left-aligned so bottom-right toasts cannot cover the close hint.
         f.render_widget(
             Paragraph::new(Line::from(dim("v card  f/Esc close", th)))
+                .style(th.surface_style())
                 .alignment(ratatui::layout::Alignment::Left),
             footer_area,
         );
