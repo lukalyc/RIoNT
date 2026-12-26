@@ -106,6 +106,62 @@ impl App {
                 }
                 UiAction::None
             }
+            Command::CopyTopicValue => {
+                match self.active_topic() {
+                    Some(topic) => self.copy_topic_value(&topic),
+                    None => self.toast(ToastKind::Warn, "no topic under cursor"),
+                }
+                UiAction::None
+            }
+            Command::TreeCollapseAll => {
+                self.expanded.clear();
+                self.bump_topology_gen();
+                let n = self.with_tree_rows(|r| r.len());
+                self.tree_cursor = self.tree_cursor.min(n.saturating_sub(1));
+                self.toast(ToastKind::Info, "tree collapsed");
+                UiAction::None
+            }
+            Command::TreeExpandAll => {
+                for name in self.store.topics.keys() {
+                    if self.hide_internal_topics && is_internal_topic(name) {
+                        continue;
+                    }
+                    let mut path = String::new();
+                    let mut parts = name.strip_prefix('/').unwrap_or(name).split('/').peekable();
+                    while let Some(part) = parts.next() {
+                        if parts.peek().is_none() {
+                            break;
+                        }
+                        if !path.is_empty() {
+                            path.push('/');
+                        }
+                        path.push_str(part);
+                        if !self.expanded.contains(&path) {
+                            self.expanded.insert(path.clone());
+                        }
+                    }
+                }
+                self.bump_topology_gen();
+                self.toast(ToastKind::Info, "tree expanded");
+                UiAction::None
+            }
+            Command::TreeToggleInternal => {
+                self.hide_internal_topics = !self.hide_internal_topics;
+                self.bump_topology_gen();
+                self.bump_watchlist_gen();
+                let tree_len = self.with_tree_rows(|r| r.len());
+                self.tree_cursor = self.tree_cursor.min(tree_len.saturating_sub(1));
+                self.clamp_watchlist_cursor();
+                self.toast(
+                    ToastKind::Info,
+                    if self.hide_internal_topics {
+                        "internal topics hidden"
+                    } else {
+                        "internal topics shown"
+                    },
+                );
+                UiAction::None
+            }
             Command::SettingsOpen => UiAction::OpenEditor(crate::config::Config::path()),
             Command::SettingsView => {
                 self.mode = Mode::SettingsView;
@@ -176,6 +232,20 @@ impl App {
                     cmd: restart,
                 }
             }
+        }
+    }
+
+    pub(super) fn copy_topic_value(&mut self, topic: &str) {
+        match helpers::lookup_store_topic(&self.store, topic).and_then(|(_, t)| t.current.as_ref())
+        {
+            Some(val) => {
+                let text = val.format_full();
+                match copy_to_clipboard(&text) {
+                    Ok(()) => self.toast(ToastKind::Success, format!("copied value of {}", topic)),
+                    Err(e) => self.toast(ToastKind::Error, format!("clipboard: {}", e)),
+                }
+            }
+            None => self.toast(ToastKind::Warn, format!("no value for {}", topic)),
         }
     }
 }

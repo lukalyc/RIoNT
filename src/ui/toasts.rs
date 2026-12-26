@@ -1,5 +1,6 @@
 //! Bottom-right transient toast notifications.
 
+use super::sanitize::sanitize_inline;
 use super::theme::Theme;
 use crate::app::{App, Mode};
 use ratatui::layout::Rect;
@@ -106,7 +107,11 @@ pub(super) fn draw_toasts(f: &mut Frame, app: &App) {
     let shift = if app.mode == Mode::Edit { 5u16 } else { 0u16 };
     let mut bottom = root.height.saturating_sub(1 + shift); // just above the status bar
     for toast in app.toasts.iter().rev().take(3) {
-        let text = format!("[{}] {}", toast_kind_tag(toast.kind), toast.msg);
+        let text = format!(
+            "[{}] {}",
+            toast_kind_tag(toast.kind),
+            sanitize_inline(&toast.msg)
+        );
         // Clamp width to 60 cols (inner 58) and wrap up to 4 lines so
         // aggregated warnings remain visible instead of clipping off-screen.
         let w = ((text.chars().count() as u16) + 4)

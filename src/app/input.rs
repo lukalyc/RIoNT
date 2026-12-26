@@ -1,6 +1,6 @@
 //! Keyboard input routing for normal mode, panes, and overlays.
 
-use super::helpers::parse_value;
+use super::helpers::{lookup_store_topic, parse_value};
 use super::*;
 use crate::config::SavedTarget;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -28,7 +28,9 @@ impl App {
                 | Mode::PickTarget
                 | Mode::PickPreset
                 | Mode::SettingsView
-                | Mode::FieldView => {
+                | Mode::FieldView
+                | Mode::PickOption
+                | Mode::ValueView => {
                     self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
                 }
                 Mode::Normal => UiAction::Quit,
@@ -47,6 +49,8 @@ impl App {
             Mode::ConfirmClearPreset => self.handle_confirm_clear_preset(key),
             Mode::SettingsView => self.handle_settings_view(key),
             Mode::FieldView => self.handle_field_view(key),
+            Mode::PickOption => self.handle_pick_option(key),
+            Mode::ValueView => self.handle_value_view(key),
         }
     }
 
@@ -122,6 +126,25 @@ impl App {
                         self.connect_cursor = (self.connect_cursor + 1).min(len.saturating_sub(1));
                     } else {
                         self.connect_cursor = self.connect_cursor.saturating_sub(1);
+                    }
+                }
+                Mode::PickOption => {
+                    let len = self.chooser_options.len();
+                    if is_scroll_down {
+                        self.chooser_cursor = (self.chooser_cursor + 1).min(len.saturating_sub(1));
+                    } else {
+                        self.chooser_cursor = self.chooser_cursor.saturating_sub(1);
+                    }
+                }
+                Mode::ValueView => {
+                    if is_scroll_down {
+                        let next = self.value_view_scroll.saturating_add(1);
+                        self.value_view_scroll = match self.value_view_max_scroll {
+                            Some(max) => next.min(max),
+                            None => next,
+                        };
+                    } else {
+                        self.value_view_scroll = self.value_view_scroll.saturating_sub(1);
                     }
                 }
                 _ => {}
@@ -378,7 +401,9 @@ impl App {
             KeyCode::Enter => {
                 if let Some((path, is_topic)) = self.cursor_path() {
                     if is_topic {
-                        if self.is_writable(&path) {
+                        if let Some((dir, options, active)) = self.chooser_for_path(&path) {
+                            self.begin_pick_option(dir, options, active);
+                        } else if self.is_writable(&path) {
                             self.begin_edit_topic(path);
                         } else {
                             self.toast(ToastKind::Error, "topic type not editable");
@@ -417,12 +442,24 @@ impl App {
             }
 
             KeyCode::Char('e') => {
-                if let Some((topic, true)) = self.cursor_path() {
-                    if self.is_writable(&topic) {
-                        self.begin_edit_topic(topic);
-                    } else {
-                        self.toast(ToastKind::Error, "topic type not editable");
+                if let Some((path, is_topic)) = self.cursor_path() {
+                    if is_topic {
+                        if let Some((dir, options, active)) = self.chooser_for_path(&path) {
+                            self.begin_pick_option(dir, options, active);
+                        } else if self.is_writable(&path) {
+                            self.begin_edit_topic(path);
+                        } else {
+                            self.toast(ToastKind::Error, "topic type not editable");
+                        }
+                    } else if let Some((dir, options, active)) = self.chooser_for_dir(&path) {
+                        self.begin_pick_option(dir, options, active);
                     }
+                }
+            }
+
+            KeyCode::Char('i') => {
+                if let Some((topic, true)) = self.cursor_path() {
+                    self.begin_value_view(topic);
                 }
             }
 
@@ -532,12 +569,34 @@ impl App {
                 if let Some(topic) =
                     self.with_watchlist_grouped(|g| g.get(c).map(|(t, _)| t.clone()))
                 {
-                    if self.is_writable(&topic) {
+                    if let Some((dir, options, active)) = self.chooser_for_path(&topic) {
+                        self.begin_pick_option(dir, options, active);
+                    } else if self.is_writable(&topic) {
                         self.begin_edit_topic(topic);
                     } else {
                         self.toast(ToastKind::Error, "topic type not editable");
                     }
                 }
+            }
+            KeyCode::Char('i') => {
+                if let Some(topic) =
+                    self.with_watchlist_grouped(|g| g.get(c).map(|(t, _)| t.clone()))
+                {
+                    self.begin_value_view(topic);
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(topic) =
+                    self.with_watchlist_grouped(|g| g.get(c).map(|(t, _)| t.clone()))
+                {
+                    self.reveal_in_tree(&topic);
+                }
+            }
+            KeyCode::Char('J') => {
+                self.move_watchlist_source(true);
+            }
+            KeyCode::Char('K') => {
+                self.move_watchlist_source(false);
             }
             KeyCode::Char('o') => {
                 // Overlay membership: merges field cards into ONE composite
@@ -621,10 +680,56 @@ impl App {
     }
 
     fn begin_edit_topic(&mut self, topic: String) {
+        let current_editable = self
+            .store
+            .topics
+            .get(&topic)
+            .and_then(|t| t.current.as_ref())
+            .map(|v| v.format_editable());
         self.mode = Mode::Edit;
         self.edit_topic = Some(topic);
-        self.edit_input.clear();
+        match &current_editable {
+            Some(s) => self.edit_input.set_selected(s.clone()),
+            None => self.edit_input.clear(),
+        }
+        self.edit_initial = current_editable;
         self.edit_error = None;
+    }
+
+    fn publish_value(&mut self, topic: String, value: NtValue) -> UiAction {
+        // Honesty: the client re-queues offline publishes for the next
+        // successful session, so claiming "published" while disconnected would
+        // be a lie the pit crew acts on. Warn that it is queued instead.
+        if self.connected {
+            // Local echo: the NT4 server never sends a client's own publish
+            // back to it (verified against ntcore), so without this the tree
+            // and inspector would keep showing the pre-edit value forever even
+            // though the write landed on the robot. Apply optimistically; the
+            // engine then verifies the write with a read-back
+            // (NtUpdate::PublishVerified).
+            let server_ts = self
+                .store
+                .topics
+                .get(&topic)
+                .and_then(|t| t.last_server_ts)
+                .unwrap_or(0);
+            self.store
+                .apply_value(&topic, value.clone(), server_ts, std::time::Instant::now());
+            self.toast(
+                ToastKind::Success,
+                format!("published {} = {}", topic, value.format()),
+            );
+        } else {
+            self.toast(
+                ToastKind::Warn,
+                format!(
+                    "queued {} = {} — offline, will send on reconnect",
+                    topic,
+                    value.format()
+                ),
+            );
+        }
+        UiAction::Client(ClientCommand::Publish { topic, value })
     }
 
     fn handle_edit(&mut self, key: KeyEvent) -> UiAction {
@@ -633,73 +738,196 @@ impl App {
                 self.mode = Mode::Normal;
                 self.edit_topic = None;
                 self.edit_input.clear();
+                self.edit_initial = None;
                 self.edit_error = None;
-            }
-            KeyCode::Backspace => {
-                self.edit_input.pop();
             }
             KeyCode::Enter => {
                 let Some(topic) = self.edit_topic.clone() else {
                     self.mode = Mode::Normal;
                     return UiAction::None;
                 };
+                if self.edit_input.select_all {
+                    self.mode = Mode::Normal;
+                    self.edit_topic = None;
+                    self.edit_input.clear();
+                    self.edit_initial = None;
+                    self.edit_error = None;
+                    return UiAction::None;
+                }
                 match parse_value(
-                    &self.edit_input,
+                    self.edit_input.as_str(),
                     self.store.topics.get(&topic).map(|t| t.data_type),
                 ) {
                     Ok(v) => {
                         self.mode = Mode::Normal;
                         self.edit_topic = None;
                         self.edit_input.clear();
+                        self.edit_initial = None;
                         self.edit_error = None;
-                        // Honesty: the client re-queues offline publishes for
-                        // the next successful session, so claiming
-                        // "published" while disconnected would be a lie the
-                        // pit crew acts on. Warn that it is queued instead.
-                        if self.connected {
-                            // Local echo: the NT4 server never sends a
-                            // client's own publish back to it (verified
-                            // against ntcore), so without this the tree and
-                            // inspector would keep showing the pre-edit
-                            // value forever even though the write landed on
-                            // the robot. Apply optimistically; the engine
-                            // then verifies the write with a read-back
-                            // (NtUpdate::PublishVerified).
-                            let server_ts = self
-                                .store
-                                .topics
-                                .get(&topic)
-                                .and_then(|t| t.last_server_ts)
-                                .unwrap_or(0);
-                            self.store.apply_value(
-                                &topic,
-                                v.clone(),
-                                server_ts,
-                                std::time::Instant::now(),
-                            );
-                            self.toast(
-                                ToastKind::Success,
-                                format!("published {} = {}", topic, v.format()),
-                            );
-                        } else {
-                            self.toast(
-                                ToastKind::Warn,
-                                format!(
-                                    "queued {} = {} — offline, will send on reconnect",
-                                    topic,
-                                    v.format()
-                                ),
-                            );
-                        }
-                        return UiAction::Client(ClientCommand::Publish { topic, value: v });
+                        return self.publish_value(topic, v);
                     }
                     Err(e) => {
                         self.edit_error = Some(e);
                     }
                 }
             }
-            KeyCode::Char(c) => {
-                self.edit_input.push(c);
+            _ => {
+                let before = self.edit_input.as_str().to_string();
+                if self.edit_input.handle_key(key) && self.edit_input.as_str() != before {
+                    self.edit_error = None;
+                }
+            }
+        }
+        UiAction::None
+    }
+
+    fn chooser_for_dir(&self, dir: &str) -> Option<(String, Vec<String>, Option<String>)> {
+        let dir_norm = dir.strip_prefix('/').unwrap_or(dir);
+        if dir_norm.is_empty() {
+            return None;
+        }
+        let (type_key, type_td) = lookup_store_topic(&self.store, &format!("{dir_norm}/.type"))?;
+        if !matches!(type_td.current.as_ref(), Some(NtValue::Str(s)) if s == "String Chooser") {
+            return None;
+        }
+        let (opts_key, opts_td) = lookup_store_topic(&self.store, &format!("{dir_norm}/options"))?;
+        let options = match opts_td.current.as_ref() {
+            Some(NtValue::StringArray(opts)) if !opts.is_empty() => opts.clone(),
+            _ => return None,
+        };
+        let active = ["selected", "active", "default"]
+            .into_iter()
+            .find_map(|leaf| {
+                let (_, td) = lookup_store_topic(&self.store, &format!("{dir_norm}/{leaf}"))?;
+                match td.current.as_ref() {
+                    Some(NtValue::Str(s)) => Some(s.clone()),
+                    _ => None,
+                }
+            });
+        let has_leading_slash = type_key.starts_with('/')
+            || opts_key.starts_with('/')
+            || lookup_store_topic(&self.store, &format!("{dir_norm}/selected"))
+                .is_some_and(|(k, _)| k.starts_with('/'));
+        let canonical_dir = if has_leading_slash {
+            format!("/{dir_norm}")
+        } else {
+            dir_norm.to_string()
+        };
+        Some((canonical_dir, options, active))
+    }
+
+    fn chooser_for_path(&self, path: &str) -> Option<(String, Vec<String>, Option<String>)> {
+        let norm = path.strip_prefix('/').unwrap_or(path);
+        if let Some((parent, leaf)) = norm.rsplit_once('/') {
+            if matches!(leaf, "selected" | "active" | "default" | "options") {
+                if let Some(found) = self.chooser_for_dir(parent) {
+                    return Some(found);
+                }
+            }
+        }
+        self.chooser_for_dir(norm)
+    }
+
+    fn begin_pick_option(&mut self, dir: String, options: Vec<String>, active: Option<String>) {
+        let cursor = active
+            .as_deref()
+            .and_then(|a| options.iter().position(|o| o == a))
+            .unwrap_or(0);
+        self.mode = Mode::PickOption;
+        self.chooser_dir = Some(dir);
+        self.chooser_options = options;
+        self.chooser_active = active;
+        self.chooser_cursor = cursor;
+    }
+
+    fn clear_pick_option(&mut self) {
+        self.chooser_dir = None;
+        self.chooser_options.clear();
+        self.chooser_active = None;
+        self.chooser_cursor = 0;
+    }
+
+    fn handle_pick_option(&mut self, key: KeyEvent) -> UiAction {
+        let len = self.chooser_options.len();
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.clear_pick_option();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.chooser_cursor = (self.chooser_cursor + 1).min(len.saturating_sub(1));
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.chooser_cursor = self.chooser_cursor.saturating_sub(1);
+            }
+            KeyCode::Char('g') => {
+                self.chooser_cursor = 0;
+            }
+            KeyCode::Char('G') => {
+                self.chooser_cursor = len.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                let dir = self.chooser_dir.clone();
+                let opt = self.chooser_options.get(self.chooser_cursor).cloned();
+                self.mode = Mode::Normal;
+                self.clear_pick_option();
+                if let (Some(dir), Some(opt)) = (dir, opt) {
+                    let topic = lookup_store_topic(&self.store, &format!("{dir}/selected"))
+                        .map(|(k, _)| k.clone())
+                        .unwrap_or_else(|| format!("{dir}/selected"));
+                    return self.publish_value(topic, NtValue::Str(opt));
+                }
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn begin_value_view(&mut self, topic: String) {
+        self.mode = Mode::ValueView;
+        self.value_view_topic = Some(topic);
+        self.value_view_scroll = 0;
+        self.value_view_max_scroll = None;
+    }
+
+    fn handle_value_view(&mut self, key: KeyEvent) -> UiAction {
+        match key.code {
+            KeyCode::Char('i') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.mode = Mode::Normal;
+                self.value_view_topic = None;
+                self.value_view_scroll = 0;
+                self.value_view_max_scroll = None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let next = self.value_view_scroll.saturating_add(1);
+                self.value_view_scroll = match self.value_view_max_scroll {
+                    Some(max) => next.min(max),
+                    None => next,
+                };
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.value_view_scroll = self.value_view_scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                let next = self.value_view_scroll.saturating_add(10);
+                self.value_view_scroll = match self.value_view_max_scroll {
+                    Some(max) => next.min(max),
+                    None => next,
+                };
+            }
+            KeyCode::PageUp => {
+                self.value_view_scroll = self.value_view_scroll.saturating_sub(10);
+            }
+            KeyCode::Char('g') => {
+                self.value_view_scroll = 0;
+            }
+            KeyCode::Char('G') => {
+                self.value_view_scroll = self.value_view_max_scroll.unwrap_or(usize::MAX);
+            }
+            KeyCode::Char('y') => {
+                if let Some(topic) = self.value_view_topic.clone() {
+                    self.copy_topic_value(&topic);
+                }
             }
             _ => {}
         }
@@ -720,9 +948,6 @@ impl App {
                 self.mode = Mode::Normal;
                 self.connect_input.clear();
             }
-            KeyCode::Backspace => {
-                self.connect_input.pop();
-            }
             // Arrows only: j/k are typed into the address, not movement
             // (hostnames contain those letters).
             KeyCode::Down => {
@@ -735,7 +960,7 @@ impl App {
             KeyCode::Enter => {
                 // Typed input wins; otherwise connect to the highlighted
                 // (most recently used first) saved target.
-                let input = self.connect_input.trim().to_string();
+                let input = self.connect_input.as_str().trim().to_string();
                 self.mode = Mode::Normal;
                 self.connect_input.clear();
                 if !input.is_empty() {
@@ -745,10 +970,9 @@ impl App {
                     return self.connect_to(t.ip.clone());
                 }
             }
-            KeyCode::Char(c) => {
-                self.connect_input.push(c);
+            _ => {
+                self.connect_input.handle_key(key);
             }
-            _ => {}
         }
         UiAction::None
     }
@@ -786,12 +1010,8 @@ impl App {
                 self.prompt_input.clear();
                 self.prompt_error = None;
             }
-            KeyCode::Backspace => {
-                self.prompt_input.pop();
-                self.prompt_error = None;
-            }
             KeyCode::Enter => {
-                let input = self.prompt_input.trim().to_string();
+                let input = self.prompt_input.as_str().trim().to_string();
                 match self.prompt_kind {
                     PromptKind::AddTarget => {
                         if input.is_empty() {
@@ -859,11 +1079,12 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char(c) => {
-                self.prompt_input.push(c);
-                self.prompt_error = None;
+            _ => {
+                let before = self.prompt_input.as_str().to_string();
+                if self.prompt_input.handle_key(key) && self.prompt_input.as_str() != before {
+                    self.prompt_error = None;
+                }
             }
-            _ => {}
         }
         UiAction::None
     }

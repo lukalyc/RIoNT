@@ -11,11 +11,14 @@ pub struct TreeRow {
     /// Full path (directory prefix or topic name).
     pub path: String,
     pub is_topic: bool,
+    /// Visible descendant topic count (`0` for topics).
+    pub child_count: usize,
 }
 
 struct Node<'a> {
     dirs: BTreeMap<&'a str, Node<'a>>,
     topics: Vec<&'a str>,
+    topic_count: usize,
 }
 
 impl<'a> Node<'a> {
@@ -23,6 +26,7 @@ impl<'a> Node<'a> {
         Node {
             dirs: BTreeMap::new(),
             topics: Vec::new(),
+            topic_count: 0,
         }
     }
 }
@@ -31,9 +35,11 @@ fn insert_topic<'a>(root: &mut Node<'a>, topic: &'a str) {
     // NT4 topic names are absolute ("/a/b/c"); strip the leading slash.
     let topic = topic.strip_prefix('/').unwrap_or(topic);
     let mut node = root;
+    node.topic_count += 1;
     let mut rest = topic;
     while let Some((dir, tail)) = rest.split_once('/') {
         node = node.dirs.entry(dir).or_insert_with(Node::new);
+        node.topic_count += 1;
         rest = tail;
     }
     node.topics.push(rest);
@@ -65,6 +71,7 @@ fn walk<'a>(
             label,
             path: path.clone(),
             is_topic: false,
+            child_count: child.topic_count,
         });
         if is_open {
             walk(child, &path, depth + 1, expanded, out);
@@ -85,15 +92,19 @@ fn walk<'a>(
             label: topic.to_string(),
             path,
             is_topic: true,
+            child_count: 0,
         });
     }
 }
 
 /// Flat row list for rendering. Borrows topic segments from `Store` while
 /// building the temporary trie (zero `Vec<&str>` or existing-dir allocations).
-pub fn build_tree(store: &Store, expanded: &HashSet<String>) -> Vec<TreeRow> {
+pub fn build_tree(store: &Store, expanded: &HashSet<String>, hide_internal: bool) -> Vec<TreeRow> {
     let mut root = Node::new();
     for name in store.topics.keys() {
+        if hide_internal && crate::app::is_internal_topic(name) {
+            continue;
+        }
         insert_topic(&mut root, name.as_str());
     }
     let mut rows = Vec::new();

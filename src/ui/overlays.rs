@@ -2,8 +2,10 @@
 
 use super::centered_rect;
 use super::hud::fmt_delta;
-use super::inspector::{ellipsize_left, ellipsize_right};
-use super::theme::{bold, dim, err, plain, rev};
+use super::inspector::{ellipsize_left, ellipsize_right, format_hex_dump};
+use super::sanitize::{sanitize_inline, sanitize_multiline};
+use super::theme::{bold, dim, err, muted, plain, rev};
+use crate::app::text_input::TextInput;
 use crate::app::{App, Focus};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -14,40 +16,240 @@ use ratatui::Frame;
 pub(super) fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     // Hints list only keys that work in the current state — the empty
     // canvas drops its dead card keys (h/j/k/l, x, e, spc) instead of
-    // advertising them.
+    // advertising them. Tokens carry priority ranks (lower = kept first)
+    // so narrow terminals drop low-priority hints cleanly without ever
+    // clipping mid-token.
     let active_watch = if app.focus == Focus::Watchlist {
         app.active_topic()
     } else {
         None
     };
-    let hints = match app.focus {
-        Focus::Tree => {
-            "j/k move  h fold  spc pin  / find  e edit  tab watchlist  g/G ends  1-9/p presets  u restore  : commands  c connect  q quit"
-        }
-        Focus::Watchlist if app.watchlist.is_empty() => {
-            "tab tree  1-9/p presets  u restore  / find  : commands  c connect  q quit"
-        }
-        Focus::Watchlist if active_watch.as_deref().is_some_and(|t| app.is_field_card(t)) => {
-            "h/j/k/l move  x remove  e edit  spc unpin  f field  v card  o overlay  tab tree  g/G ends  1-9/p presets  u restore  : commands  c connect  q quit"
+    let tokens: &[(u8, &str)] = match app.focus {
+        Focus::Tree => &[
+            (0, "j/k move"),
+            (0, "spc pin"),
+            (1, "i view"),
+            (1, "e edit"),
+            (2, "h fold"),
+            (2, "/ find"),
+            (2, "tab watchlist"),
+            (4, "g/G ends"),
+            (1, "1-9/p presets"),
+            (1, "u restore"),
+            (0, ": commands"),
+            (3, "c connect"),
+            (0, "q quit"),
+        ],
+        Focus::Watchlist if app.watchlist.is_empty() => &[
+            (0, "tab tree"),
+            (1, "1-9/p presets"),
+            (1, "u restore"),
+            (2, "/ find"),
+            (0, ": commands"),
+            (2, "c connect"),
+            (0, "q quit"),
+        ],
+        Focus::Watchlist
+            if active_watch
+                .as_deref()
+                .is_some_and(|t| app.is_field_card(t)) =>
+        {
+            &[
+                (0, "hjkl move"),
+                (0, "x/spc unpin"),
+                (2, "J/K order"),
+                (2, "r tree"),
+                (1, "i view"),
+                (2, "e edit"),
+                (2, "f field"),
+                (1, "v card"),
+                (3, "o overlay"),
+                (3, "tab tree"),
+                (4, "g/G ends"),
+                (1, "1-9/p presets"),
+                (1, "u restore"),
+                (0, ": commands"),
+                (3, "c connect"),
+                (0, "q quit"),
+            ]
         }
         Focus::Watchlist
             if active_watch
                 .as_deref()
                 .is_some_and(|t| app.can_toggle_field_card(t)) =>
         {
-            "h/j/k/l move  x remove  e edit  spc unpin  v field  tab tree  g/G ends  1-9/p presets  u restore  : commands  c connect  q quit"
+            &[
+                (0, "hjkl move"),
+                (0, "x/spc unpin"),
+                (2, "J/K order"),
+                (2, "r tree"),
+                (1, "i view"),
+                (2, "e edit"),
+                (1, "v field"),
+                (3, "tab tree"),
+                (4, "g/G ends"),
+                (1, "1-9/p presets"),
+                (1, "u restore"),
+                (0, ": commands"),
+                (3, "c connect"),
+                (0, "q quit"),
+            ]
         }
-        Focus::Watchlist => {
-            "h/j/k/l move  x remove  e edit  spc unpin  tab tree  g/G ends  1-9/p presets  u restore  : commands  c connect  q quit"
-        }
-        Focus::Presets => {
-            "j/k move  spc save  enter load  r rename  x clear  1-9 load  esc back"
-        }
+        Focus::Watchlist => &[
+            (0, "hjkl move"),
+            (0, "x/spc unpin"),
+            (2, "J/K order"),
+            (2, "r tree"),
+            (1, "i view"),
+            (2, "e edit"),
+            (2, "tab tree"),
+            (4, "g/G ends"),
+            (1, "1-9/p presets"),
+            (1, "u restore"),
+            (0, ": commands"),
+            (3, "c connect"),
+            (0, "q quit"),
+        ],
+        Focus::Presets => &[
+            (0, "j/k move"),
+            (0, "spc save"),
+            (0, "enter load"),
+            (1, "r rename"),
+            (1, "x clear"),
+            (2, "1-9 load"),
+            (0, "esc back"),
+        ],
     };
+    let hints = fit_status_tokens(tokens, area.width as usize);
     f.render_widget(
         Paragraph::new(Line::from(vec![dim(hints, &app.theme)])),
         area,
     );
+}
+
+fn fit_status_tokens(tokens: &[(u8, &str)], max_w: usize) -> String {
+    let mut order: Vec<usize> = (0..tokens.len()).collect();
+    order.sort_by_key(|&i| (tokens[i].0, i));
+    let mut chosen = vec![false; tokens.len()];
+    let mut used = 0usize;
+    let mut count = 0usize;
+    for i in order {
+        let tw = tokens[i].1.chars().count();
+        let add = if count == 0 { tw } else { 2 + tw };
+        if used + add <= max_w {
+            chosen[i] = true;
+            used += add;
+            count += 1;
+        }
+    }
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| chosen[*i])
+        .map(|(_, (_, s))| *s)
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// Render a [`TextInput`] with block-cursor highlighting (or full selection
+/// reversal when `input.select_all` is set). Overflow characters past
+/// `max_len` keep `overflow_style` so preset-name validation stays visible.
+fn text_input_spans(
+    input: &TextInput,
+    base_style: Style,
+    overflow_style: Option<Style>,
+    max_len: Option<usize>,
+) -> Vec<Span<'static>> {
+    let over_style = overflow_style.unwrap_or(base_style);
+    let mut spans = Vec::new();
+    if input.select_all {
+        if input.is_empty() {
+            spans.push(Span::styled(
+                " ",
+                base_style.add_modifier(Modifier::REVERSED),
+            ));
+        } else {
+            push_styled_by_limit(
+                &mut spans,
+                input.as_str(),
+                0,
+                max_len,
+                base_style,
+                over_style,
+                true,
+            );
+        }
+        return spans;
+    }
+
+    let (before, cur, after) = input.split_at_cursor();
+    let mut idx = push_styled_by_limit(
+        &mut spans, before, 0, max_len, base_style, over_style, false,
+    );
+    if let Some(ch) = cur {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        idx = push_styled_by_limit(&mut spans, s, idx, max_len, base_style, over_style, true);
+    } else {
+        spans.push(Span::styled(
+            " ",
+            base_style.add_modifier(Modifier::REVERSED),
+        ));
+    }
+    push_styled_by_limit(
+        &mut spans, after, idx, max_len, base_style, over_style, false,
+    );
+    spans
+}
+
+fn push_styled_by_limit(
+    out: &mut Vec<Span<'static>>,
+    text: &str,
+    start_idx: usize,
+    max_len: Option<usize>,
+    base_style: Style,
+    overflow_style: Style,
+    reversed: bool,
+) -> usize {
+    let clean = sanitize_inline(text);
+    let total = clean.chars().count();
+    if total == 0 {
+        return start_idx;
+    }
+    let style_ok = if reversed {
+        base_style.add_modifier(Modifier::REVERSED)
+    } else {
+        base_style
+    };
+    let style_over = if reversed {
+        overflow_style.add_modifier(Modifier::REVERSED)
+    } else {
+        overflow_style
+    };
+    if let Some(limit) = max_len {
+        if start_idx >= limit {
+            out.push(Span::styled(clean.into_owned(), style_over));
+        } else if start_idx + total <= limit {
+            out.push(Span::styled(clean.into_owned(), style_ok));
+        } else {
+            let take_ok = limit - start_idx;
+            let split_byte = clean
+                .char_indices()
+                .nth(take_ok)
+                .map(|(i, _)| i)
+                .unwrap_or(clean.len());
+            let (ok, over) = clean.split_at(split_byte);
+            if !ok.is_empty() {
+                out.push(Span::styled(ok.to_string(), style_ok));
+            }
+            if !over.is_empty() {
+                out.push(Span::styled(over.to_string(), style_over));
+            }
+        }
+    } else {
+        out.push(Span::styled(clean.into_owned(), style_ok));
+    }
+    start_idx + total
 }
 
 // ---------------------------------------------------------------------------
@@ -55,7 +257,7 @@ pub(super) fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 // ---------------------------------------------------------------------------
 
 pub(super) fn draw_search(f: &mut Frame, app: &mut App) {
-    let area = centered_rect(f.area(), 60, 14);
+    let area = centered_rect(f.area(), 66, 14);
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
@@ -72,7 +274,14 @@ pub(super) fn draw_search(f: &mut Frame, app: &mut App) {
             pinned_n
         )
     };
-    let mut lines: Vec<Line> = vec![Line::from(vec![plain("/"), bold(app.query.clone())])];
+    let mut query_spans = vec![plain("/")];
+    query_spans.extend(text_input_spans(
+        &app.query,
+        Style::default().add_modifier(Modifier::BOLD),
+        None,
+        None,
+    ));
+    let mut lines: Vec<Line> = vec![Line::from(query_spans)];
     // Never a silent blank box (the palette shows "no matching commands";
     // search owes the same courtesy).
     if app.search_matches.is_empty() {
@@ -93,6 +302,7 @@ pub(super) fn draw_search(f: &mut Frame, app: &mut App) {
         .enumerate()
     {
         let row = start + i;
+        let clean_name = sanitize_inline(name);
         let mark = if app.is_pinned(name) {
             Span::styled(
                 "* ",
@@ -102,9 +312,15 @@ pub(super) fn draw_search(f: &mut Frame, app: &mut App) {
             plain("  ")
         };
         if row == app.search_cursor {
-            lines.push(Line::from(vec![rev(format!(" {} ", name))]));
+            let mut mark_rev = mark;
+            mark_rev.style = mark_rev.style.add_modifier(Modifier::REVERSED);
+            lines.push(Line::from(vec![
+                rev(" "),
+                mark_rev,
+                rev(format!("{} ", clean_name)),
+            ]));
         } else {
-            lines.push(Line::from(vec![plain(" "), mark, plain(name.clone())]));
+            lines.push(Line::from(vec![plain(" "), mark, plain(clean_name)]));
         }
     }
     let block = Block::default().borders(Borders::ALL).title(title);
@@ -134,30 +350,71 @@ pub(super) fn draw_edit(f: &mut Frame, app: &mut App) {
     let th = &app.theme;
     f.render_widget(Clear, rect);
 
+    let inner_w = w.saturating_sub(2) as usize;
     let topic = app.edit_topic.clone().unwrap_or_default();
-    let mut lines = vec![Line::from(vec![
-        bold("Set "),
-        plain(topic.clone()),
-        plain(":  [ "),
-        bold(app.edit_input.clone()),
-        plain("_"),
-        plain(" ]"),
-        dim("   enter=publish  esc=cancel", th),
-    ])];
+    let clean_topic = sanitize_inline(&topic);
+    let input_spans = text_input_spans(
+        &app.edit_input,
+        Style::default().add_modifier(Modifier::BOLD),
+        None,
+        None,
+    );
+    let input_w: usize = input_spans.iter().map(|s| s.content.chars().count()).sum();
+    let hint = "enter=publish  esc=cancel";
+    let hint_with_gap = "   enter=publish  esc=cancel";
+    // "Set " (4) + ":  [ " (5) + " ]" (2) = 11 fixed chars around topic + input.
+    let fixed_w = 11 + input_w;
+    let hint_on_line1 =
+        fixed_w + clean_topic.chars().count() + hint_with_gap.chars().count() <= inner_w;
+    let topic_disp = if hint_on_line1 {
+        clean_topic.into_owned()
+    } else {
+        ellipsize_left(&clean_topic, inner_w.saturating_sub(fixed_w))
+    };
+
+    let mut line1 = vec![bold("Set "), plain(topic_disp), plain(":  [ ")];
+    line1.extend(input_spans);
+    line1.push(plain(" ]"));
+    if hint_on_line1 {
+        line1.push(dim(hint_with_gap, th));
+    }
+    let mut lines = vec![Line::from(line1)];
+
     if let Some(t) = app.store.topics.get(&topic) {
-        let cur = t
-            .current
-            .as_ref()
-            .map(|v| v.format())
-            .unwrap_or_else(|| "-".into());
-        lines.push(Line::from(dim(
-            format!("{} · current: {}", t.data_type.as_str(), cur),
+        let cur = sanitize_inline(
+            &t.current
+                .as_ref()
+                .map(|v| v.format_bounded(inner_w))
+                .unwrap_or(std::borrow::Cow::Borrowed("-")),
+        )
+        .into_owned();
+        let meta = format!("{} · current: {}", t.data_type.as_str(), cur);
+        if !hint_on_line1 && app.edit_error.is_some() {
+            let meta_budget = inner_w.saturating_sub(hint_with_gap.chars().count());
+            if inner_w <= hint.chars().count() {
+                lines.push(Line::from(dim(ellipsize_right(hint, inner_w), th)));
+            } else {
+                lines.push(Line::from(vec![
+                    dim(ellipsize_right(&meta, meta_budget), th),
+                    dim(hint_with_gap, th),
+                ]));
+            }
+        } else {
+            lines.push(Line::from(dim(ellipsize_right(&meta, inner_w), th)));
+        }
+    } else if !hint_on_line1 && app.edit_error.is_some() {
+        lines.push(Line::from(dim(ellipsize_right(hint, inner_w), th)));
+    }
+
+    if let Some(e) = &app.edit_error {
+        lines.push(Line::from(err(
+            ellipsize_right(&sanitize_inline(e), inner_w),
             th,
         )));
+    } else if !hint_on_line1 {
+        lines.push(Line::from(dim(ellipsize_right(hint, inner_w), th)));
     }
-    if let Some(e) = &app.edit_error {
-        lines.push(Line::from(err(e.clone(), th)));
-    }
+
     let block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(" set value ", Style::default().fg(th.amber)));
@@ -180,11 +437,14 @@ pub(super) fn draw_connect(f: &mut Frame, app: &mut App) {
     let th = &app.theme;
     f.render_widget(Clear, area);
 
-    let mut lines: Vec<Line> = vec![Line::from(vec![
-        dim("connect to: ", th),
-        bold(app.connect_input.clone()),
-        plain("_"),
-    ])];
+    let mut input_spans = vec![dim("connect to: ", th)];
+    input_spans.extend(text_input_spans(
+        &app.connect_input,
+        Style::default().add_modifier(Modifier::BOLD),
+        None,
+        None,
+    ));
+    let mut lines: Vec<Line> = vec![Line::from(input_spans)];
     for (i, t) in targets.iter().enumerate() {
         // No [n] index prefixes: digits are ordinary input (addresses
         // start with digits), so [n] would advertise a shortcut that
@@ -196,8 +456,8 @@ pub(super) fn draw_connect(f: &mut Frame, app: &mut App) {
         };
         lines.push(Line::from(vec![
             marker,
-            plain(format!("{:<14} ", t.name)),
-            dim(&t.ip, th),
+            plain(format!("{:<14} ", sanitize_inline(&t.name))),
+            dim(sanitize_inline(&t.ip).into_owned(), th),
         ]));
     }
     lines.push(Line::from(""));
@@ -219,22 +479,30 @@ pub(super) fn draw_connect(f: &mut Frame, app: &mut App) {
 pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
     match app.prompt_kind {
         crate::app::PromptKind::AddTarget => {
-            let area = centered_rect(f.area(), 60, 5);
+            let area = centered_rect(f.area(), 60, 6);
             app.layout.overlay_rect = Some(area);
             let th = &app.theme;
             f.render_widget(Clear, area);
-            let mut spans = vec![
-                dim("IP/Team (e.g. \"Practice 10.99.86.2\" or \"118\"): ", th),
-                plain("[ "),
-                bold(app.prompt_input.clone()),
-                plain("_"),
-                plain(" ]"),
-            ];
-            if let Some(e) = &app.prompt_error {
-                spans.push(err(format!("  {}", e), th));
-            }
+            let mut input_spans = vec![plain("[ ")];
+            input_spans.extend(text_input_spans(
+                &app.prompt_input,
+                Style::default().add_modifier(Modifier::BOLD),
+                None,
+                None,
+            ));
+            input_spans.push(plain(" ]"));
+            let err_line = if let Some(e) = &app.prompt_error {
+                Line::from(err(sanitize_inline(e).into_owned(), th))
+            } else {
+                Line::from("")
+            };
             let lines = vec![
-                Line::from(spans),
+                Line::from(dim(
+                    "IP/Team (e.g. \"Practice 10.99.86.2\" or \"118\"):",
+                    th,
+                )),
+                Line::from(input_spans),
+                err_line,
                 Line::from(dim("enter=save  esc=cancel", th)),
             ];
             let block = Block::default().borders(Borders::ALL).title(Span::styled(
@@ -270,7 +538,7 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
                 let prev = if existing.name.is_empty() {
                     "(unnamed)".to_string()
                 } else {
-                    existing.name.clone()
+                    sanitize_inline(&existing.name).into_owned()
                 };
                 lines.push(Line::from(Span::styled(
                     format!(
@@ -288,19 +556,15 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
                 )));
             }
 
-            let chars: Vec<char> = app.prompt_input.chars().collect();
-            let ok_part: String = chars.iter().take(max_len).collect();
-            let over_part: String = chars.iter().skip(max_len).collect();
-            let char_len = chars.len();
-
-            let mut input_spans = vec![dim("Name (optional): ", th), plain("[ "), bold(ok_part)];
-            if !over_part.is_empty() {
-                input_spans.push(Span::styled(
-                    over_part,
-                    Style::default().fg(th.err).add_modifier(Modifier::BOLD),
-                ));
-            }
-            input_spans.push(plain("_ ]"));
+            let char_len = app.prompt_input.as_str().chars().count();
+            let mut input_spans = vec![dim("Name (optional): ", th), plain("[ ")];
+            input_spans.extend(text_input_spans(
+                &app.prompt_input,
+                Style::default().add_modifier(Modifier::BOLD),
+                Some(Style::default().fg(th.err).add_modifier(Modifier::BOLD)),
+                Some(max_len),
+            ));
+            input_spans.push(plain(" ]"));
             let counter = format!(" {}/{}", char_len, max_len);
             if char_len > max_len {
                 input_spans.push(err(counter, th));
@@ -318,7 +582,7 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
                     th,
                 )));
             } else if let Some(e) = &app.prompt_error {
-                lines.push(Line::from(err(e.clone(), th)));
+                lines.push(Line::from(err(sanitize_inline(e).into_owned(), th)));
             } else {
                 lines.push(Line::from(""));
             }
@@ -352,7 +616,7 @@ pub(super) fn draw_confirm_clear_preset(f: &mut Frame, app: &mut App) {
             let label = if ps.name.is_empty() {
                 "(unnamed)".to_string()
             } else {
-                ps.name.clone()
+                sanitize_inline(&ps.name).into_owned()
             };
             format!(
                 "Clear slot {}: {} ({} topics)?",
@@ -395,17 +659,19 @@ pub(super) fn draw_pick_target(f: &mut Frame, app: &mut App) {
 
     let mut lines = vec![Line::from(dim("select a target to remove", th))];
     for (i, t) in targets.iter().enumerate() {
+        let name = sanitize_inline(&t.name).into_owned();
+        let ip = sanitize_inline(&t.ip).into_owned();
         if i == app.picker_cursor {
             lines.push(Line::from(vec![
                 bold("> "),
-                plain(&t.name),
-                dim(format!("  {}", t.ip), th),
+                plain(name),
+                dim(format!("  {}", ip), th),
             ]));
         } else {
             lines.push(Line::from(vec![
                 plain("  "),
-                dim(&t.name, th),
-                dim(format!("  {}", t.ip), th),
+                dim(name, th),
+                dim(format!("  {}", ip), th),
             ]));
         }
     }
@@ -438,7 +704,7 @@ pub(super) fn draw_pick_preset(f: &mut Frame, app: &mut App) {
         let label = if ps.name.is_empty() {
             "(unnamed)".to_string()
         } else {
-            ps.name.clone()
+            sanitize_inline(&ps.name).into_owned()
         };
         lines.push(Line::from(vec![
             marker,
@@ -459,6 +725,292 @@ pub(super) fn draw_pick_preset(f: &mut Frame, app: &mut App) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Scrollable picker modal for WPILib `SendableChooser` topics.
+pub(super) fn draw_pick_option(f: &mut Frame, app: &mut App) {
+    let root = f.area();
+    let dir = app.chooser_dir.as_deref().unwrap_or("");
+    let opts = &app.chooser_options;
+    let h = (opts.len().min(u16::MAX as usize) as u16)
+        .saturating_add(4)
+        .min(root.height.saturating_sub(2))
+        .max(6);
+    let area = centered_rect(root, 56, h);
+    app.layout.overlay_rect = Some(area);
+    let th = &app.theme;
+    f.render_widget(Clear, area);
+
+    let title_dir = ellipsize_left(
+        &sanitize_inline(dir),
+        area.width.saturating_sub(22) as usize,
+    );
+    let title = format!(" [SELECT OPTION — {}] ", title_dir);
+    let block = Block::default().borders(Borders::ALL).title(Span::styled(
+        title,
+        Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+    ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .split(inner);
+    let list_area = chunks[0];
+    let footer_area = chunks[1];
+
+    if list_area.height > 0 {
+        let visible = list_area.height as usize;
+        let inner_w = list_area.width as usize;
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if opts.is_empty() {
+            lines.push(Line::from(dim("(no options)", th)));
+        } else {
+            let cursor = app.chooser_cursor.min(opts.len().saturating_sub(1));
+            let start = if opts.len() <= visible {
+                0
+            } else {
+                cursor
+                    .saturating_sub(visible.saturating_sub(1))
+                    .min(opts.len().saturating_sub(visible))
+            };
+            for (i, opt) in opts.iter().enumerate().skip(start).take(visible) {
+                let is_active = app.chooser_active.as_deref() == Some(opt.as_str());
+                let marker = if is_active { "* " } else { "  " };
+                let suffix = if is_active { " (active)" } else { "" };
+                let opt_budget = inner_w.saturating_sub(4 + suffix.len());
+                let disp = ellipsize_right(&sanitize_inline(opt), opt_budget);
+                if i == cursor {
+                    let mut spans = vec![
+                        rev("> "),
+                        Span::styled(
+                            marker,
+                            if is_active {
+                                Style::default()
+                                    .fg(th.amber)
+                                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                            } else {
+                                Style::default().add_modifier(Modifier::REVERSED)
+                            },
+                        ),
+                        rev(disp),
+                    ];
+                    if is_active {
+                        spans.push(Span::styled(
+                            suffix,
+                            Style::default()
+                                .fg(th.muted)
+                                .add_modifier(Modifier::REVERSED),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
+                } else {
+                    let mut spans = vec![
+                        plain("  "),
+                        if is_active {
+                            Span::styled(
+                                marker,
+                                Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+                            )
+                        } else {
+                            plain(marker)
+                        },
+                        plain(disp),
+                    ];
+                    if is_active {
+                        spans.push(dim(suffix, th));
+                    }
+                    lines.push(Line::from(spans));
+                }
+            }
+        }
+        f.render_widget(Paragraph::new(lines), list_area);
+    }
+
+    if footer_area.height > 0 {
+        let footer = ellipsize_right(
+            "j/k move  [Enter] set  [Esc] cancel",
+            footer_area.width as usize,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(dim(footer, th))).alignment(Alignment::Left),
+            footer_area,
+        );
+    }
+}
+
+/// Full-value scrollable modal inspector (`i` key).
+pub(super) fn draw_value_view(f: &mut Frame, app: &mut App) {
+    const VALUE_VIEW_HEX_CAP: usize = 4096;
+
+    let Some(topic) = app.value_view_topic.clone() else {
+        return;
+    };
+    let root = f.area();
+    let w = (root.width.saturating_mul(80) / 100)
+        .clamp(50, 120)
+        .min(root.width);
+    let h = (root.height.saturating_mul(80) / 100)
+        .clamp(10, 40)
+        .min(root.height);
+    let area = centered_rect(root, w, h);
+    app.layout.overlay_rect = Some(area);
+    let th = &app.theme;
+    f.render_widget(Clear, area);
+
+    let title_topic = ellipsize_left(
+        &sanitize_inline(&topic),
+        area.width.saturating_sub(14) as usize,
+    );
+    let title = format!(" VALUE — {} ", title_topic);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.cyan).add_modifier(Modifier::BOLD))
+        .title(Span::styled(
+            title,
+            Style::default().fg(th.cyan).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .split(inner);
+    let body_area = chunks[0];
+    let footer_area = chunks[1];
+    let inner_w = body_area.width as usize;
+
+    let now = std::time::Instant::now();
+    let mut body_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(t) = app.store.topics.get(&topic) {
+        let hz = t
+            .hz_at(now)
+            .map(|h| format!("{:.1} Hz", h))
+            .unwrap_or_else(|| "--".into());
+        let age = t
+            .age_secs_at(now)
+            .map(fmt_delta)
+            .unwrap_or_else(|| "--".into());
+        body_lines.push(Line::from(vec![
+            dim("Type: ", th),
+            plain(t.data_type.as_str()),
+            dim("  Rate: ", th),
+            muted(hz, th),
+            dim(format!("  \u{394} {}", age), th),
+        ]));
+        body_lines.push(Line::from(""));
+
+        match &t.current {
+            None => body_lines.push(Line::from(dim("-", th))),
+            Some(riont_store::store::NtValue::Json(s)) => {
+                let pretty = pretty_print_json(s);
+                let clean = sanitize_multiline(&pretty);
+                for line in wrap_multiline(&clean, inner_w) {
+                    body_lines.push(Line::from(plain(line)));
+                }
+            }
+            Some(riont_store::store::NtValue::Raw(bytes))
+                if t.type_str
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("struct:")) =>
+            {
+                let type_str = t.type_str.as_deref().unwrap_or_default();
+                if t.allows_dynamic_registry_decode() {
+                    if let Some(fields) = riont_store::schema::decode_dynamic_struct(
+                        type_str,
+                        bytes,
+                        &app.store.schemas,
+                    )
+                    .filter(|fields| !fields.is_empty())
+                    {
+                        body_lines.push(Line::from(dim("Decoded fields:", th)));
+                        for (name, val) in fields {
+                            let line_text = if name == "\u{2026}" {
+                                format!("  \u{2026} {}", sanitize_multiline(&val))
+                            } else {
+                                format!(
+                                    "  {} = {}",
+                                    sanitize_multiline(&name),
+                                    sanitize_multiline(&val)
+                                )
+                            };
+                            for wrapped in wrap_multiline(&line_text, inner_w) {
+                                body_lines.push(Line::from(plain(wrapped)));
+                            }
+                        }
+                        body_lines.push(Line::from(""));
+                    }
+                }
+                body_lines.push(Line::from(dim(format!("Raw bytes ({}):", bytes.len()), th)));
+                let (rows, remaining) = format_hex_dump(bytes, VALUE_VIEW_HEX_CAP);
+                for row in rows {
+                    body_lines.push(Line::from(dim(row, th)));
+                }
+                if remaining > 0 {
+                    body_lines.push(Line::from(dim(format!("… +{} more bytes", remaining), th)));
+                }
+            }
+            Some(val) => {
+                let full = val.format_full();
+                let clean = sanitize_multiline(&full);
+                for line in wrap_multiline(&clean, inner_w) {
+                    body_lines.push(Line::from(plain(line)));
+                }
+            }
+        }
+    } else {
+        body_lines.push(Line::from(dim("(topic no longer present)", th)));
+    }
+
+    let max_scroll = body_lines.len().saturating_sub(body_area.height as usize);
+    app.value_view_max_scroll = Some(max_scroll);
+    app.value_view_scroll = app.value_view_scroll.min(max_scroll);
+    let scroll = app.value_view_scroll;
+
+    if body_area.height > 0 {
+        f.render_widget(
+            Paragraph::new(body_lines).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+            body_area,
+        );
+    }
+    if footer_area.height > 0 {
+        let footer = ellipsize_right(
+            "j/k scroll  y copy  i/Esc close",
+            footer_area.width as usize,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(dim(footer, th))).alignment(Alignment::Left),
+            footer_area,
+        );
+    }
+}
+
+fn pretty_print_json(s: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(s)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| s.to_string())
+}
+
+fn wrap_multiline(text: &str, max_w: usize) -> Vec<String> {
+    if max_w == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        if para.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut chars = para.chars().peekable();
+        while chars.peek().is_some() {
+            let chunk: String = chars.by_ref().take(max_w).collect();
+            out.push(chunk);
+        }
+    }
+    out
+}
+
 /// Read-only configuration summary (Settings: View Settings).
 pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
     let root = f.area();
@@ -468,7 +1020,8 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
     let body_lines: Vec<Line<'static>> = {
         let th = &app.theme;
         let cfg = &app.config;
-        let path_str = crate::config::Config::path().display().to_string();
+        let path_str =
+            sanitize_inline(&crate::config::Config::path().display().to_string()).into_owned();
 
         let (state_label, state_color) = if app.connected {
             ("CONNECTED", th.ok)
@@ -485,6 +1038,8 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
             ),
         ];
         if let Some((cat, detail, when)) = &app.last_link_diagnostic {
+            let cat = sanitize_inline(cat);
+            let detail = sanitize_inline(detail);
             let used = 8 + state_label.chars().count() + 2;
             let budget = inner_w.saturating_sub(used);
             if budget > 0 {
@@ -499,7 +1054,7 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
                     }
                 } else if detail.is_empty() {
                     let cat_budget = budget - suffix_w;
-                    format!("{}{}", ellipsize_right(cat, cat_budget), suffix)
+                    format!("{}{}", ellipsize_right(&cat, cat_budget), suffix)
                 } else {
                     let prefix = format!("{}: ", cat);
                     let prefix_w = prefix.chars().count();
@@ -510,13 +1065,13 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
                             format!(
                                 "{}{}{}",
                                 prefix,
-                                ellipsize_right(detail, detail_budget),
+                                ellipsize_right(&detail, detail_budget),
                                 suffix
                             )
                         }
                     } else {
                         let cat_budget = budget - suffix_w;
-                        format!("{}{}", ellipsize_right(cat, cat_budget), suffix)
+                        format!("{}{}", ellipsize_right(&cat, cat_budget), suffix)
                     }
                 };
                 link_spans.push(plain("  "));
@@ -526,7 +1081,7 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
 
         let (tree_w, tree_h) = app.clamped_tree_splits();
         let mouse_label = if cfg.ui.mouse { "on" } else { "off" };
-        let raw_theme = cfg.ui.theme.trim();
+        let raw_theme = sanitize_inline(cfg.ui.theme.trim());
         let theme_disp = if raw_theme.is_empty() || raw_theme.eq_ignore_ascii_case(th.name) {
             th.name.to_string()
         } else {
@@ -560,7 +1115,7 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
         let last_text = cfg
             .last_target
             .as_ref()
-            .map(|t| format!("  last: {}", t))
+            .map(|t| format!("  last: {}", sanitize_inline(t)))
             .unwrap_or_default();
         let last_budget = inner_w.saturating_sub(targets_hdr.chars().count());
         lines.push(Line::from(vec![
@@ -568,13 +1123,15 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
             dim(ellipsize_right(&last_text, last_budget), th),
         ]));
         for t in &cfg.saved_targets {
+            let clean_name = sanitize_inline(&t.name);
+            let clean_ip = sanitize_inline(&t.ip);
             let name_budget = inner_w.saturating_sub(4);
-            let name_disp = ellipsize_right(&t.name, name_budget);
+            let name_disp = ellipsize_right(&clean_name, name_budget);
             let ip_budget = inner_w.saturating_sub(2 + name_disp.chars().count());
             let mut spans = vec![plain("  "), plain(name_disp)];
             if ip_budget > 2 {
                 spans.push(dim(
-                    format!("  {}", ellipsize_right(&t.ip, ip_budget - 2)),
+                    format!("  {}", ellipsize_right(&clean_ip, ip_budget - 2)),
                     th,
                 ));
             }
@@ -588,7 +1145,7 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
                 if ps.name.is_empty() {
                     format!("[{}]", idx + 1)
                 } else {
-                    format!("[{}:{}]", idx + 1, ps.name)
+                    format!("[{}:{}]", idx + 1, sanitize_inline(&ps.name))
                 }
             })
             .collect::<Vec<_>>()
@@ -604,7 +1161,8 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
 
         let sys_detail = format!(
             "  ssh_user={}  restart_cmd={}",
-            cfg.system.ssh_user, cfg.system.restart_cmd
+            sanitize_inline(&cfg.system.ssh_user),
+            sanitize_inline(&cfg.system.restart_cmd)
         );
         lines.push(Line::from(vec![
             bold("system"),
@@ -669,10 +1227,14 @@ pub(super) fn draw_palette(f: &mut Frame, app: &mut App) {
     let th = &app.theme;
     f.render_widget(Clear, area);
 
-    let mut lines: Vec<Line> = vec![Line::from(vec![
-        plain("> "),
-        bold(app.palette_query.clone()),
-    ])];
+    let mut query_spans = vec![plain("> ")];
+    query_spans.extend(text_input_spans(
+        &app.palette_query,
+        Style::default().add_modifier(Modifier::BOLD),
+        None,
+        None,
+    ));
+    let mut lines: Vec<Line> = vec![Line::from(query_spans)];
     let visible = (area.height as usize).saturating_sub(3);
     let start = app
         .palette_cursor

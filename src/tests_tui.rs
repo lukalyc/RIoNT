@@ -1678,7 +1678,7 @@ fn watchlist_group_overflow_repeats_the_header() {
     // 5 four-row cards at this height: 2 per column under the header ->
     // three columns, each topped by the group's header.
     assert_eq!(
-        text.matches("BigFolder (5)").count(),
+        text.matches("─ BigFolder (5)").count(),
         3,
         "header repeats on EVERY overflow column: {text}"
     );
@@ -3537,4 +3537,681 @@ fn mouse_edge_cases_opt_out_zero_size_deep_indent_modal_wheels_and_dismiss() {
     t.app.handle_mouse(left_click(0, 0));
     assert_eq!(t.app.mode, Mode::Normal);
     assert_eq!(t.app.focus, Focus::Watchlist);
+}
+
+// ---------------------------------------------------------------------------
+// PR #5: editing, chooser, value view, sanitization, tree/watchlist ergonomics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn palette_harness_queries_rank_exact_commands_first() {
+    use crate::app::{Command, COMMANDS};
+
+    assert_eq!(COMMANDS[0].0, Command::SettingsOpen);
+    assert_eq!(COMMANDS[1].0, Command::SettingsView);
+    assert_eq!(COMMANDS[16].0, Command::CopyTopicValue);
+    assert_eq!(COMMANDS[17].0, Command::TreeCollapseAll);
+    assert_eq!(COMMANDS[18].0, Command::TreeExpandAll);
+    assert_eq!(COMMANDS[19].0, Command::TreeToggleInternal);
+
+    let cases = [
+        ("clear", Command::WatchlistClear),
+        ("recon", Command::ReconnectNt),
+        ("add", Command::SettingsAddTarget),
+        ("remove", Command::SettingsRemoveTarget),
+        ("save", Command::WatchlistSavePreset),
+        ("restart", Command::RestartRobotCode),
+        ("togglepose", Command::FieldTogglePoseView),
+    ];
+
+    for (query, expected) in cases {
+        let mut t = Tui::new();
+        t.key(KeyCode::Char(':'));
+        assert_eq!(t.app.mode, Mode::Palette);
+        t.type_str(query);
+        let top_idx = *t
+            .app
+            .palette_matches
+            .first()
+            .unwrap_or_else(|| panic!("no palette match for {query:?}"));
+        assert_eq!(
+            COMMANDS[top_idx].0, expected,
+            "query {query:?} ranked {} instead of {expected:?}",
+            COMMANDS[top_idx].1
+        );
+    }
+}
+
+#[test]
+fn text_input_editing_cursor_shortcuts_select_all_utf8_and_ctrl_c() {
+    use crate::app::text_input::TextInput;
+
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+
+    let mut ti = TextInput::new();
+    ti.set("ω°→".into());
+    assert_eq!(ti.as_str(), "ω°→");
+    ti.handle_key(key(KeyCode::Left));
+    ti.handle_key(key(KeyCode::Char('x')));
+    assert_eq!(ti.as_str(), "ω°x→");
+    ti.handle_key(ctrl('a'));
+    ti.handle_key(key(KeyCode::Delete));
+    assert_eq!(ti.as_str(), "°x→");
+    ti.handle_key(ctrl('e'));
+    ti.handle_key(key(KeyCode::Backspace));
+    assert_eq!(ti.as_str(), "°x");
+    ti.set("alpha beta gamma".into());
+    ti.handle_key(ctrl('w'));
+    assert_eq!(ti.as_str(), "alpha beta ");
+    ti.handle_key(ctrl('a'));
+    ti.handle_key(key(KeyCode::Right));
+    ti.handle_key(key(KeyCode::Right));
+    ti.handle_key(ctrl('k'));
+    assert_eq!(ti.as_str(), "al");
+    ti.handle_key(ctrl('u'));
+    assert!(ti.is_empty());
+
+    // Edit select_all: untouched Enter is a no-op; typing replaces.
+    let mut t = Tui::new();
+    t.connect();
+    t.feed_battery();
+    t.jump("kp");
+    t.key(KeyCode::Char('e'));
+    assert_eq!(t.app.mode, Mode::Edit);
+    assert!(t.app.edit_input.select_all);
+    assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+
+    t.key(KeyCode::Char('e'));
+    assert!(t.app.edit_input.select_all);
+    t.type_str("0.25");
+    assert!(!t.app.edit_input.select_all);
+    assert_eq!(t.app.edit_input.as_str(), "0.25");
+    t.app.handle_key(ctrl('c'));
+    assert_eq!(t.app.mode, Mode::Normal);
+
+    // Ctrl+C closes all modals without quitting.
+    t.key(KeyCode::Char('/'));
+    assert_eq!(t.app.mode, Mode::Search);
+    assert_eq!(t.app.handle_key(ctrl('c')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+
+    t.key(KeyCode::Char('c'));
+    assert_eq!(t.app.mode, Mode::Connect);
+    assert_eq!(t.app.handle_key(ctrl('c')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+
+    t.key(KeyCode::Char(':'));
+    assert_eq!(t.app.mode, Mode::Palette);
+    assert_eq!(t.app.handle_key(ctrl('c')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+
+    t.app.mode = Mode::Prompt;
+    assert_eq!(t.app.handle_key(ctrl('c')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+
+    t.app.mode = Mode::PickOption;
+    assert_eq!(t.app.handle_key(ctrl('c')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+
+    t.app.mode = Mode::ValueView;
+    assert_eq!(t.app.handle_key(ctrl('c')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+}
+
+#[test]
+fn edit_prefills_full_f64_precision_and_supports_bool_shorthand() {
+    use crate::app::parse_value;
+    use riont_store::store::NtType;
+
+    let mut t = Tui::new();
+    t.connect();
+    let precise = 0.123456789012345_f64;
+    t.feed(vec![("SmartDashboard/FineGain", NtValue::Double(precise))]);
+    t.jump("FineGain");
+    t.key(KeyCode::Char('e'));
+    assert_eq!(t.app.mode, Mode::Edit);
+    assert_eq!(t.app.edit_input.as_str(), precise.to_string());
+    assert!(t.app.edit_input.select_all);
+    // Untouched Enter must not republish.
+    assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+
+    // Boolean shorthand works with hint == Some(Boolean).
+    for truthy in ["t", "T", "1", "on", "ON", "yes", "Yes", "true"] {
+        assert_eq!(
+            parse_value(truthy, Some(NtType::Boolean)),
+            Ok(NtValue::Boolean(true)),
+            "{truthy}"
+        );
+    }
+    for falsy in ["f", "F", "0", "off", "OFF", "no", "No", "false"] {
+        assert_eq!(
+            parse_value(falsy, Some(NtType::Boolean)),
+            Ok(NtValue::Boolean(false)),
+            "{falsy}"
+        );
+    }
+    // Without Boolean hint, shorthand must NOT coerce to Boolean.
+    assert_eq!(parse_value("t", None), Ok(NtValue::Str("t".into())));
+    assert_eq!(parse_value("on", None), Ok(NtValue::Str("on".into())));
+    assert_eq!(parse_value("yes", None), Ok(NtValue::Str("yes".into())));
+    assert_eq!(parse_value("1", None), Ok(NtValue::Int(1)));
+    assert_eq!(parse_value("0", None), Ok(NtValue::Int(0)));
+}
+
+#[test]
+fn sendable_chooser_pick_option_modal_trigger_scroll_publish_and_cancel() {
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let mut t = Tui::with_size(90, 20);
+    t.connect();
+    let opts: Vec<String> = (0..25).map(|i| format!("AutoRoutine_{i:02}")).collect();
+    t.feed(vec![
+        (
+            "SmartDashboard/Auto Mode/.type",
+            NtValue::Str("String Chooser".into()),
+        ),
+        (
+            "SmartDashboard/Auto Mode/options",
+            NtValue::StringArray(opts.clone()),
+        ),
+        (
+            "SmartDashboard/Auto Mode/selected",
+            NtValue::Str("AutoRoutine_02".into()),
+        ),
+        (
+            "SmartDashboard/Auto Mode/active",
+            NtValue::Str("AutoRoutine_02".into()),
+        ),
+    ]);
+
+    // Jump to selected topic (no space: space toggles pin in Search).
+    t.jump("selected");
+    t.key(KeyCode::Char('e'));
+    assert_eq!(t.app.mode, Mode::PickOption);
+    assert_eq!(t.app.chooser_cursor, 2);
+    let text = t.text();
+    assert!(text.contains("SELECT OPTION"), "{text}");
+    assert!(text.contains("(active)"), "{text}");
+    assert!(
+        text.contains("j/k move  [Enter] set  [Esc] cancel"),
+        "{text}"
+    );
+
+    // Scrolling with G brings the last option on screen with footer pinned.
+    t.key(KeyCode::Char('G'));
+    assert_eq!(t.app.chooser_cursor, 24);
+    let scrolled = t.text();
+    assert!(scrolled.contains("AutoRoutine_24"), "{scrolled}");
+    assert!(
+        scrolled.contains("j/k move  [Enter] set  [Esc] cancel"),
+        "{scrolled}"
+    );
+
+    // Enter publishes to <dir>/selected.
+    let action = t.key(KeyCode::Enter);
+    match action {
+        UiAction::Client(ClientCommand::Publish { topic, value }) => {
+            assert_eq!(topic, "SmartDashboard/Auto Mode/selected");
+            assert_eq!(value, NtValue::Str("AutoRoutine_24".into()));
+        }
+        other => panic!("expected Publish, got {other:?}"),
+    }
+    assert_eq!(t.app.mode, Mode::Normal);
+
+    // Folder row: Enter folds/expands (does NOT open picker), `e` opens picker.
+    let dir_idx = t
+        .app
+        .with_tree_rows(|rows| {
+            rows.iter()
+                .position(|r| !r.is_topic && r.path == "SmartDashboard/Auto Mode")
+        })
+        .expect("chooser folder row");
+    t.app.tree_cursor = dir_idx;
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.mode, Mode::Normal);
+    t.key(KeyCode::Char('e'));
+    assert_eq!(t.app.mode, Mode::PickOption);
+
+    // Esc cancels without publishing; Ctrl+C cancels without quitting.
+    assert_eq!(t.key(KeyCode::Esc), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    t.key(KeyCode::Char('e'));
+    assert_eq!(t.app.mode, Mode::PickOption);
+    assert_eq!(t.app.handle_key(ctrl('c')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+}
+
+#[test]
+fn value_view_json_struct_hex_scroll_clamp_and_close() {
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let mut t = Tui::with_size(90, 20);
+    t.connect();
+
+    // JSON pretty print with 2-space indentation.
+    let raw_json = r#"{"alpha":1,"nested":{"b":true,"c":[1,2,3,4,5,6,7,8]}}"#;
+    t.feed(vec![(
+        "SmartDashboard/Config",
+        NtValue::Json(raw_json.into()),
+    )]);
+    t.jump("Config");
+    t.key(KeyCode::Char('i'));
+    assert_eq!(t.app.mode, Mode::ValueView);
+    let json_text = t.text();
+    assert!(json_text.contains("VALUE — "), "{json_text}");
+    assert!(json_text.contains("  \"alpha\": 1"), "{json_text}");
+    assert!(
+        json_text.contains("j/k scroll  y copy  i/Esc close"),
+        "{json_text}"
+    );
+    // G clamps on render and k steps back by 1.
+    t.key(KeyCode::Char('G'));
+    let _ = t.render();
+    let max_scroll = t.app.value_view_max_scroll.expect("value_view_max_scroll");
+    assert!(max_scroll > 0);
+    assert_eq!(t.app.value_view_scroll, max_scroll);
+    t.key(KeyCode::Char('k'));
+    assert_eq!(t.app.value_view_scroll, max_scroll - 1);
+    // Close via i, Esc, q, Ctrl+C without quitting.
+    assert_eq!(t.key(KeyCode::Char('i')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    t.key(KeyCode::Char('i'));
+    assert_eq!(t.key(KeyCode::Esc), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    t.key(KeyCode::Char('i'));
+    assert_eq!(t.key(KeyCode::Char('q')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    t.key(KeyCode::Char('i'));
+    assert_eq!(t.app.handle_key(ctrl('c')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+
+    // struct:* Raw > 64 bytes shows dynamic decoded fields AND full hex past 0x40.
+    let mut bytes = Vec::with_capacity(80);
+    bytes.extend_from_slice(&1.25_f64.to_le_bytes());
+    bytes.extend_from_slice(&[0xAB; 72]);
+    t.app.store.schemas.insert(
+        "struct:TestBlob".into(),
+        riont_store::schema::parse_wpilib_schema("double val").expect("valid schema"),
+    );
+    let td = t.app.store.ensure("Test/Blob");
+    td.type_str = Some("struct:TestBlob".into());
+    t.feed_owned(vec![("Test/Blob".into(), NtValue::Raw(bytes))]);
+    t.jump("Test/Blob");
+    t.key(KeyCode::Char('i'));
+    let top_text = t.text();
+    assert!(top_text.contains("Raw bytes (80):"), "{top_text}");
+    t.key(KeyCode::Char('G'));
+    let bot_text = t.text();
+    assert!(
+        bot_text.contains("0048 ab ab ab ab ab ab ab ab"),
+        "{bot_text}"
+    );
+}
+
+#[test]
+fn internal_topic_filter_collapse_expand_all_and_copy_value() {
+    let mut t = Tui::new();
+    t.connect();
+    t.feed(vec![
+        ("/.schema/struct:Demo", NtValue::Raw(vec![1, 2, 3])),
+        (
+            "SmartDashboard/Auto Mode/.type",
+            NtValue::Str("String Chooser".into()),
+        ),
+        ("SmartDashboard/Speed", NtValue::Double(2.5)),
+    ]);
+
+    assert!(!t.app.hide_internal_topics);
+    assert!(t.app.store.topics.contains_key("/.schema/struct:Demo"));
+    assert!(t
+        .app
+        .store
+        .topics
+        .contains_key("SmartDashboard/Auto Mode/.type"));
+
+    // Toggle internal topics hidden.
+    t.key(KeyCode::Char(':'));
+    t.type_str("internal");
+    t.key(KeyCode::Enter);
+    assert!(t.app.hide_internal_topics);
+
+    // Expand all -> internal topics remain hidden in tree.
+    t.key(KeyCode::Char(':'));
+    t.type_str("expand all");
+    t.key(KeyCode::Enter);
+    let expanded = t.text();
+    assert!(expanded.contains("Speed"), "{expanded}");
+    assert!(!expanded.contains(".schema"), "{expanded}");
+    assert!(!expanded.contains(".type"), "{expanded}");
+
+    // Hidden from search and glob expansion too.
+    t.key(KeyCode::Char('/'));
+    t.type_str(".schema");
+    assert!(t.app.search_matches.is_empty());
+    t.key(KeyCode::Esc);
+    t.app.watchlist = vec![MatrixSource::Glob("SmartDashboard".into())];
+    t.app.bump_watchlist_gen();
+    t.app.with_watchlist_grouped(|g| {
+        assert!(!g.iter().any(|(name, _)| name.ends_with("/.type")));
+    });
+
+    // Toggle internal topics visible again.
+    t.key(KeyCode::Char(':'));
+    t.type_str("internal");
+    t.key(KeyCode::Enter);
+    assert!(!t.app.hide_internal_topics);
+    t.key(KeyCode::Char(':'));
+    t.type_str("expand all");
+    t.key(KeyCode::Enter);
+    let shown = t.text();
+    assert!(
+        shown.contains(".schema") || shown.contains(".type"),
+        "{shown}"
+    );
+
+    // Collapse all folds everything.
+    t.key(KeyCode::Char(':'));
+    t.type_str("collapse all");
+    t.key(KeyCode::Enter);
+    assert!(t.app.expanded.is_empty());
+    assert!(t
+        .app
+        .with_tree_rows(|rows| rows.iter().all(|r| !r.is_topic)));
+    let collapsed = t.text();
+    assert!(collapsed.contains("[+] SmartDashboard (2)"), "{collapsed}");
+    assert!(collapsed.contains("[+] .schema (1)"), "{collapsed}");
+
+    // CopyTopicValue via palette does not panic and emits a clear toast.
+    t.jump("Speed");
+    t.app.toasts.clear();
+    t.key(KeyCode::Char(':'));
+    t.type_str("copy value");
+    t.key(KeyCode::Enter);
+    let toasts = t.toast_text();
+    assert!(
+        toasts.contains("copied") || toasts.contains("clipboard"),
+        "{toasts}"
+    );
+}
+
+#[test]
+fn sanitize_inline_and_multiline_strip_escapes_and_borrow_clean_utf8() {
+    use crate::ui::sanitize::{sanitize_inline, sanitize_multiline};
+    use std::borrow::Cow;
+
+    assert!(matches!(
+        sanitize_inline("hello ° … ω →"),
+        Cow::Borrowed("hello ° … ω →")
+    ));
+    assert!(matches!(
+        sanitize_multiline("line1\nline2 °"),
+        Cow::Borrowed("line1\nline2 °")
+    ));
+
+    let dirty =
+        "a\x1b[31mRED\x1b[0m\u{009B}2Jb\x1b]0;title\x07c\x1b]52;c;abc\x1b\\d\r\n\te\u{0085}f";
+    assert_eq!(sanitize_inline(dirty), "aREDbcd   ef");
+    assert_eq!(sanitize_multiline(dirty), "aREDbcd\nef");
+
+    // End-to-end render contains no ESC bytes.
+    let mut t = Tui::new();
+    t.connect();
+    t.feed(vec![(
+        "SmartDashboard/\x1b[31mBadName\x1b[0m",
+        NtValue::Str("\x1b]0;pwn\x07EVIL\x1b[2J".into()),
+    )]);
+    t.jump("BadName");
+    let rendered = t.text();
+    assert!(rendered.contains("BadName"), "{rendered}");
+    assert!(rendered.contains("EVIL"), "{rendered}");
+    assert!(!rendered.contains('\x1b'), "{rendered:?}");
+}
+
+#[test]
+fn tree_shows_child_counts_and_glob_pin_star_before_bracket() {
+    let mut t = Tui::new();
+    t.connect();
+    t.feed_battery();
+
+    let initial = t.text();
+    assert!(initial.contains("[+] SmartDashboard (2)"), "{initial}");
+
+    // Pin SmartDashboard folder (row 0 in sorted tree).
+    t.key(KeyCode::Char(' '));
+    let lines = t.render();
+    let dir_line = lines
+        .iter()
+        .find(|l| l.contains("SmartDashboard"))
+        .expect("SmartDashboard dir line");
+    assert!(
+        dir_line.contains("> * [+] SmartDashboard (2)"),
+        "{dir_line}"
+    );
+
+    // Search keeps `* ` on the selected pinned row too (no space: space toggles pin).
+    t.key(KeyCode::Char('/'));
+    t.type_str("Battery");
+    let search_lines = t.render();
+    let ov = t.app.layout.overlay_rect.expect("search overlay");
+    let sel_line = search_lines[ov.y as usize..(ov.y + ov.height) as usize]
+        .iter()
+        .find(|l| l.contains("Battery Voltage"))
+        .expect("search match line");
+    assert!(
+        sel_line.contains("* SmartDashboard/Battery Voltage"),
+        "{sel_line}"
+    );
+}
+
+#[test]
+fn watchlist_jk_reorder_skips_empty_globs_and_collapsed_overlays_and_r_reveals() {
+    let mut t = Tui::new();
+    t.connect();
+    t.feed(vec![
+        ("Drive/A", NtValue::Double(1.0)),
+        ("Drive/B", NtValue::Double(2.0)),
+    ]);
+    feed_pose2d(&mut t, "Drive/Pose1", 1.0, 2.0, 0.0);
+    feed_pose2d(&mut t, "Drive/Pose2", 3.0, 4.0, 0.0);
+    t.app.watchlist = vec![
+        MatrixSource::Topic("Drive/A".into()),
+        MatrixSource::Glob("Empty/*".into()),
+        MatrixSource::Topic("Drive/Pose1".into()),
+        MatrixSource::Topic("Drive/Pose2".into()),
+        MatrixSource::Topic("Drive/B".into()),
+    ];
+    t.app.config.field.overlay_topics = vec!["Drive/Pose1".into(), "Drive/Pose2".into()];
+    t.app.bump_watchlist_gen();
+    t.app.focus = Focus::Watchlist;
+    t.app.watchlist_cursor = 0;
+
+    // J moves Drive/A past the empty glob and the collapsed overlay group head.
+    t.key(KeyCode::Char('J'));
+    assert_eq!(t.app.active_topic().as_deref(), Some("Drive/A"));
+    assert_eq!(
+        t.app.watchlist[0],
+        MatrixSource::Topic("Drive/Pose1".into())
+    );
+    assert_eq!(t.app.watchlist[1], MatrixSource::Glob("Empty/*".into()));
+    assert_eq!(t.app.watchlist[2], MatrixSource::Topic("Drive/A".into()));
+
+    // K moves Drive/A back before the overlay group (again skipping empty glob).
+    t.key(KeyCode::Char('K'));
+    assert_eq!(t.app.active_topic().as_deref(), Some("Drive/A"));
+    assert_eq!(t.app.watchlist[0], MatrixSource::Topic("Drive/A".into()));
+
+    // r reveals normal topic in tree.
+    t.key(KeyCode::Char('r'));
+    assert_eq!(t.app.focus, Focus::Tree);
+    assert_eq!(t.app.cursor_path(), Some(("Drive/A".to_string(), true)));
+
+    // r on unannounced topic warns.
+    t.app.watchlist = vec![MatrixSource::Topic("Ghost/Missing".into())];
+    t.app.bump_watchlist_gen();
+    t.app.focus = Focus::Watchlist;
+    t.app.watchlist_cursor = 0;
+    t.key(KeyCode::Char('r'));
+    assert!(t.toast_text().contains("no longer announced"));
+
+    // r on hidden internal topic warns.
+    t.app.hide_internal_topics = true;
+    t.feed(vec![("/.schema/struct:X", NtValue::Raw(vec![0]))]);
+    t.app.watchlist = vec![MatrixSource::Topic("/.schema/struct:X".into())];
+    t.app.bump_watchlist_gen();
+    t.app.focus = Focus::Watchlist;
+    t.app.watchlist_cursor = 0;
+    t.key(KeyCode::Char('r'));
+    assert!(t.toast_text().contains("hidden"));
+}
+
+#[test]
+fn responsive_status_bar_80_120_160_no_mid_token_cut() {
+    let known: std::collections::HashSet<&str> = [
+        "j/k move",
+        "spc pin",
+        "i view",
+        "e edit",
+        "h fold",
+        "/ find",
+        "tab watchlist",
+        "g/G ends",
+        "1-9/p presets",
+        "u restore",
+        ": commands",
+        "c connect",
+        "q quit",
+        "tab tree",
+        "hjkl move",
+        "x/spc unpin",
+        "J/K order",
+        "r tree",
+        "f field",
+        "v card",
+        "v field",
+        "o overlay",
+        "spc save",
+        "enter load",
+        "r rename",
+        "x clear",
+        "1-9 load",
+        "esc back",
+    ]
+    .into_iter()
+    .collect();
+
+    for width in [80u16, 120, 160] {
+        let mut t = Tui::with_size(width, 24);
+        t.connect();
+        t.feed_battery();
+        feed_pose2d(&mut t, "Drive/Pose", 1.0, 2.0, 0.0);
+        t.app.watchlist = vec![MatrixSource::Topic("Drive/Pose".into())];
+
+        // Tree focus
+        t.app.focus = Focus::Tree;
+        let tree_status = t.render().pop().expect("tree status");
+        assert!(
+            tree_status.chars().count() <= width as usize,
+            "{tree_status}"
+        );
+        for tok in tree_status.split("  ") {
+            assert!(
+                known.contains(tok),
+                "width={width} partial token {tok:?} in {tree_status:?}"
+            );
+        }
+        if width == 80 {
+            assert!(tree_status.contains("j/k move"), "{tree_status}");
+            assert!(tree_status.contains("spc pin"), "{tree_status}");
+            assert!(tree_status.contains(": commands"), "{tree_status}");
+            assert!(tree_status.contains("q quit"), "{tree_status}");
+        } else {
+            assert!(tree_status.contains("u restore"), "{tree_status}");
+            assert!(tree_status.contains("1-9/p presets"), "{tree_status}");
+            assert!(tree_status.contains("i view"), "{tree_status}");
+        }
+
+        // Watchlist focus on field card
+        t.app.focus = Focus::Watchlist;
+        t.app.watchlist_cursor = 0;
+        let field_status = t.render().pop().expect("field status");
+        assert!(
+            field_status.chars().count() <= width as usize,
+            "{field_status}"
+        );
+        for tok in field_status.split("  ") {
+            assert!(
+                known.contains(tok),
+                "width={width} partial token {tok:?} in {field_status:?}"
+            );
+        }
+        if width >= 120 {
+            assert!(field_status.contains("u restore"), "{field_status}");
+            assert!(field_status.contains("1-9/p presets"), "{field_status}");
+            assert!(field_status.contains("v card"), "{field_status}");
+            assert!(field_status.contains("i view"), "{field_status}");
+        }
+
+        // Watchlist focus with field card toggled off (shows v field)
+        t.app
+            .config
+            .field
+            .disable_pose_topics
+            .push("Drive/Pose".into());
+        let card_status = t.render().pop().expect("pose card status");
+        assert!(
+            card_status.chars().count() <= width as usize,
+            "{card_status}"
+        );
+        for tok in card_status.split("  ") {
+            assert!(
+                known.contains(tok),
+                "width={width} partial token {tok:?} in {card_status:?}"
+            );
+        }
+        if width >= 120 {
+            assert!(card_status.contains("v field"), "{card_status}");
+        }
+    }
+}
+
+#[test]
+fn edit_long_topic_keeps_input_and_hints_visible_and_add_target_layout() {
+    let mut t = Tui::with_size(90, 24);
+    t.connect();
+    let long_topic = format!("Subsystem/{}/Gain", "VeryLongSegmentName".repeat(4));
+    t.feed_owned(vec![(long_topic.clone(), NtValue::Double(1.5))]);
+    t.jump(&long_topic);
+    t.key(KeyCode::Char('e'));
+    assert_eq!(t.app.mode, Mode::Edit);
+    let edit_text = t.text();
+    assert!(edit_text.contains("[ 1.5 ]"), "{edit_text}");
+    assert!(
+        edit_text.contains("enter=publish  esc=cancel"),
+        "{edit_text}"
+    );
+
+    // AddTarget prompt height is 6 with separate prompt/input/error/footer rows.
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Char(':'));
+    t.type_str("add");
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.mode, Mode::Prompt);
+    t.key(KeyCode::Enter); // empty triggers validation error on line 3
+    t.type_str("Practice 10.99.86.2");
+    let prompt_lines = t.render();
+    let rect = t.app.layout.overlay_rect.expect("prompt rect");
+    assert_eq!(rect.height, 6);
+    let prompt_text = prompt_lines.join("\n");
+    assert!(
+        prompt_text.contains("IP/Team (e.g. \"Practice 10.99.86.2\" or \"118\"):"),
+        "{prompt_text}"
+    );
+    assert!(
+        prompt_text.contains("[ Practice 10.99.86.2"),
+        "{prompt_text}"
+    );
+    assert!(prompt_text.contains("empty"), "{prompt_text}");
+    assert!(
+        prompt_text.contains("enter=save  esc=cancel"),
+        "{prompt_text}"
+    );
 }

@@ -32,14 +32,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(topic) = self.search_matches.get(self.search_cursor).cloned() {
-                    self.expand_ancestors(&topic);
-                    self.mode = Mode::Normal;
-                    self.focus = Focus::Tree;
-                    if let Some(pos) = self.with_tree_rows(|rows| {
-                        rows.iter().position(|r| r.is_topic && r.path == topic)
-                    }) {
-                        self.tree_cursor = pos;
-                    }
+                    self.reveal_in_tree(&topic);
                 }
             }
             KeyCode::Down => {
@@ -49,15 +42,12 @@ impl App {
             KeyCode::Up => {
                 self.search_cursor = self.search_cursor.saturating_sub(1);
             }
-            KeyCode::Backspace => {
-                self.query.pop();
-                self.recompute_matches();
+            _ => {
+                let before = self.query.as_str().to_string();
+                if self.query.handle_key(key) && self.query.as_str() != before {
+                    self.recompute_matches();
+                }
             }
-            KeyCode::Char(c) => {
-                self.query.push(c);
-                self.recompute_matches();
-            }
-            _ => {}
         }
         UiAction::None
     }
@@ -88,31 +78,37 @@ impl App {
                     return self.exec_command(cmd);
                 }
             }
-            KeyCode::Backspace => {
-                self.palette_query.pop();
-                self.recompute_palette();
+            _ => {
+                let before = self.palette_query.as_str().to_string();
+                if self.palette_query.handle_key(key) && self.palette_query.as_str() != before {
+                    self.recompute_palette();
+                }
             }
-            KeyCode::Char(c) => {
-                self.palette_query.push(c);
-                self.recompute_palette();
-            }
-            _ => {}
         }
         UiAction::None
     }
 
     pub(super) fn recompute_matches(&mut self) {
         if self.query.is_empty() {
-            self.search_matches = self.store.sorted_names();
+            self.search_matches = self
+                .store
+                .topics
+                .keys()
+                .filter(|n| !self.hide_internal_topics || !is_internal_topic(n))
+                .cloned()
+                .collect();
+            self.search_cursor = 0;
             return;
         }
+        let q = self.query.as_str();
         let mut scored: Vec<(i64, &str)> = self
             .store
             .topics
             .keys()
+            .filter(|n| !self.hide_internal_topics || !is_internal_topic(n))
             .filter_map(|n| {
                 self.matcher
-                    .fuzzy_match(n.as_str(), &self.query)
+                    .fuzzy_match(n.as_str(), q)
                     .map(|s| (s, n.as_str()))
             })
             .collect();
@@ -126,14 +122,11 @@ impl App {
             self.palette_matches = (0..COMMANDS.len()).collect();
             return;
         }
+        let q = self.palette_query.as_str();
         let mut scored: Vec<(i64, usize)> = COMMANDS
             .iter()
             .enumerate()
-            .filter_map(|(i, (_, name))| {
-                self.matcher
-                    .fuzzy_match(name, &self.palette_query)
-                    .map(|s| (s, i))
-            })
+            .filter_map(|(i, (_, name))| self.matcher.fuzzy_match(name, q).map(|s| (s, i)))
             .collect();
         scored.sort_unstable_by_key(|(score, _)| std::cmp::Reverse(*score));
         self.palette_matches = scored.into_iter().map(|(_, i)| i).collect();

@@ -1,5 +1,6 @@
 //! Topic tree pane rendering.
 
+use super::sanitize::{sanitize_inline, sanitize_inline_cow};
 use super::theme::{bold, dim, ok, plain};
 use crate::app::{App, Focus};
 use ratatui::layout::Rect;
@@ -60,16 +61,17 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time
                 // applied per-span so tag/value/rate all invert with the row.
                 let mut spans: Vec<Span<'_>> = if row.is_topic {
                     let td = app.store.topics.get(&row.path);
-                    let val = td
-                        .and_then(|t| t.current.as_ref())
-                        .map(|v| v.format_bounded(inner.width as usize))
-                        .unwrap_or(std::borrow::Cow::Borrowed("-"));
+                    let val = sanitize_inline_cow(
+                        td.and_then(|t| t.current.as_ref())
+                            .map(|v| v.format_bounded(inner.width as usize))
+                            .unwrap_or(std::borrow::Cow::Borrowed("-")),
+                    );
                     let ty = td.map(|t| t.data_type.as_str()).unwrap_or("?");
                     let hz = td
                         .and_then(|t| t.hz_at(now))
                         .map(|h| format!("{:.0}Hz", h))
                         .unwrap_or_default();
-                    let leaf = row.path.rsplit('/').next().unwrap_or(&row.path);
+                    let leaf = sanitize_inline(row.path.rsplit('/').next().unwrap_or(&row.path));
                     // Green type tag = editable (e works); dim = read-only type.
                     let type_tag = if td.map(|t| t.data_type.is_writable()).unwrap_or(false) {
                         ok(format!(" [{}] ", ty), th)
@@ -98,7 +100,22 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time
                         dim(format!(" {}", hz), th),
                     ]
                 } else {
-                    vec![plain(indent), plain(row.label.as_str())]
+                    let star = if app.is_exact_glob_pinned(&row.path) {
+                        Span::styled(
+                            "* ",
+                            Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+                        )
+                    } else if app.is_glob_pinned(&row.path) {
+                        Span::styled("* ", Style::default().fg(th.muted))
+                    } else {
+                        plain("")
+                    };
+                    vec![
+                        plain(indent),
+                        star,
+                        plain(sanitize_inline(&row.label)),
+                        dim(format!(" ({})", row.child_count), th),
+                    ]
                 };
                 if selected {
                     // Cursor marker takes the place of the first indent spaces;

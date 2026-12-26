@@ -151,7 +151,7 @@ impl App {
         });
         self.mode = Mode::Prompt;
         self.prompt_kind = PromptKind::SavePreset { slot };
-        self.prompt_input = existing_name;
+        self.prompt_input.set(existing_name);
         self.prompt_error = None;
     }
 
@@ -162,7 +162,7 @@ impl App {
         {
             self.mode = Mode::Prompt;
             self.prompt_kind = PromptKind::RenamePreset { slot };
-            self.prompt_input = name;
+            self.prompt_input.set(name);
             self.prompt_error = None;
         } else {
             self.toast(

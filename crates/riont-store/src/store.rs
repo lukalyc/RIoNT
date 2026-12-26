@@ -208,10 +208,14 @@ impl NtValue {
             NtValue::Int(i) => i.to_string(),
             NtValue::Str(s) => s.clone(),
             NtValue::BooleanArray(v) => {
-                let mut out = String::with_capacity(v.len().min(64) + 2);
+                let shown = v.len().min(8);
+                let mut out = String::with_capacity(shown + 12);
                 out.push('[');
-                for b in v {
+                for b in v.iter().take(shown) {
                     out.push(if *b { 'T' } else { 'F' });
+                }
+                if v.len() > shown {
+                    let _ = write!(out, " \u{2026} (+{})", v.len() - shown);
                 }
                 out.push(']');
                 out
@@ -243,13 +247,17 @@ impl NtValue {
                 out
             }
             NtValue::StringArray(v) => {
-                let mut out = String::with_capacity(v.len() * 8 + 2);
+                let shown = v.len().min(8);
+                let mut out = String::with_capacity(shown * 8 + 12);
                 out.push('[');
-                for (i, s) in v.iter().enumerate() {
+                for (i, s) in v.iter().take(shown).enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
                     out.push_str(s);
+                }
+                if v.len() > shown {
+                    let _ = write!(out, " \u{2026} (+{})", v.len() - shown);
                 }
                 out.push(']');
                 out
@@ -331,6 +339,117 @@ impl NtValue {
             NtValue::Boolean(true) => Cow::Borrowed("true"),
             NtValue::Boolean(false) => Cow::Borrowed("false"),
             other => Cow::Owned(other.format()),
+        }
+    }
+
+    /// Uncapped, full-precision rendering for inspection and clipboard copy.
+    pub fn format_full(&self) -> String {
+        match self {
+            NtValue::Boolean(b) => {
+                if *b {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
+            NtValue::Double(f) => f.to_string(),
+            NtValue::Int(i) => i.to_string(),
+            NtValue::Str(s) | NtValue::Json(s) => s.clone(),
+            NtValue::BooleanArray(v) => {
+                let mut out = String::with_capacity(v.len() + 2);
+                out.push('[');
+                for b in v {
+                    out.push(if *b { 'T' } else { 'F' });
+                }
+                out.push(']');
+                out
+            }
+            NtValue::DoubleArray(v) => {
+                let mut out = String::with_capacity(v.len() * 12 + 2);
+                out.push('[');
+                for (i, f) in v.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let _ = write!(out, "{}", f);
+                }
+                out.push(']');
+                out
+            }
+            NtValue::IntArray(v) => {
+                let mut out = String::with_capacity(v.len() * 6 + 2);
+                out.push('[');
+                for (i, n) in v.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let _ = write!(out, "{}", n);
+                }
+                out.push(']');
+                out
+            }
+            NtValue::StringArray(v) => {
+                let mut out = String::with_capacity(v.len() * 8 + 2);
+                out.push('[');
+                for (i, s) in v.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(s);
+                }
+                out.push(']');
+                out
+            }
+            NtValue::Raw(b) => {
+                let mut out = String::with_capacity(b.len().saturating_mul(3));
+                for (i, byte) in b.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let _ = write!(out, "{:02x}", byte);
+                }
+                out
+            }
+            NtValue::Pose2dArray(poses) => {
+                let mut out = String::with_capacity(poses.len() * 24 + 2);
+                out.push('[');
+                for (i, (x, y, r)) in poses.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(
+                        out,
+                        "({:.2} m, {:.2} m, {:.1}\u{00b0})",
+                        x,
+                        y,
+                        r.to_degrees()
+                    );
+                }
+                out.push(']');
+                out
+            }
+            NtValue::SwerveModuleStates(_)
+            | NtValue::Pose2d { .. }
+            | NtValue::Pose3d { .. }
+            | NtValue::ChassisSpeeds { .. }
+            | NtValue::Twist2d { .. } => self.format(),
+        }
+    }
+
+    /// Full-precision representation suitable for pre-filling the edit input.
+    pub fn format_editable(&self) -> String {
+        match self {
+            NtValue::Boolean(b) => {
+                if *b {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
+            NtValue::Int(i) => i.to_string(),
+            NtValue::Double(f) => f.to_string(),
+            NtValue::Str(s) => s.clone(),
+            _ => self.format(),
         }
     }
 }
@@ -1658,5 +1777,57 @@ mod tests {
         assert!(!store.schemas.contains_key("Custom"));
         store.remove_topic("/.schema/struct:Pose2d");
         assert_eq!(store.schemas["Pose2d"], canonical_pose2d);
+    }
+
+    #[test]
+    fn array_format_caps_and_full_editable_helpers() {
+        let bools = NtValue::BooleanArray(vec![
+            true, false, true, false, true, false, true, false, true, true,
+        ]);
+        assert_eq!(bools.format(), "[TFTFTFTF \u{2026} (+2)]");
+        assert_eq!(bools.format_full(), "[TFTFTFTFTT]");
+
+        let bools_exact = NtValue::BooleanArray(vec![true; 8]);
+        assert_eq!(bools_exact.format(), "[TTTTTTTT]");
+
+        let strs = NtValue::StringArray((0..10).map(|i| format!("s{i}")).collect());
+        assert_eq!(
+            strs.format(),
+            "[s0, s1, s2, s3, s4, s5, s6, s7 \u{2026} (+2)]"
+        );
+        assert_eq!(
+            strs.format_full(),
+            "[s0, s1, s2, s3, s4, s5, s6, s7, s8, s9]"
+        );
+
+        let doubles = NtValue::DoubleArray((0..10).map(|i| i as f64 + 0.125).collect());
+        assert_eq!(
+            doubles.format_full(),
+            "[0.125 1.125 2.125 3.125 4.125 5.125 6.125 7.125 8.125 9.125]"
+        );
+
+        let ints = NtValue::IntArray((0..10).collect());
+        assert_eq!(ints.format_full(), "[0 1 2 3 4 5 6 7 8 9]");
+
+        assert_eq!(
+            NtValue::Raw(vec![0x00, 0x0a, 0xff]).format_full(),
+            "00 0a ff"
+        );
+        assert_eq!(NtValue::Raw(Vec::new()).format_full(), "");
+
+        let poses = NtValue::Pose2dArray(vec![(1.0, 2.0, 0.0), (3.0, 4.0, 0.0), (5.0, 6.0, 0.0)]);
+        assert_eq!(
+            poses.format_full(),
+            "[(1.00 m, 2.00 m, 0.0\u{00b0}), (3.00 m, 4.00 m, 0.0\u{00b0}), (5.00 m, 6.00 m, 0.0\u{00b0})]"
+        );
+
+        let d = NtValue::Double(1.23456789);
+        assert_eq!(d.format_full(), "1.23456789");
+        assert_eq!(d.format_editable(), "1.23456789");
+        assert_eq!(NtValue::Boolean(true).format_editable(), "true");
+        assert_eq!(NtValue::Boolean(false).format_editable(), "false");
+        assert_eq!(NtValue::Int(-42).format_editable(), "-42");
+        assert_eq!(NtValue::Str("auto".into()).format_editable(), "auto");
+        assert_eq!(bools_exact.format_editable(), bools_exact.format());
     }
 }

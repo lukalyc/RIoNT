@@ -24,6 +24,7 @@ mod field;
 mod hud;
 mod inspector;
 mod overlays;
+pub(crate) mod sanitize;
 pub(crate) mod theme;
 mod toasts;
 mod tree_view;
@@ -39,8 +40,9 @@ use field::draw_field_view;
 use hud::draw_hud;
 use inspector::draw_inspector;
 use overlays::{
-    draw_confirm_clear_preset, draw_connect, draw_edit, draw_palette, draw_pick_preset,
-    draw_pick_target, draw_prompt, draw_search, draw_settings_view, draw_status,
+    draw_confirm_clear_preset, draw_connect, draw_edit, draw_palette, draw_pick_option,
+    draw_pick_preset, draw_pick_target, draw_prompt, draw_search, draw_settings_view, draw_status,
+    draw_value_view,
 };
 use toasts::draw_toasts;
 use tree_view::draw_tree;
@@ -99,8 +101,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Prompt => draw_prompt(f, app),
         Mode::PickTarget => draw_pick_target(f, app),
         Mode::PickPreset => draw_pick_preset(f, app),
+        Mode::PickOption => draw_pick_option(f, app),
         Mode::ConfirmClearPreset => draw_confirm_clear_preset(f, app),
         Mode::SettingsView => draw_settings_view(f, app),
+        Mode::ValueView => draw_value_view(f, app),
         Mode::FieldView => draw_field_view(f, app),
         Mode::Normal => {}
     }
