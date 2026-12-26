@@ -32,6 +32,7 @@ enum TermEvent {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Resize,
+    InputClosed,
 }
 
 fn set_mouse_capture(enable: bool) -> std::io::Result<()> {
@@ -457,6 +458,7 @@ async fn async_main(
                 let mut next = Some(first_ev);
                 while let Some(ev) = next {
                     let action = match ev {
+                        TermEvent::InputClosed => break 'main Ok(()),
                         TermEvent::Resize => UiAction::None,
                         TermEvent::Mouse(m) => {
                             trace!("mouse: {:?} mode-before {:?}", m, app.mode);
@@ -646,6 +648,7 @@ fn spawn_term_reader(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
+        let mut input_err = false;
         while !stop_flag.load(Ordering::Acquire) {
             match event::poll(Duration::from_millis(50)) {
                 Ok(true) => {
@@ -678,12 +681,21 @@ fn spawn_term_reader(
                             }
                         }
                         Ok(_) => {}
-                        Err(_) => break,
+                        Err(_) => {
+                            input_err = true;
+                            break;
+                        }
                     }
                 }
                 Ok(false) => {}
-                Err(_) => break,
+                Err(_) => {
+                    input_err = true;
+                    break;
+                }
             }
+        }
+        if input_err && !stop_flag.load(Ordering::Acquire) {
+            let _ = key_tx.send(TermEvent::InputClosed);
         }
     });
     (stop, handle)

@@ -133,22 +133,23 @@ pub fn resolve_editor_from(
     None
 }
 
-/// Parse an editor command line into `(program, args)`.
-/// Existing file paths (including unquoted Windows paths with spaces) are
-/// returned intact as the program with no extra arguments. Otherwise tokens are
-/// split on whitespace respecting `"..."` and `'...'` quotes without stripping
-/// Windows `\` path separators. Returns `None` if empty, program is empty, or
-/// quotes are unmatched.
-pub fn parse_editor_command(raw: &str) -> Option<(String, Vec<String>)> {
+fn is_path_like_dir(p: &str) -> bool {
+    (p.contains('/') || p.contains('\\') || p == "." || p == "..")
+        && std::path::Path::new(p).is_dir()
+}
+
+pub(super) fn parse_editor_command_detailed(
+    raw: &str,
+) -> Result<(String, Vec<String>), &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return Err("invalid editor command (check quotes)");
     }
-    if std::path::Path::new(trimmed).is_dir() {
-        return None;
+    if is_path_like_dir(trimmed) {
+        return Err("editor path is a directory, not an executable");
     }
     if std::path::Path::new(trimmed).is_file() {
-        return Some((trimmed.to_string(), vec![]));
+        return Ok((trimmed.to_string(), vec![]));
     }
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -175,17 +176,30 @@ pub fn parse_editor_command(raw: &str) -> Option<(String, Vec<String>)> {
         }
     }
     if quote.is_some() {
-        return None;
+        return Err("invalid editor command (check quotes)");
     }
     if in_token {
         tokens.push(current);
     }
     let mut iter = tokens.into_iter();
-    let program = iter.next()?;
-    if program.trim().is_empty() || std::path::Path::new(&program).is_dir() {
-        return None;
+    let program = iter.next().ok_or("invalid editor command (check quotes)")?;
+    if program.trim().is_empty() {
+        return Err("invalid editor command (check quotes)");
     }
-    Some((program, iter.collect()))
+    if is_path_like_dir(&program) {
+        return Err("editor path is a directory, not an executable");
+    }
+    Ok((program, iter.collect()))
+}
+
+/// Parse an editor command line into `(program, args)`.
+/// Existing file paths (including unquoted Windows paths with spaces) are
+/// returned intact as the program with no extra arguments. Otherwise tokens are
+/// split on whitespace respecting `"..."` and `'...'` quotes without stripping
+/// Windows `\` path separators. Returns `None` if empty, program is empty, or
+/// quotes are unmatched.
+pub fn parse_editor_command(raw: &str) -> Option<(String, Vec<String>)> {
+    parse_editor_command_detailed(raw).ok()
 }
 
 #[cfg(test)]
@@ -342,8 +356,22 @@ mod tests {
             Some((r"C:\Tools\ed.exe".into(), vec!["--wait".into()]))
         );
 
+        use super::{is_path_like_dir, parse_editor_command_detailed};
+
         let sys_tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        assert!(!is_path_like_dir("code"));
+        assert!(is_path_like_dir("."));
+        assert!(is_path_like_dir(".."));
+        assert!(is_path_like_dir(&sys_tmp));
         assert_eq!(parse_editor_command(&sys_tmp), None);
+        assert_eq!(
+            parse_editor_command_detailed(&format!("\"{}\" --wait", sys_tmp)),
+            Err("editor path is a directory, not an executable")
+        );
+        assert_eq!(
+            parse_editor_command_detailed(r#"code "unclosed"#),
+            Err("invalid editor command (check quotes)")
+        );
 
         struct TempDir(std::path::PathBuf);
         impl Drop for TempDir {
@@ -356,7 +384,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir.0);
         let spaced_dir = dir.0.join("dir with spaces");
         std::fs::create_dir_all(&spaced_dir).expect("create spaced dir");
-        assert_eq!(parse_editor_command(&spaced_dir.to_string_lossy()), None);
+        let spaced_str = spaced_dir.to_string_lossy();
+        assert!(is_path_like_dir(&spaced_str));
+        if let Some(base) = spaced_dir.file_name().and_then(|n| n.to_str()) {
+            assert!(!is_path_like_dir(base));
+        }
+        assert_eq!(parse_editor_command(&spaced_str), None);
+        assert_eq!(
+            parse_editor_command_detailed(&format!("\"{}\" --wait", spaced_str)),
+            Err("editor path is a directory, not an executable")
+        );
         let file = spaced_dir.join("my editor.sh");
         std::fs::write(&file, "#!/bin/sh\n").expect("write dummy editor");
         let raw = file.to_string_lossy().into_owned();

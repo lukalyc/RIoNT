@@ -1107,21 +1107,7 @@ impl App {
                             self.mode = Mode::Normal;
                             self.prompt_input.clear();
                             self.prompt_error = None;
-                        } else if parse_editor_command(&input).is_none() {
-                            let unquoted = input
-                                .strip_prefix('"')
-                                .and_then(|s| s.strip_suffix('"'))
-                                .or_else(|| {
-                                    input.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
-                                })
-                                .unwrap_or(&input);
-                            let msg = if std::path::Path::new(&input).is_dir()
-                                || std::path::Path::new(unquoted).is_dir()
-                            {
-                                "editor path is a directory, not an executable"
-                            } else {
-                                "invalid editor command (check quotes)"
-                            };
+                        } else if let Err(msg) = helpers::parse_editor_command_detailed(&input) {
                             self.prompt_error = Some(msg.into());
                             return UiAction::None;
                         } else {
