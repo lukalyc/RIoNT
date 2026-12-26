@@ -63,7 +63,7 @@ Threading model: RIONT runs a 2-thread Tokio runtime plus a dedicated OS
 thread reading crossterm key/mouse/resize events into an unbounded channel.
 All socket IO lives in the `riont-nt4` client task and reaches the UI
 through unbounded MPSC channels (`NtUpdate` downstream, batched at 50 ms
-with overflow coalescing above 32 in-flight value batches; `ClientCommand`
+with overflow coalescing at 32 in-flight value batches; `ClientCommand`
 upstream). The event loop is dirty-driven: input and resize events redraw
 immediately, isolated network updates and toasts coalesce on a 16 ms frame
 interval (~60 fps), housekeeping runs every 200 ms (5 Hz) for toast

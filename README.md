@@ -97,10 +97,10 @@ Download the matching archive from [GitHub Releases](https://github.com/lukalyc/
 | `e` / `Enter` | edit value (bool/int/double/string) or open `SendableChooser` picker on chooser topics (`e` also works on chooser folders; `Enter` on folders still folds) | edit active card or open `SendableChooser` picker |
 | `Tab` | → watchlist | → tree |
 | `/` | fuzzy search; `Space` pins a match, `Enter` jumps to it | |
-| `c` / `Shift+C` | connection picker | |
+| `c` | connection picker | |
 | `:` / `Ctrl-P` | command palette | |
 | `1`-`9` | load workspace preset slot `1`–`9` | |
-| `p` | focus top-right preset bar (`j`/`k` move, `Space` save/overwrite, `Enter` load, `r` rename, `x` clear, `Esc` back) | |
+| `p` | focus top-right preset bar (`h`/`j`/`Left` and `l`/`k`/`Right` move, `Space` save/overwrite, `Enter` load or save if empty, `r` rename, `x` clear, `Esc` back) | |
 | `u` | restore previous watchlist (undo a preset load / clear) | same |
 | `Ctrl-L` | force full terminal clear/redraw (normal mode) | same |
 | `q` | quit | |
@@ -108,7 +108,7 @@ Download the matching archive from [GitHub Releases](https://github.com/lukalyc/
 
 Inline edits pre-fill the topic's full precision (pressing `Enter` untouched is a no-op) and accept boolean shorthands (`t`/`f`, `1`/`0`, `on`/`off`, `yes`/`no`). All modal text inputs support cursor editing (`Left`/`Right`/`Home`/`End`, `Delete`, `Ctrl-A`/`E`/`U`/`K`/`W`), and `Ctrl-C` cancels any modal without quitting. In the `i` full-value inspector, scroll with `j`/`k`, `PgUp`/`PgDn`, or `g`/`G`, press `y` to copy the raw value, and close with `i`, `Esc`, `q`, or `Ctrl-C`.
 
-Mouse support is additive and enabled by default: click panes, topic rows (or `[+]` / focused directories to fold), watchlist cards, and top-right `[1]`–`[9]` preset pills; scroll with the wheel; and click outside any modal to dismiss it. Hold `Shift` (or `Option` on macOS) and drag to copy text in your terminal — or set `"mouse": false` under `"ui"` in `config.json` to disable mouse capture completely.
+Mouse support is additive and enabled by default: click the tree or watchlist panes, topic rows (or `[+]` / focused directories to fold), watchlist cards, and top-right `[1]`–`[9]` preset pills; scroll with the wheel; and click outside any modal to dismiss it. Hold `Shift` (or `Option` on macOS) and drag to copy text in your terminal — or set `"mouse": false` under `"ui"` in `config.json` to disable mouse capture completely.
 
 ## Screenshots
 
@@ -132,7 +132,7 @@ the footprint size comes from `config.json` (`field.robot_length_m` /
 - **Auto-detected, conservatively:** exact Limelight pose topics
   (`botpose`, `botpose_wpiblue`, `botpose_wpired`, `botpose_orb_*`, any
   camera prefix), WPILib `struct:Pose2d`, `struct:Pose3d` (also showing
-  elevation `z` in `INSPECT`, cards, and the enlarged field view),
+  elevation `z` in `INSPECT`, collapsed numeric cards, and the enlarged field view),
   `struct:Pose2d[]` (rendered as compact dots when more than 8 poses, without
   swerve vectors), and `Field2d` `<prefix>/Robot` poses **only** when
   `<prefix>/.type == "Field2d"` is advertised. Lookalikes — target poses,
@@ -158,7 +158,7 @@ the footprint size comes from `config.json` (`field.robot_length_m` /
   estimate on a single field, with a per-topic legend. `o` again unmerges.
 - **Alliance color** follows the exact `FMSInfo/IsRedAlliance` topic
   (neutral cyan if topic not found). Flipping the field geometry is done via
-  user setting (`Field: Set Alliance Red/Blue`).
+  user setting (`Field: Set Alliance Blue` / `Field: Set Alliance Red`).
 - **Built-in `2026-rebuilt` map & `scripts/fetch_field.py`:** the embedded
   `2026-rebuilt` map uses `16.541 × 8.069 m` field extents
   (`fields/2026-rebuilt.json`, derived from the Choreo SVG whose outer wall
@@ -243,7 +243,7 @@ Recent command palette (`:` / `Ctrl-P`) additions include:
 
 - `Copy Active Topic Value` — copies the active topic's raw value to your clipboard.
 - `Tree: Collapse All` / `Tree: Expand All` — folds or expands every folder in the topic tree.
-- `Tree: Toggle Internal Topics` — hides or shows internal metadata topics (`/.schema/*`, `.type`, etc.) in the tree, search, and glob expansion while still ingesting them for struct decoding and choosers. Off by default (session state; `hide_internal_topics` starts `false`); when enabled, the tree header reads `TOPIC TREE (internal hidden)`.
+- `Tree: Toggle Internal Topics` — hides or shows internal metadata topics (`/.schema/*`, `.type`, etc.) in the tree, search, and glob expansion while still ingesting them for struct decoding and choosers (session-only, off by default); when enabled, the tree header reads `TOPIC TREE (internal hidden)`.
 
 `Settings: View Settings` opens a scrollable popup (`j`/`k` scroll, `g`/`G` jump, `Esc`/`q`/`Enter`/`Ctrl-C` close) showing the config file path, active link state alongside the latest disconnect diagnostic (with age), and a resolved UI summary (`theme`, `split`, `mouse`, and color override counts).
 

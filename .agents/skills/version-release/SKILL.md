@@ -12,7 +12,7 @@ skill is the walkthrough. The two must never disagree — if they do,
 AGENTS.md wins and this skill needs fixing.
 
 The HUD renders the version from `Cargo.toml` at compile time
-(`env!("CARGO_PKG_VERSION")`), so `Cargo.toml` is the single source of
+(`env!("CARGO_PKG_VERSION")` in `src/ui/hud.rs`), so `Cargo.toml` is the single source of
 truth: never hardcode a version string in `src/`.
 
 ## Step 0 — Preconditions

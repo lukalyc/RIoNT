@@ -550,11 +550,30 @@ def _read_log_tail(path, max_lines=20):
 
 def tree_pane_lines(lines):
     """Slice left TOPIC TREE rows (excluding INSPECT dock and Watchlist)."""
-    right_bound = max(20, (COLS * 4) // 10)
+    header_idx = None
+    right_col = None
+    for idx, ln in enumerate(lines):
+        pos = ln.find(" TOPIC TREE ")
+        if pos != -1:
+            header_idx = idx
+            col = ln.find("┐", pos)
+            if col > 1:
+                right_col = col
+            break
+    if header_idx is None:
+        return []
+    start = header_idx + 1
+    if right_col is None:
+        if start < len(lines):
+            col = lines[start].find("│", 1)
+            if col > 1:
+                right_col = col
+        if right_col is None:
+            right_col = max(20, (COLS * 35) // 100)
     out = []
-    for ln in lines[1:-1]:
-        chunk = ln[:right_bound]
-        if " INSPECT " in chunk:
+    for ln in lines[start:]:
+        chunk = ln[1:right_col]
+        if " INSPECT " in chunk or ln.startswith("└"):
             break
         out.append(chunk)
     return out

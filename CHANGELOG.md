@@ -137,10 +137,11 @@ it by `scripts/release.sh` when the batch is ready to ship.
 - **Panic logs fall back to the config directory.** If the launch directory is
   read-only, crash diagnostics are written to `~/.config/riont/riont-debug.log`
   instead of being discarded.
-- **Swerve module field order and reversed-wheel vector direction.** Decodes
-  `struct:SwerveModuleState[]` / `struct:SwerveModuleVelocity[]` in WPILib's
-  `(speed, angle)` order and flips drawn swerve vectors 180° for negative
-  wheel speeds in both blue- and red-alliance views.
+- **Swerve module field order and reversed-wheel vector direction.** Fixed
+  `struct:SwerveModuleState[]` to decode in WPILib's `(speed, angle)` order and
+  flip drawn swerve vectors 180° for negative wheel speeds in both blue- and
+  red-alliance views (the newly added `struct:SwerveModuleVelocity[]` uses the
+  same decoding and rendering).
 - **Narrow field-card legend overflow.** Multi-member overlay card legends now
   ellipsize to the card width instead of overflowing on `90x20` terminals.
 - **ANSI escape and control-character sanitization.** Rendered NT topic names,
