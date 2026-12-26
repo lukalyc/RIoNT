@@ -52,18 +52,25 @@ season-tested reason:
    timestamped latest disconnect diagnostics surfaced in `SettingsView`
    while keeping the HUD minimal.
 
-### UX / configuration (config-only by policy)
+### UX / configuration
+
+Split sizing and `ui.colors` hex overrides remain config-file only; built-in
+`ui.theme` presets are selectable in-app via `Theme: Select Theme`.
 
 5. **Tree/watchlist split sizing via config.** ✅ **Done** (pending release in
    `[Unreleased]`) — `ui.tree_width_pct` (`20`–`60`, default `35`) and
    `ui.tree_height_pct` (`30`–`85`, default `70`) in `config.json`,
    live-reloaded from `$EDITOR`. Deliberately no in-app UI for it.
-6. **Customizable color themes via config.** ✅ **Done** (pending release in
-   `[Unreleased]`) — `ui.colors` semantic `"#RRGGBB"` hex overrides in
-   `config.json`, live-reloaded with a warning toast on invalid keys.
-   Config-file only, same policy as split sizing.
-7. **Colorblind-safe theme.** ✅ **Done** (pending release in `[Unreleased]`)
-   — built-in Okabe-Ito palette selectable via `ui.theme: "colorblind"`.
+6. **Customizable color themes.** ✅ **Done** (pending release in
+   `[Unreleased]`) — 9 built-in presets are selectable in-app via
+   `Theme: Select Theme` with live preview, while `ui.colors` semantic
+   `"#RRGGBB"` hex overrides remain in `config.json` (live-reloaded with a
+   warning toast on invalid keys).
+7. **Colorblind-safe theme & built-in presets.** ✅ **Done** (pending release
+   in `[Unreleased]`) — built-in Okabe-Ito `"colorblind"` palette plus 7
+   additional themes (`nord`, `dracula`, `catppuccin`, `tokyo-night`,
+   `monokai`, `solarized`, `high-contrast`), all selectable in-app via
+   `Theme: Select Theme` with live preview or via `ui.theme` in `config.json`.
 
 ### Mouse tolerance
 

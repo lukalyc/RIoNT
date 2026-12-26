@@ -3555,6 +3555,7 @@ fn palette_harness_queries_rank_exact_commands_first() {
     assert_eq!(COMMANDS[18].0, Command::TreeExpandAll);
     assert_eq!(COMMANDS[19].0, Command::TreeToggleInternal);
     assert_eq!(COMMANDS[20].0, Command::SettingsSetEditor);
+    assert_eq!(COMMANDS[21].0, Command::ThemeMenu);
 
     let cases = [
         ("clear", Command::WatchlistClear),
@@ -3564,8 +3565,10 @@ fn palette_harness_queries_rank_exact_commands_first() {
         ("save", Command::WatchlistSavePreset),
         ("restart", Command::RestartRobotCode),
         ("togglepose", Command::FieldTogglePoseView),
+        ("toggle pose", Command::FieldTogglePoseView),
         ("set", Command::SettingsOpen),
         ("set editor", Command::SettingsSetEditor),
+        ("theme", Command::ThemeMenu),
     ];
 
     for (query, expected) in cases {
@@ -4799,4 +4802,423 @@ fn settings_view_displays_configured_editor_and_none_at_90x20() {
     assert!(full.contains("hx"), "{full}");
     let ov = t.app.layout.overlay_rect.expect("settings overlay rect");
     assert_overlay_borders_intact(&lines, ov, 90);
+}
+
+// ---------------------------------------------------------------------------
+// Live-preview theme picker (Theme: Select Theme)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn theme_picker_live_previews_reverts_on_cancel_and_commits_on_enter() {
+    use crate::app::ToastKind;
+    use crate::ui::theme::{Theme, THEME_PRESETS};
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::style::{Color, Modifier};
+
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::empty(),
+    };
+    let open_picker = |t: &mut Tui| {
+        t.key(KeyCode::Char(':'));
+        t.type_str("theme");
+        assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+        assert_eq!(t.app.mode, Mode::ThemePicker);
+    };
+
+    assert_eq!(THEME_PRESETS.len(), 9);
+    for id in [
+        "default",
+        "colorblind",
+        "nord",
+        "dracula",
+        "catppuccin",
+        "tokyo-night",
+        "monokai",
+        "solarized",
+        "high-contrast",
+    ] {
+        assert!(Theme::by_id(id).is_some(), "missing preset {id}");
+    }
+
+    let mut t = Tui::with_size(90, 20);
+    let cfg_path = crate::config::Config::path();
+    let _ = std::fs::remove_file(&cfg_path);
+    let saved_state = (t.app.theme.name, t.app.theme_gen);
+    assert_eq!(saved_state.0, "default");
+    assert_eq!(t.app.config.ui.theme, "default");
+
+    // Opening via :theme + Enter shows ThemePicker with saved '*' marker on Default.
+    open_picker(&mut t);
+    let lines = t.render();
+    let ov = t.app.layout.overlay_rect.expect("theme overlay rect");
+    assert_overlay_borders_intact(&lines, ov, 90);
+    let default_row = lines
+        .iter()
+        .find(|l| l.contains("Default"))
+        .expect("Default row rendered");
+    assert!(default_row.contains("* "), "{default_row}");
+    assert_eq!(t.app.theme_matches.len(), 9);
+    assert!(t.app.toasts.is_empty());
+
+    // Down/Up, Tab/BackTab, Ctrl+N/Ctrl+P, and mouse wheel live-preview without saving or toasting.
+    let before = (t.app.theme.name, t.app.theme_gen);
+    t.key(KeyCode::Down);
+    assert_ne!(t.app.theme.name, before.0);
+    assert_ne!(t.app.theme_gen, before.1);
+    assert_eq!(
+        t.app.theme.name,
+        THEME_PRESETS[t.app.theme_matches[t.app.theme_cursor]].id
+    );
+
+    let before = (t.app.theme.name, t.app.theme_gen);
+    t.key(KeyCode::Up);
+    assert_ne!(t.app.theme.name, before.0);
+    assert_ne!(t.app.theme_gen, before.1);
+    assert_eq!(t.app.theme.name, "default");
+
+    let before = (t.app.theme.name, t.app.theme_gen);
+    t.key(KeyCode::Tab);
+    assert_ne!(t.app.theme.name, before.0);
+    assert_ne!(t.app.theme_gen, before.1);
+
+    let before = (t.app.theme.name, t.app.theme_gen);
+    t.key(KeyCode::BackTab);
+    assert_ne!(t.app.theme.name, before.0);
+    assert_ne!(t.app.theme_gen, before.1);
+    assert_eq!(t.app.theme.name, "default");
+
+    let before = (t.app.theme.name, t.app.theme_gen);
+    t.app.handle_key(ctrl('n'));
+    assert_ne!(t.app.theme.name, before.0);
+    assert_ne!(t.app.theme_gen, before.1);
+
+    let before = (t.app.theme.name, t.app.theme_gen);
+    t.app.handle_key(ctrl('p'));
+    assert_ne!(t.app.theme.name, before.0);
+    assert_ne!(t.app.theme_gen, before.1);
+    assert_eq!(t.app.theme.name, "default");
+
+    let _ = t.render();
+    let ov = t.app.layout.overlay_rect.expect("theme overlay rect");
+    let before = (t.app.theme.name, t.app.theme_gen);
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollDown, ov.x + 2, ov.y + 3));
+    assert_ne!(t.app.theme.name, before.0);
+    assert_ne!(t.app.theme_gen, before.1);
+
+    let before = (t.app.theme.name, t.app.theme_gen);
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollUp, ov.x + 2, ov.y + 3));
+    assert_ne!(t.app.theme.name, before.0);
+    assert_ne!(t.app.theme_gen, before.1);
+    assert_eq!(t.app.theme.name, "default");
+
+    assert!(!cfg_path.exists(), "preview must not write config.json");
+    assert!(t.app.toasts.is_empty(), "preview must not emit toasts");
+
+    // Esc reverts exact (theme.name, theme_gen) with zero toasts.
+    t.key(KeyCode::Down);
+    assert_ne!(t.app.theme.name, saved_state.0);
+    assert_eq!(t.key(KeyCode::Esc), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!((t.app.theme.name, t.app.theme_gen), saved_state);
+    assert_eq!(t.app.config.ui.theme, "default");
+    assert!(t.app.toasts.is_empty());
+
+    // Ctrl+C reverts exact (theme.name, theme_gen) without quitting or toasting.
+    open_picker(&mut t);
+    t.key(KeyCode::Down);
+    assert_ne!(t.app.theme.name, saved_state.0);
+    assert_eq!(t.app.handle_key(ctrl('c')), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!((t.app.theme.name, t.app.theme_gen), saved_state);
+    assert_eq!(t.app.config.ui.theme, "default");
+    assert!(t.app.toasts.is_empty());
+
+    // Click outside overlay_rect reverts exact (theme.name, theme_gen) with zero toasts.
+    open_picker(&mut t);
+    t.key(KeyCode::Down);
+    let _ = t.render();
+    let ov = t.app.layout.overlay_rect.expect("theme overlay rect");
+    assert!(ov.x > 0, "expected margin outside centered picker: {ov:?}");
+    assert_eq!(
+        t.app
+            .handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0)),
+        UiAction::None
+    );
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!((t.app.theme.name, t.app.theme_gen), saved_state);
+    assert_eq!(t.app.config.ui.theme, "default");
+    assert!(t.app.toasts.is_empty());
+
+    // Fuzzy filtering live-previews top match and renders non-reversed swatch RGB colors.
+    open_picker(&mut t);
+    t.type_str("drac");
+    assert_eq!(t.app.theme_query.as_str(), "drac");
+    assert!(!t.app.theme_matches.is_empty());
+    assert_eq!(THEME_PRESETS[t.app.theme_matches[0]].id, "dracula");
+    assert_eq!(t.app.theme.name, "dracula");
+
+    let lines = t.render();
+    let ov = t.app.layout.overlay_rect.expect("filtered overlay rect");
+    assert_overlay_borders_intact(&lines, ov, 90);
+    let dracula_row = lines
+        .iter()
+        .position(|l| l.contains("Dracula"))
+        .expect("Dracula row rendered");
+    let buf = t.term.backend().buffer();
+    let bw = buf.area.width as usize;
+    let dots: Vec<_> = (ov.x as usize..(ov.x + ov.width) as usize)
+        .filter_map(|x| {
+            let cell = &buf.content[dracula_row * bw + x];
+            (cell.symbol() == "●").then_some(cell)
+        })
+        .collect();
+    let expected_swatches = Theme::by_id("dracula").unwrap().swatches();
+    assert_eq!(dots.len(), 4, "expected 4 swatch dots on Dracula row");
+    for (idx, cell) in dots.iter().enumerate() {
+        assert_eq!(cell.fg, expected_swatches[idx], "swatch {idx} fg mismatch");
+        assert!(
+            !cell.modifier.contains(Modifier::REVERSED),
+            "swatch {idx} must not be reversed on cursor row"
+        );
+    }
+
+    // Typing 'tokyo' (includes 'k') and 'j' acts as filter text rather than vim navigation.
+    t.app.handle_key(ctrl('u'));
+    assert_eq!(t.app.theme_matches.len(), 9);
+    t.type_str("tokyo");
+    assert_eq!(t.app.theme_query.as_str(), "tokyo");
+    assert_eq!(t.app.theme.name, "tokyo-night");
+    t.app.handle_key(ctrl('u'));
+    t.type_str("j");
+    assert_eq!(t.app.theme_query.as_str(), "j");
+    assert_eq!(t.app.mode, Mode::ThemePicker);
+
+    // Empty match restores previous saved preview and keeps picker open on Enter.
+    t.app.handle_key(ctrl('u'));
+    t.type_str("zzzzz");
+    assert!(t.app.theme_matches.is_empty());
+    assert_eq!((t.app.theme.name, t.app.theme_gen), saved_state);
+    let empty_lines = t.render();
+    let empty_full = empty_lines.join("\n");
+    assert!(empty_full.contains("no matching themes"), "{empty_full}");
+    assert_overlay_borders_intact(&empty_lines, ov, 90);
+    assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+    assert_eq!(t.app.mode, Mode::ThemePicker);
+
+    // Clearing restores all 9 presets; Enter commits selected preset to disk with Success toast.
+    t.app.handle_key(ctrl('u'));
+    assert_eq!(t.app.theme_matches.len(), 9);
+    t.type_str("drac");
+    assert_eq!(t.app.theme.name, "dracula");
+    assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!(t.app.config.ui.theme, "dracula");
+    assert_eq!(t.app.theme.name, "dracula");
+    let saved_raw = std::fs::read_to_string(&cfg_path).expect("config.json written on Enter");
+    let saved_json: serde_json::Value = serde_json::from_str(&saved_raw).expect("valid json");
+    assert_eq!(saved_json["ui"]["theme"], "dracula", "{saved_raw}");
+    assert!(
+        t.app
+            .toasts
+            .iter()
+            .any(|toast| toast.kind == ToastKind::Success),
+        "expected Success toast on apply, got {:?}",
+        t.toast_text()
+    );
+
+    // Rendering with an active config.ui.colors override works cleanly across presets.
+    t.app.toasts.clear();
+    t.app
+        .config
+        .ui
+        .colors
+        .insert("amber".into(), "#123456".into());
+    open_picker(&mut t);
+    t.type_str("nord");
+    assert_eq!(t.app.theme.name, "nord");
+    assert_eq!(t.app.theme.overrides_applied, 1);
+    assert_eq!(t.app.theme.amber, Color::Rgb(0x12, 0x34, 0x56));
+    let ov_lines = t.render();
+    let ov_full = ov_lines.join("\n");
+    assert!(ov_full.contains("color override(s) active"), "{ov_full}");
+    let ov_rect = t.app.layout.overlay_rect.expect("override overlay rect");
+    assert_overlay_borders_intact(&ov_lines, ov_rect, 90);
+    t.key(KeyCode::Esc);
+
+    // 0x0 render does not panic and leaves overlay_rect as None.
+    let mut zero = Tui::with_size(0, 0);
+    open_picker(&mut zero);
+    let _ = zero.render();
+    assert!(zero.app.layout.overlay_rect.is_none());
+}
+
+#[test]
+fn theme_picker_wrap_clamp_overrides_and_responsive_sizes() {
+    use crate::ui::theme::THEME_PRESETS;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::style::{Color, Modifier};
+
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::empty(),
+    };
+    let open_picker = |t: &mut Tui| {
+        t.key(KeyCode::Char(':'));
+        t.type_str("theme");
+        assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+        assert_eq!(t.app.mode, Mode::ThemePicker);
+    };
+
+    let mut t = Tui::with_size(90, 20);
+    open_picker(&mut t);
+
+    // At 90x20, Dracula and Monokai descriptions fit completely without ellipsis,
+    // and the selected saved '* ' marker carries REVERSED (no dark notch).
+    let lines = t.render();
+    let ov = t.app.layout.overlay_rect.expect("theme overlay rect");
+    assert_overlay_borders_intact(&lines, ov, 90);
+    let default_y = lines
+        .iter()
+        .position(|l| l.contains("Default"))
+        .expect("Default row");
+    let buf = t.term.backend().buffer();
+    let bw = buf.area.width as usize;
+    let star_cell = (ov.x as usize..(ov.x + ov.width) as usize)
+        .map(|x| &buf.content[default_y * bw + x])
+        .find(|cell| cell.symbol() == "*")
+        .expect("saved '*' marker on selected Default row");
+    assert!(
+        star_cell.modifier.contains(Modifier::REVERSED),
+        "saved '*' marker on selected row should be REVERSED"
+    );
+    let dracula_line = lines
+        .iter()
+        .find(|l| l.contains("Dracula"))
+        .expect("Dracula row");
+    let monokai_line = lines
+        .iter()
+        .find(|l| l.contains("Monokai"))
+        .expect("Monokai row");
+    assert!(!dracula_line.contains('…'), "{dracula_line}");
+    assert!(!monokai_line.contains('…'), "{monokai_line}");
+
+    // Up and wheel-up clamp at 0 without bumping theme_gen.
+    let gen0 = t.app.theme_gen;
+    t.key(KeyCode::Up);
+    assert_eq!(t.app.theme_cursor, 0);
+    assert_eq!(t.app.theme_gen, gen0);
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollUp, ov.x + 2, ov.y + 3));
+    assert_eq!(t.app.theme_cursor, 0);
+    assert_eq!(t.app.theme_gen, gen0);
+
+    // BackTab wraps 0 -> 8; Tab wraps 8 -> 0.
+    t.key(KeyCode::BackTab);
+    assert_eq!(t.app.theme_cursor, 8);
+    assert_eq!(t.app.theme.name, THEME_PRESETS[t.app.theme_matches[8]].id);
+
+    // Down and wheel-down clamp at 8 without bumping theme_gen.
+    let gen8 = t.app.theme_gen;
+    t.key(KeyCode::Down);
+    assert_eq!(t.app.theme_cursor, 8);
+    assert_eq!(t.app.theme_gen, gen8);
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollDown, ov.x + 2, ov.y + 3));
+    assert_eq!(t.app.theme_cursor, 8);
+    assert_eq!(t.app.theme_gen, gen8);
+
+    t.key(KeyCode::Tab);
+    assert_eq!(t.app.theme_cursor, 0);
+    assert_eq!(t.app.theme.name, "default");
+
+    // Space-containing queries match multi-word theme labels.
+    t.type_str("tokyo night");
+    assert_eq!(t.app.theme_query.as_str(), "tokyo night");
+    assert_eq!(t.app.theme.name, "tokyo-night");
+    t.app.handle_key(ctrl('u'));
+    t.type_str("high contrast");
+    assert_eq!(t.app.theme_query.as_str(), "high contrast");
+    assert_eq!(t.app.theme.name, "high-contrast");
+
+    // Click inside overlay_rect keeps Mode::ThemePicker open.
+    let _ = t.render();
+    let ov = t.app.layout.overlay_rect.expect("theme overlay rect");
+    assert_eq!(
+        t.app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            ov.x + 2,
+            ov.y + 1
+        )),
+        UiAction::None
+    );
+    assert_eq!(t.app.mode, Mode::ThemePicker);
+    t.key(KeyCode::Esc);
+
+    // config.ui.colors overrides survive reload_ui_settings -> preview -> Esc and Enter.
+    t.app
+        .config
+        .ui
+        .colors
+        .insert("amber".into(), "#123456".into());
+    assert!(!t.app.reload_ui_settings());
+    assert_eq!(t.app.theme.amber, Color::Rgb(0x12, 0x34, 0x56));
+    assert_eq!(t.app.theme.overrides_applied, 1);
+    let saved_override_state = (t.app.theme.name, t.app.theme_gen);
+
+    open_picker(&mut t);
+    t.type_str("nord");
+    assert_eq!(t.app.theme.name, "nord");
+    assert_eq!(t.app.theme.amber, Color::Rgb(0x12, 0x34, 0x56));
+    assert_eq!(t.app.theme.overrides_applied, 1);
+    assert_eq!(t.key(KeyCode::Esc), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!((t.app.theme.name, t.app.theme_gen), saved_override_state);
+    assert_eq!(t.app.theme.amber, Color::Rgb(0x12, 0x34, 0x56));
+    assert_eq!(t.app.theme.overrides_applied, 1);
+
+    open_picker(&mut t);
+    t.type_str("nord");
+    assert_eq!(t.app.theme.name, "nord");
+    assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert_eq!(t.app.theme.name, "nord");
+    assert_eq!(t.app.config.ui.theme, "nord");
+    assert_eq!(t.app.theme.amber, Color::Rgb(0x12, 0x34, 0x56));
+    assert_eq!(t.app.theme.overrides_applied, 1);
+
+    // Narrow widths (48x14, 20x12) keep borders intact.
+    for (w, h) in [(48u16, 14u16), (20, 12)] {
+        let mut narrow = Tui::with_size(w, h);
+        open_picker(&mut narrow);
+        let nlines = narrow.render();
+        let nov = narrow.app.layout.overlay_rect.expect("narrow overlay rect");
+        assert_overlay_borders_intact(&nlines, nov, w as usize);
+    }
+
+    // Short scrolled height (90x10) shows (1/9).
+    let mut short = Tui::with_size(90, 10);
+    open_picker(&mut short);
+    let slines = short.render();
+    let sov = short.app.layout.overlay_rect.expect("short overlay rect");
+    assert_overlay_borders_intact(&slines, sov, 90);
+    let sfull = slines.join("\n");
+    assert!(sfull.contains("(1/9)"), "{sfull}");
+
+    // Ultra-short height (90x4) renders zero list rows and must NOT show (1/9).
+    let mut ultra = Tui::with_size(90, 4);
+    open_picker(&mut ultra);
+    let ulines = ultra.render();
+    let uov = ultra.app.layout.overlay_rect.expect("ultra overlay rect");
+    assert_overlay_borders_intact(&ulines, uov, 90);
+    let ufull = ulines.join("\n");
+    assert!(!ufull.contains("(1/9)"), "{ufull}");
 }

@@ -10,6 +10,16 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ### Added
 
+- **Live-preview theme picker (`Theme: Select Theme`).** Open
+  `Theme: Select Theme` from the command palette (`:` / `Ctrl-P`) to
+  fuzzy-filter and live-preview themes across the dashboard
+  with inline color swatches before saving (`Enter` applies to `config.json`;
+  `Esc`, `Ctrl+C`, or clicking outside reverts cleanly). Supports arrow keys,
+  `Tab`/`Shift+Tab`, `Ctrl+N`/`Ctrl+P`, and mouse wheel scrolling.
+- **Seven new built-in color themes.** Added `nord`, `dracula`, `catppuccin`,
+  `tokyo-night`, `monokai`, `solarized`, and `high-contrast` alongside `default`
+  and `colorblind` (Okabe-Ito) — all available in `Theme: Select Theme` and via
+  `ui.theme` in `config.json`.
 - **Automatic README screenshots on release and CI.** Every new release
   regenerates `docs/screenshot-*.png` from the built binary (skipping older or
   backport tags safely and opening a PR if `master` is protected), passing CI

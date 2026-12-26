@@ -13,7 +13,7 @@ A keyboard-first NetworkTables (NT4) dashboard for FRC (with optional additive m
 - **Inline editing & `SendableChooser` picker** — full-precision pre-fill (untouched `Enter` is a no-op), boolean shorthands (`t`/`f`, `1`/`0`, `on`/`off`, `yes`/`no`), cursor editing in every modal, and a scrollable option picker for WPILib `String Chooser` topics/folders.
 - **Command palette & presets** — fuzzy action runner (`:` / `Ctrl-P`) and numbered preset slots (`1`–`9`) with undo (`u`).
 - **Resilient NT4 networking & cross-platform builds** — NT 4.1 negotiation with NT 4.0 fallback, active dead-link detection, reconnect stale-topic reconciliation, ANSI/control-character sanitization, and prebuilt binaries for Windows, macOS (Intel & Apple Silicon), and Linux (x86_64 & ARM64).
-- **Configurable UI & additive mouse** — config-only pane splits, built-in Okabe-Ito `"colorblind"` theme, `#RRGGBB` color overrides, and opt-out mouse support (`ui.mouse: false`).
+- **Configurable UI & additive mouse** — config-only pane splits, 9 built-in themes with live-preview picker (`Theme: Select Theme`), `#RRGGBB` color overrides, and opt-out mouse support (`ui.mouse: false`).
 
 ## Installation
 
@@ -221,13 +221,15 @@ supported and migrate automatically when saved. Commit `config.json` to your
 team repo so everyone gets the same views. The live watchlist persists to
 `last_view` after every change and is restored on the next launch.
 
-The config-only `ui` block controls pane sizing, colors, and mouse input
-(live-reloaded when you save from your external editor, with a warning toast if any key
-is invalid or out of range):
+The `ui` block controls pane sizing, themes, colors, and mouse input (built-in
+`ui.theme` presets are also selectable in-app via `Theme: Select Theme`, while
+pane sizing and `ui.colors` hex overrides stay in `config.json`; all entries
+are live-reloaded when you save from your external editor, with a warning toast
+if any key is invalid or out of range):
 
 - `tree_width_pct` (`20`–`60`, default `35`) and `tree_height_pct` (`30`–`85`,
   default `70`): topic-tree split percentages.
-- `theme`: `"default"` or `"colorblind"` (Okabe-Ito colorblind-safe palette).
+- `theme`: built-in preset — `"default"`, `"colorblind"` (Okabe-Ito colorblind-safe), `"nord"`, `"dracula"`, `"catppuccin"`, `"tokyo-night"`, `"monokai"`, `"solarized"`, or `"high-contrast"`. Selectable in-app with live preview via `Theme: Select Theme`.
 - `colors`: optional per-slot `"#RRGGBB"` hex overrides (for example
   `muted`, `border_grey`, `mark_grey`, `field_perimeter`, `field_blue`,
   `field_red`, `robot_blue`, `robot_red`, `amber`, `cyan`, `ok`, `err`,
@@ -245,6 +247,7 @@ Recent command palette (`:` / `Ctrl-P`) additions include:
 - `Copy Active Topic Value` — copies the active topic's raw value to your clipboard.
 - `Tree: Collapse All` / `Tree: Expand All` — folds or expands every folder in the topic tree.
 - `Tree: Toggle Internal Topics` — hides or shows internal metadata topics (`/.schema/*`, `.type`, etc.) in the tree, search, and glob expansion while still ingesting them for struct decoding and choosers (session-only, off by default); when enabled, the tree header reads `TOPIC TREE (internal hidden)`.
+- `Theme: Select Theme` — opens a live-preview theme picker with color swatches across all 9 built-in presets (`default`, `colorblind`, `nord`, `dracula`, `catppuccin`, `tokyo-night`, `monokai`, `solarized`, `high-contrast`); arrow keys, `Tab`/`Shift+Tab`, `Ctrl+N`/`Ctrl+P`, or the mouse wheel preview changes immediately over the dashboard, `Enter` saves to `config.json`, and `Esc`, `Ctrl+C`, or clicking outside reverts cleanly.
 - `Settings: Set External Editor` — sets `system.editor` in `config.json` (accepts a path or command with arguments; leave blank to reset to the system default `$VISUAL`, then `$EDITOR`).
 - `Settings: Open Configuration` — opens `config.json` with `system.editor` (or `$VISUAL` / `$EDITOR` when unset). Before launching, RIONT shows a warning confirmation modal explaining that opening the editor will suspend RIONT until it closes (`y`/`Enter` opens, `e` changes the editor, `n`/`Esc` cancels). If no editor is configured and neither `$VISUAL` nor `$EDITOR` is set, RIONT stays open and reports an error toast.
 

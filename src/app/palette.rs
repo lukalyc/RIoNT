@@ -180,6 +180,10 @@ impl App {
                 self.open_set_editor_prompt();
                 UiAction::None
             }
+            Command::ThemeMenu => {
+                self.open_theme_picker();
+                UiAction::None
+            }
             Command::SettingsView => {
                 self.mode = Mode::SettingsView;
                 UiAction::None

@@ -1498,3 +1498,207 @@ pub(super) fn draw_palette(f: &mut Frame, app: &mut App) {
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(lines), inner);
 }
+
+/// Compact live-preview theme picker (`Theme: Select Theme`).
+pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
+    let root = f.area();
+    if root.width < 3 || root.height < 3 {
+        app.layout.overlay_rect = None;
+        return;
+    }
+    let w = root.width.saturating_sub(4).clamp(48, 70).min(root.width);
+    let desired_h = (crate::ui::theme::THEME_PRESETS.len() as u16).saturating_add(5);
+    let h = desired_h.min(root.height.saturating_sub(2).max(8).min(root.height));
+    let area = centered_rect(root, w, h);
+    app.layout.overlay_rect = Some(area);
+    let th = &app.theme;
+    f.render_widget(Clear, area);
+
+    let list_h = area.height.saturating_sub(5) as usize;
+    let total_matches = app.theme_matches.len();
+    let cursor = app.theme_cursor.min(total_matches.saturating_sub(1));
+    let scroll_ind = if list_h > 0 && total_matches > list_h {
+        format!(" ({}/{})", cursor + 1, total_matches)
+    } else {
+        String::new()
+    };
+    let title = format!(" [THEME]{} ", scroll_ind);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.cyan).add_modifier(Modifier::BOLD))
+        .title(Span::styled(
+            title,
+            Style::default().fg(th.cyan).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+    let filter_area = chunks[0];
+    let subtitle_area = chunks[1];
+    let list_area = chunks[2];
+    let footer_area = chunks[3];
+
+    if filter_area.height > 0 {
+        let filter_w = filter_area.width.saturating_sub(2) as usize;
+        let mut filter_spans = vec![plain("> ")];
+        filter_spans.extend(text_input_spans(
+            &app.theme_query,
+            Style::default().add_modifier(Modifier::BOLD),
+            None,
+            None,
+            filter_w,
+        ));
+        let hint = "  type to filter";
+        if app.theme_query.is_empty() && filter_w > hint.chars().count() {
+            filter_spans.push(dim(hint, th));
+        }
+        f.render_widget(Paragraph::new(Line::from(filter_spans)), filter_area);
+    }
+
+    if subtitle_area.height > 0 {
+        let subtitle = if th.overrides_applied > 0 {
+            format!(
+                "live preview — {} color override(s) active",
+                th.overrides_applied
+            )
+        } else {
+            "live preview — enter to save".to_string()
+        };
+        let subtitle = ellipsize_right(&subtitle, subtitle_area.width as usize);
+        f.render_widget(Paragraph::new(Line::from(dim(subtitle, th))), subtitle_area);
+    }
+
+    if list_area.height > 0 {
+        let visible = list_area.height as usize;
+        let list_w = list_area.width as usize;
+        let saved_raw = app.config.ui.theme.trim();
+        let saved_id = if saved_raw.is_empty() {
+            "default"
+        } else {
+            saved_raw
+        };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if app.theme_matches.is_empty() {
+            lines.push(Line::from(dim(
+                ellipsize_right("  no matching themes", list_w),
+                th,
+            )));
+        } else {
+            let start = if total_matches <= visible {
+                0
+            } else {
+                cursor
+                    .saturating_sub(visible.saturating_sub(1))
+                    .min(total_matches.saturating_sub(visible))
+            };
+            for (row_idx, &preset_idx) in app
+                .theme_matches
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(visible)
+            {
+                let preset = &crate::ui::theme::THEME_PRESETS[preset_idx];
+                let is_selected = row_idx == cursor;
+                let is_saved = preset.id.eq_ignore_ascii_case(saved_id);
+                let clean_label = sanitize_inline(preset.label);
+                if list_w < 4 {
+                    let marker = if is_selected { ">" } else { " " };
+                    let text = ellipsize_right(&format!("{}{}", marker, clean_label), list_w);
+                    let span = if is_selected { rev(text) } else { plain(text) };
+                    lines.push(Line::from(vec![span]));
+                    continue;
+                }
+                let swatches = crate::ui::theme::Theme::by_id(preset.id)
+                    .unwrap_or_else(crate::ui::theme::Theme::default_palette)
+                    .swatches();
+                let clean_desc = sanitize_inline(preset.description);
+                let swatch_block_w = if list_w >= 16 { 8 } else { 0 };
+                let avail = list_w.saturating_sub(4 + swatch_block_w);
+                let label_col_w = 14.min(avail);
+                let label_text = ellipsize_right(&clean_label, label_col_w);
+                let label_len = label_text.chars().count();
+                let label_pad = " ".repeat(label_col_w.saturating_sub(label_len));
+                let desc_area_w = avail.saturating_sub(label_col_w);
+                let (desc_text, desc_pad) = if desc_area_w >= 4 {
+                    let desc_max = desc_area_w - 1;
+                    let d = ellipsize_right(&clean_desc, desc_max);
+                    let dlen = d.chars().count();
+                    (format!(" {}", d), " ".repeat(desc_max.saturating_sub(dlen)))
+                } else {
+                    (String::new(), " ".repeat(desc_area_w))
+                };
+
+                let mut spans = Vec::new();
+                if is_selected {
+                    spans.push(rev("> "));
+                    if is_saved {
+                        spans.push(Span::styled(
+                            "* ",
+                            Style::default()
+                                .fg(th.ok)
+                                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                        ));
+                    } else {
+                        spans.push(rev("  "));
+                    }
+                    spans.push(Span::styled(
+                        format!("{}{}", label_text, label_pad),
+                        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                    ));
+                    spans.push(rev(format!("{}{}", desc_text, desc_pad)));
+                } else {
+                    spans.push(plain("  "));
+                    if is_saved {
+                        spans.push(Span::styled(
+                            "* ",
+                            Style::default().fg(th.ok).add_modifier(Modifier::BOLD),
+                        ));
+                    } else {
+                        spans.push(plain("  "));
+                    }
+                    spans.push(plain(format!("{}{}", label_text, label_pad)));
+                    if !desc_text.is_empty() {
+                        spans.push(dim(desc_text, th));
+                    }
+                    if !desc_pad.is_empty() {
+                        spans.push(plain(desc_pad));
+                    }
+                }
+                if swatch_block_w > 0 {
+                    spans.push(plain(" "));
+                    for (di, color) in swatches.into_iter().enumerate() {
+                        if di > 0 {
+                            spans.push(plain(" "));
+                        }
+                        spans.push(Span::styled("●", Style::default().fg(color)));
+                    }
+                }
+                lines.push(Line::from(spans));
+            }
+        }
+        f.render_widget(Paragraph::new(lines), list_area);
+    }
+
+    if footer_area.height > 0 {
+        let footer_text = if footer_area.width < 40 {
+            "↑/↓ preview  Enter  Esc"
+        } else {
+            "↑/↓/Tab preview  Enter apply  Esc cancel"
+        };
+        let footer = ellipsize_right(footer_text, footer_area.width as usize);
+        f.render_widget(
+            Paragraph::new(Line::from(dim(footer, th))).alignment(Alignment::Left),
+            footer_area,
+        );
+    }
+}
