@@ -6,7 +6,7 @@ field, its SVG is a scale drawing of the REAL field (walls, obstacles and
 tape lines) in field coordinates. This script converts that vector drawing
 into RIONT's field JSON — no hand-tracing, no guessing:
 
-    python scripts/fetch_field.py 2026      # Choreo season -> fields/2026-game.json
+    python scripts/fetch_field.py 2026      # Choreo season -> fields/2026-rebuilt.json
     python scripts/fetch_field.py --svg f.svg --spec s.json --name 2026-game
 
 It can also convert plain PathPlanner-format field JSONs:
@@ -53,7 +53,7 @@ SVG_NS = "{http://www.w3.org/2000/svg}"
 # Choreo bundled season fields (verified vector sources).
 #
 # CAUTION — these SVGs are Choreo's UI illustrations, not CAD plans. The
-# 2026 drawing is dimension-accurate (wall rect 16.59 x 8.12 vs a 16.541 x
+# 2026 drawing is dimension-accurate (wall rect 16.941 x 8.120 vs a 16.541 x
 # 8.069 field) and safe to convert. The 2025 drawing is STYLIZED: its
 # outline measures 17.6 x 8.1 m and the reef is drawn off-center — do NOT
 # ship a conversion of it; the built-in approximation is more accurate.
@@ -314,14 +314,49 @@ def svg_to_field(svg_text: str, length: float, width: float) -> dict:
 # entry points
 # ---------------------------------------------------------------------------
 
+def parse_field_size(spec_text: str, source: str) -> tuple[float, float, dict]:
+    try:
+        spec = json.loads(spec_text)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"invalid JSON in {source}: {exc}") from exc
+    if not isinstance(spec, dict):
+        raise SystemExit(f"{source} must be a JSON object containing 'field-size'")
+    size = spec.get("field-size")
+    if not isinstance(size, (list, tuple)) or len(size) != 2:
+        raise SystemExit(f"{source} must contain a 2-element 'field-size' array")
+    vals = []
+    for item in size:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise SystemExit(f"{source} 'field-size' entries must be numbers")
+        val = float(item)
+        if not (math.isfinite(val) and val > 1.0):
+            raise SystemExit(
+                f"implausible field dimensions in {source} ({size!r}) — expected finite meters > 1.0"
+            )
+        vals.append(val)
+    return vals[0], vals[1], spec
+
+
 def load_source_json(text: str) -> dict:
-    data = json.loads(text)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"invalid field JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SystemExit("expected JSON object — PathPlanner field JSON")
     walls = data.get("walls")
     if not isinstance(walls, list) or not walls:
         raise SystemExit("no 'walls' array — expected PathPlanner field JSON")
-    length = float(data.get("fieldLength") or data.get("length") or 0)
-    width = float(data.get("fieldWidth") or data.get("width") or 0)
-    if not (length > 1.0 and width > 1.0):
+    try:
+        raw_length = data.get("fieldLength") or data.get("length") or 0
+        raw_width = data.get("fieldWidth") or data.get("width") or 0
+        if isinstance(raw_length, bool) or isinstance(raw_width, bool):
+            raise TypeError("bool is not a valid dimension")
+        length = float(raw_length)
+        width = float(raw_width)
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"invalid field dimensions: {exc}") from exc
+    if not (math.isfinite(length) and math.isfinite(width) and length > 1.0 and width > 1.0):
         raise SystemExit(f"implausible field dimensions ({length} x {width}) — not meters?")
     return {"game": str(data.get("game") or "unnamed"), "fieldLength": length,
             "fieldWidth": width, "walls": walls, "marks": []}
@@ -333,7 +368,7 @@ def fetch_url(url: str) -> str:
 
 
 def load_text(path_or_url: str) -> str:
-    if path_or_url.startswith(("http://", "https://")):
+    if path_or_url.lower().startswith(("http://", "https://")):
         return fetch_url(path_or_url)
     return pathlib.Path(path_or_url).read_text(encoding="utf-8")
 
@@ -347,7 +382,12 @@ def validate_svg_dimensions(geo: dict, length: float, width: float, force: bool)
     bw, bh = x1 - x0, y1 - y0
     tol_l = max(0.3, length * 0.04)
     tol_w = max(0.3, width * 0.04)
-    if abs(bw - length) > tol_l or abs(bh - width) > tol_w:
+    if not (
+        math.isfinite(bw)
+        and math.isfinite(bh)
+        and abs(bw - length) <= tol_l
+        and abs(bh - width) <= tol_w
+    ):
         msg = (
             f"SVG wall bbox ({bw:.3f} x {bh:.3f} m) deviates from expected "
             f"field size ({length:.3f} x {width:.3f} m); "
@@ -378,6 +418,23 @@ def main() -> int:
     ap.add_argument("--name", help="output name (default: <year>-game)")
     args = ap.parse_args()
 
+    if args.spec:
+        conflicts = []
+        if args.year:
+            conflicts.append("YEAR")
+        if args.from_file:
+            conflicts.append("--from-file")
+        if args.url:
+            conflicts.append("--url")
+        if args.length is not None:
+            conflicts.append("--length")
+        if args.width is not None:
+            conflicts.append("--width")
+        if conflicts:
+            ap.error(f"--spec cannot be combined with {', '.join(conflicts)}")
+        if not args.svg:
+            ap.error("--spec requires --svg")
+
     if args.year:
         season = SEASONS.get(args.year)
         if season is None:
@@ -387,8 +444,10 @@ def main() -> int:
             return 1
         svg_text = fetch_url(f"{CHOREO_BASE}/{season['svg']}")
         if "spec" in season:
-            spec = json.loads(fetch_url(f"{CHOREO_BASE}/{season['spec']}"))
-            length, width = spec["field-size"]
+            length, width, _ = parse_field_size(
+                fetch_url(f"{CHOREO_BASE}/{season['spec']}"),
+                season["spec"],
+            )
         else:
             length, width = season["length"], season["width"]
         name = args.name or season["name"]
@@ -399,16 +458,13 @@ def main() -> int:
     elif args.svg:
         game = None
         if args.spec:
-            spec = json.loads(load_text(args.spec))
-            size = spec.get("field-size")
-            if not isinstance(size, list) or len(size) != 2:
-                ap.error("--spec JSON must contain a 2-element 'field-size' array")
-            length, width = float(size[0]), float(size[1])
-            if not (length > 1.0 and width > 1.0):
-                raise SystemExit(f"implausible field dimensions ({length} x {width}) — not meters?")
+            length, width, spec = parse_field_size(load_text(args.spec), args.spec)
             if spec.get("game"):
                 game = str(spec["game"])
-        elif args.length and args.width:
+        elif args.length is not None and args.width is not None:
+            if not (math.isfinite(args.length) and math.isfinite(args.width)
+                    and args.length > 1.0 and args.width > 1.0):
+                ap.error("--length and --width must be finite numbers > 1.0 (meters)")
             length, width = args.length, args.width
         else:
             ap.error("--svg needs --spec or both --length and --width (meters)")

@@ -85,8 +85,9 @@ pub enum NtUpdate {
         retained: Option<bool>,
         /// Wire type string from announce (e.g. "struct:Pose2d").
         type_str: Option<String>,
-        /// Advertised structSchema property (e.g. "Pose2d{...}").
-        struct_schema: Option<String>,
+        /// Advertised structSchema property update: `None` = unchanged/absent,
+        /// `Some(Some(s))` = set schema `s`, `Some(None)` = delete property.
+        struct_schema: Option<Option<String>>,
     },
     /// Topic deleted on the server.
     TopicRemoved(String),
@@ -1085,15 +1086,24 @@ fn handle_text(
                     name,
                     type_str
                 );
-                let sig_changed = topic_sig
-                    .insert(name.clone(), (type_str.to_string(), struct_schema.clone()))
-                    .is_some_and(|(prev_type, prev_schema)| {
-                        prev_type != type_str || prev_schema != struct_schema
-                    });
+                let prev =
+                    topic_sig.insert(name.clone(), (type_str.to_string(), struct_schema.clone()));
+                let (sig_changed, had_schema) = match prev {
+                    Some((prev_type, prev_schema)) => (
+                        prev_type != type_str || prev_schema != struct_schema,
+                        prev_schema.is_some(),
+                    ),
+                    None => (false, false),
+                };
                 if sig_changed {
                     overflow_latest.remove(&name);
                     buf_values.retain(|(n, _, _)| n != &name);
                 }
+                let schema_update = match struct_schema {
+                    Some(s) => Some(Some(s)),
+                    None if had_schema => Some(None),
+                    None => None,
+                };
                 topic_by_id.insert(id, name.clone());
                 updates
                     .send(NtUpdate::TopicMeta {
@@ -1111,7 +1121,7 @@ fn handle_text(
                         } else {
                             Some(type_str.to_string())
                         },
-                        struct_schema,
+                        struct_schema: schema_update,
                     })
                     .ok();
             }
@@ -1137,24 +1147,28 @@ fn handle_text(
                 let raw = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let name = raw.strip_prefix('/').unwrap_or(raw).to_string();
                 let update = params.get("update");
-                let struct_schema = update
-                    .and_then(|u| u.get("structSchema"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
+                let struct_schema = match update.and_then(|u| u.get("structSchema")) {
+                    Some(serde_json::Value::String(s)) => Some(Some(s.clone())),
+                    Some(serde_json::Value::Null) => Some(None),
+                    _ => None,
+                };
                 debug_msg!(debug_log, "properties name={}", name);
-                if let Some(new_schema) = struct_schema.as_ref() {
+                if let Some(ref schema_update) = struct_schema {
                     let schema_changed = match topic_sig.get_mut(&name) {
                         Some((_ty, prev_schema)) => {
-                            let changed = prev_schema.as_deref() != Some(new_schema.as_str());
+                            let changed = prev_schema.as_deref() != schema_update.as_deref();
                             if changed {
-                                *prev_schema = Some(new_schema.clone());
+                                *prev_schema = schema_update.clone();
                             }
                             changed
                         }
                         None => {
-                            topic_sig
-                                .insert(name.clone(), (String::new(), Some(new_schema.clone())));
-                            true
+                            if let Some(s) = schema_update {
+                                topic_sig.insert(name.clone(), (String::new(), Some(s.clone())));
+                                true
+                            } else {
+                                false
+                            }
                         }
                     };
                     if schema_changed {
@@ -2736,6 +2750,210 @@ mod tests {
             .iter()
             .all(|(n, _, _)| n != "SmartDashboard/Pose"));
         assert!(overflow_latest.contains_key("SmartDashboard/Keep"));
+    }
+
+    #[test]
+    fn properties_struct_schema_null_deletes_and_purges_buffered_values() {
+        let (tx, mut rx) = channel();
+        let mut topic_by_id = HashMap::new();
+        let mut topic_sig = HashMap::new();
+        let mut overflow_latest = HashMap::new();
+        let mut buf_values = Vec::new();
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/SmartDashboard/Pose","id":1,"type":"struct:Pose2d","properties":{"structSchema":"double x;"}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                struct_schema: Some(Some(ref s)),
+                ..
+            }) if name == "SmartDashboard/Pose" && s == "double x;"
+        ));
+        overflow_latest.insert("SmartDashboard/Pose".into(), (NtValue::Raw(vec![1]), 10));
+        overflow_latest.insert("SmartDashboard/Keep".into(), (NtValue::Boolean(true), 10));
+        buf_values.push(("SmartDashboard/Pose".into(), NtValue::Raw(vec![2]), 20));
+        buf_values.push(("SmartDashboard/Keep".into(), NtValue::Boolean(true), 20));
+
+        // Omitting structSchema leaves topic_sig and buffered values intact and emits None.
+        handle_text(
+            r#"[{"method":"properties","params":{"name":"/SmartDashboard/Pose","update":{"persistent":true}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                struct_schema: None,
+                persistent: Some(true),
+                ..
+            })
+        ));
+        assert!(overflow_latest.contains_key("SmartDashboard/Pose"));
+        assert!(buf_values
+            .iter()
+            .any(|(n, _, _)| n == "SmartDashboard/Pose"));
+
+        // Deleting structSchema via JSON null clears topic_sig, purges buffers, and emits Some(None).
+        handle_text(
+            r#"[{"method":"properties","params":{"name":"/SmartDashboard/Pose","update":{"structSchema":null}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                struct_schema: Some(None),
+                ..
+            }) if name == "SmartDashboard/Pose"
+        ));
+        assert_eq!(
+            topic_sig.get("SmartDashboard/Pose"),
+            Some(&("struct:Pose2d".to_string(), None))
+        );
+        assert!(!overflow_latest.contains_key("SmartDashboard/Pose"));
+        assert!(buf_values
+            .iter()
+            .all(|(n, _, _)| n != "SmartDashboard/Pose"));
+        assert!(overflow_latest.contains_key("SmartDashboard/Keep"));
+        assert!(buf_values
+            .iter()
+            .any(|(n, _, _)| n == "SmartDashboard/Keep"));
+
+        // Repeating null deletion when already None does not purge new buffered values.
+        overflow_latest.insert("SmartDashboard/Pose".into(), (NtValue::Raw(vec![3]), 30));
+        buf_values.push(("SmartDashboard/Pose".into(), NtValue::Raw(vec![4]), 40));
+        handle_text(
+            r#"[{"method":"properties","params":{"name":"/SmartDashboard/Pose","update":{"structSchema":null}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                struct_schema: Some(None),
+                ..
+            })
+        ));
+        assert!(overflow_latest.contains_key("SmartDashboard/Pose"));
+        assert!(buf_values
+            .iter()
+            .any(|(n, _, _)| n == "SmartDashboard/Pose"));
+
+        // Null deletion for an unannounced topic emits Some(None) without creating topic_sig or purging.
+        overflow_latest.insert("SmartDashboard/Unknown".into(), (NtValue::Raw(vec![5]), 50));
+        handle_text(
+            r#"[{"method":"properties","params":{"name":"/SmartDashboard/Unknown","update":{"structSchema":null}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                struct_schema: Some(None),
+                ..
+            }) if name == "SmartDashboard/Unknown"
+        ));
+        assert!(!topic_sig.contains_key("SmartDashboard/Unknown"));
+        assert!(overflow_latest.contains_key("SmartDashboard/Unknown"));
+
+        // Re-announce omitting structSchema emits Some(None) and purges buffers if previously Some(_).
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/SmartDashboard/Reann","id":2,"type":"struct:Pose2d","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                struct_schema: None,
+                ..
+            })
+        ));
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/SmartDashboard/Reann","id":2,"type":"struct:Pose2d","properties":{"structSchema":"double x;"}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                struct_schema: Some(Some(ref s)),
+                ..
+            }) if s == "double x;"
+        ));
+        overflow_latest.insert("SmartDashboard/Reann".into(), (NtValue::Raw(vec![6]), 60));
+        buf_values.push(("SmartDashboard/Reann".into(), NtValue::Raw(vec![7]), 70));
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/SmartDashboard/Reann","id":2,"type":"struct:Pose2d","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                struct_schema: Some(None),
+                ..
+            }) if name == "SmartDashboard/Reann"
+        ));
+        assert_eq!(
+            topic_sig.get("SmartDashboard/Reann"),
+            Some(&("struct:Pose2d".to_string(), None))
+        );
+        assert!(!overflow_latest.contains_key("SmartDashboard/Reann"));
+        assert!(buf_values
+            .iter()
+            .all(|(n, _, _)| n != "SmartDashboard/Reann"));
     }
 
     #[test]

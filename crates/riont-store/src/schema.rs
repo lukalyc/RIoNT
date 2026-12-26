@@ -165,7 +165,8 @@ impl<'a> Parser<'a> {
 // WPILib semicolon-delimited struct IDL parser & dynamic binary decoder
 // ---------------------------------------------------------------------------
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 /// Maximum fixed array length allowed in a WPILib struct schema (guards
 /// against adversarial schemas causing huge allocations).
@@ -559,56 +560,67 @@ pub fn decode_dynamic_struct(
     schemas: &BTreeMap<String, Vec<WpilibField>>,
 ) -> Option<Vec<(String, String)>> {
     let rest = type_str.strip_prefix("struct:")?;
+    let mut memo = HashMap::new();
+    let mut visited = Vec::new();
     if let Some(elem_name) = rest.strip_suffix("[]") {
-        let mut visited = Vec::new();
-        let elem_size = struct_byte_size(elem_name, schemas, &mut visited, 0)?;
+        let (elem_size, _) = struct_byte_size(elem_name, schemas, &mut visited, &mut memo, 0)?;
         if elem_size == 0 || bytes.is_empty() || !bytes.len().is_multiple_of(elem_size) {
             return None;
         }
         let count = bytes.len() / elem_size;
-        let mut out = Vec::new();
+        let mut ctx = DecodeCtx {
+            schemas,
+            visited: Vec::new(),
+            memo: &mut memo,
+            out: Vec::new(),
+        };
         for idx in 0..count.min(MAX_DECODE_ARRAY_ELEMS) {
             let chunk = &bytes[idx * elem_size..(idx + 1) * elem_size];
             let prefix = format!("[{idx}]");
-            let mut visited = Vec::new();
-            decode_struct_fields(
-                elem_name,
-                chunk,
-                &prefix,
-                schemas,
-                &mut visited,
-                0,
-                &mut out,
-            )?;
+            decode_struct_fields(elem_name, chunk, &prefix, 0, &mut ctx)?;
         }
         if count > MAX_DECODE_ARRAY_ELEMS {
-            out.push((
+            ctx.out.push((
                 "\u{2026}".to_string(),
                 format!("+{} more elements", count - MAX_DECODE_ARRAY_ELEMS),
             ));
         }
-        Some(out)
+        Some(ctx.out)
     } else {
-        let mut visited = Vec::new();
-        let expected = struct_byte_size(rest, schemas, &mut visited, 0)?;
+        let (expected, _) = struct_byte_size(rest, schemas, &mut visited, &mut memo, 0)?;
         if bytes.len() != expected {
             return None;
         }
-        let mut out = Vec::new();
-        let mut visited = Vec::new();
-        decode_struct_fields(rest, bytes, "", schemas, &mut visited, 0, &mut out)?;
-        Some(out)
+        let mut ctx = DecodeCtx {
+            schemas,
+            visited: Vec::new(),
+            memo: &mut memo,
+            out: Vec::new(),
+        };
+        decode_struct_fields(rest, bytes, "", 0, &mut ctx)?;
+        Some(ctx.out)
     }
+}
+
+struct DecodeCtx<'a, 'm> {
+    schemas: &'a BTreeMap<String, Vec<WpilibField>>,
+    visited: Vec<&'a str>,
+    memo: &'m mut HashMap<&'a str, (usize, usize)>,
+    out: Vec<(String, String)>,
 }
 
 fn struct_byte_size<'a>(
     name: &'a str,
     schemas: &'a BTreeMap<String, Vec<WpilibField>>,
     visited: &mut Vec<&'a str>,
+    memo: &mut HashMap<&'a str, (usize, usize)>,
     depth: usize,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     if depth > MAX_DEPTH || visited.contains(&name) {
         return None;
+    }
+    if let Some(&(size, sub_depth)) = memo.get(name) {
+        return (depth + sub_depth <= MAX_DEPTH).then_some((size, sub_depth));
     }
     let fields = schemas.get(name)?;
     if fields.is_empty() {
@@ -616,6 +628,7 @@ fn struct_byte_size<'a>(
     }
     visited.push(name);
     let mut total = 0usize;
+    let mut max_sub_depth = 0usize;
     let mut active_bf: Option<(usize, u8)> = None;
     for field in fields {
         if let Some(bw) = field.bit_width {
@@ -642,7 +655,12 @@ fn struct_byte_size<'a>(
             total = total.checked_add(prev_storage)?;
         }
         let unit = match &field.ty {
-            WpilibType::Struct(sub) => struct_byte_size(sub.as_str(), schemas, visited, depth + 1)?,
+            WpilibType::Struct(sub) => {
+                let (sub_size, sub_depth) =
+                    struct_byte_size(sub.as_str(), schemas, visited, memo, depth + 1)?;
+                max_sub_depth = max_sub_depth.max(sub_depth + 1);
+                sub_size
+            }
             prim => prim.byte_size_primitive()?,
         };
         let count = field.array_len.unwrap_or(1);
@@ -652,23 +670,22 @@ fn struct_byte_size<'a>(
         total = total.checked_add(prev_storage)?;
     }
     visited.pop();
-    Some(total)
+    memo.insert(name, (total, max_sub_depth));
+    Some((total, max_sub_depth))
 }
 
 fn decode_struct_fields<'a>(
     name: &'a str,
     bytes: &[u8],
     prefix: &str,
-    schemas: &'a BTreeMap<String, Vec<WpilibField>>,
-    visited: &mut Vec<&'a str>,
     depth: usize,
-    out: &mut Vec<(String, String)>,
+    ctx: &mut DecodeCtx<'a, '_>,
 ) -> Option<()> {
-    if depth > MAX_DEPTH || visited.contains(&name) {
+    if depth > MAX_DEPTH || ctx.visited.contains(&name) {
         return None;
     }
-    let fields = schemas.get(name)?;
-    visited.push(name);
+    let fields = ctx.schemas.get(name)?;
+    ctx.visited.push(name);
     let mut offset = 0usize;
     let mut active_bf: Option<(usize, usize, u8)> = None; // (word_offset, storage_bytes, bits_used)
 
@@ -712,7 +729,7 @@ fn decode_struct_fields<'a>(
             } else {
                 format_uint_or_enum(raw, &field.enum_values)
             };
-            out.push((path, formatted));
+            ctx.out.push((path, formatted));
             continue;
         }
 
@@ -724,8 +741,16 @@ fn decode_struct_fields<'a>(
             if let Some(len) = field.array_len {
                 let slice = bytes.get(offset..offset.checked_add(len)?)?;
                 let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-                let s = String::from_utf8_lossy(&slice[..end]);
-                out.push((path, format!("\"{s}\"")));
+                let raw = String::from_utf8_lossy(&slice[..end]);
+                let mut s = String::with_capacity(raw.len());
+                for c in raw.chars() {
+                    if c.is_control() {
+                        let _ = write!(s, "\\x{:02x}", c as u32);
+                    } else {
+                        s.push(c);
+                    }
+                }
+                ctx.out.push((path, format!("\"{s}\"")));
                 offset += len;
                 continue;
             }
@@ -733,24 +758,22 @@ fn decode_struct_fields<'a>(
 
         match &field.ty {
             WpilibType::Struct(sub) => {
-                let elem_size = struct_byte_size(sub.as_str(), schemas, visited, depth + 1)?;
+                let (elem_size, _) = struct_byte_size(
+                    sub.as_str(),
+                    ctx.schemas,
+                    &mut ctx.visited,
+                    ctx.memo,
+                    depth + 1,
+                )?;
                 if let Some(len) = field.array_len {
                     for idx in 0..len.min(MAX_DECODE_ARRAY_ELEMS) {
                         let start = offset.checked_add(idx.checked_mul(elem_size)?)?;
                         let chunk = bytes.get(start..start.checked_add(elem_size)?)?;
                         let elem_path = format!("{path}[{idx}]");
-                        decode_struct_fields(
-                            sub.as_str(),
-                            chunk,
-                            &elem_path,
-                            schemas,
-                            visited,
-                            depth + 1,
-                            out,
-                        )?;
+                        decode_struct_fields(sub.as_str(), chunk, &elem_path, depth + 1, ctx)?;
                     }
                     if len > MAX_DECODE_ARRAY_ELEMS {
-                        out.push((
+                        ctx.out.push((
                             format!("{path}.\u{2026}"),
                             format!("+{} more elements", len - MAX_DECODE_ARRAY_ELEMS),
                         ));
@@ -758,15 +781,7 @@ fn decode_struct_fields<'a>(
                     offset = offset.checked_add(elem_size.checked_mul(len)?)?;
                 } else {
                     let chunk = bytes.get(offset..offset.checked_add(elem_size)?)?;
-                    decode_struct_fields(
-                        sub.as_str(),
-                        chunk,
-                        &path,
-                        schemas,
-                        visited,
-                        depth + 1,
-                        out,
-                    )?;
+                    decode_struct_fields(sub.as_str(), chunk, &path, depth + 1, ctx)?;
                     offset += elem_size;
                 }
             }
@@ -784,19 +799,19 @@ fn decode_struct_fields<'a>(
                     if len > 16 {
                         elems.push(format!("+{} more", len - 16));
                     }
-                    out.push((path, format!("[{}]", elems.join(", "))));
+                    ctx.out.push((path, format!("[{}]", elems.join(", "))));
                     offset = offset.checked_add(unit.checked_mul(len)?)?;
                 } else {
                     let slice = bytes.get(offset..offset.checked_add(unit)?)?;
                     let formatted = decode_primitive(prim, slice, &field.enum_values)?;
-                    out.push((path, formatted));
+                    ctx.out.push((path, formatted));
                     offset += unit;
                 }
             }
         }
     }
 
-    visited.pop();
+    ctx.visited.pop();
     Some(())
 }
 
@@ -1235,5 +1250,82 @@ mod tests {
         }
         deep.insert("N20".into(), parse_wpilib_schema("uint8 x").unwrap());
         assert!(decode_dynamic_struct("struct:N0", &[0u8; 1], &deep).is_none());
+    }
+
+    #[test]
+    fn dynamic_decode_char_array_escapes_control_chars() {
+        let mut schemas = BTreeMap::new();
+        schemas.insert("Msg".into(), parse_wpilib_schema("char text[8]").unwrap());
+        let rows = decode_dynamic_struct("struct:Msg", b"a\nb\x1bc\x7f\0\0", &schemas)
+            .expect("decode msg");
+        assert_eq!(rows, vec![("text".into(), "\"a\\x0ab\\x1bc\\x7f\"".into())]);
+    }
+
+    #[test]
+    fn struct_byte_size_memoizes_diamond_dag_and_enforces_depth_limit() {
+        let mut dag = BTreeMap::new();
+        for i in 0..14 {
+            let next = format!("N{}", i + 1);
+            dag.insert(
+                format!("N{i}"),
+                parse_wpilib_schema(&format!("{next} a;{next} b;{next} c;{next} d")).unwrap(),
+            );
+        }
+        dag.insert("N14".into(), parse_wpilib_schema("uint8 x").unwrap());
+
+        let mut visited = Vec::new();
+        let mut memo = HashMap::new();
+        assert_eq!(
+            struct_byte_size("N0", &dag, &mut visited, &mut memo, 0),
+            Some((4usize.pow(14), 14))
+        );
+        assert!(decode_dynamic_struct("struct:N0", &[0u8; 1], &dag).is_none());
+
+        // Past MAX_DEPTH with 4-way branching still rejects immediately.
+        let mut too_deep = BTreeMap::new();
+        for i in 0..17 {
+            let next = format!("N{}", i + 1);
+            too_deep.insert(
+                format!("N{i}"),
+                parse_wpilib_schema(&format!("{next} a;{next} b;{next} c;{next} d")).unwrap(),
+            );
+        }
+        too_deep.insert("N17".into(), parse_wpilib_schema("uint8 x").unwrap());
+        let mut visited = Vec::new();
+        let mut memo = HashMap::new();
+        assert_eq!(
+            struct_byte_size("N0", &too_deep, &mut visited, &mut memo, 0),
+            None
+        );
+
+        // A cached struct valid at a shallow depth is rejected when reached past MAX_DEPTH.
+        let mut mixed = BTreeMap::new();
+        mixed.insert("Root".into(), parse_wpilib_schema("Sub s;M1 m").unwrap());
+        for i in 1..10 {
+            mixed.insert(
+                format!("M{i}"),
+                parse_wpilib_schema(&format!("M{} next", i + 1)).unwrap(),
+            );
+        }
+        mixed.insert("M10".into(), parse_wpilib_schema("Sub leaf").unwrap());
+        for i in 0..7 {
+            let cur = if i == 0 {
+                "Sub".into()
+            } else {
+                format!("S{i}")
+            };
+            mixed.insert(
+                cur,
+                parse_wpilib_schema(&format!("S{} next", i + 1)).unwrap(),
+            );
+        }
+        mixed.insert("S7".into(), parse_wpilib_schema("uint8 x").unwrap());
+        let mut visited = Vec::new();
+        let mut memo = HashMap::new();
+        assert_eq!(
+            struct_byte_size("Root", &mixed, &mut visited, &mut memo, 0),
+            None
+        );
+        assert_eq!(memo.get("Sub"), Some(&(1, 7)));
     }
 }

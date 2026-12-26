@@ -122,7 +122,7 @@ pub fn classify(topic_name: &str, type_str: Option<&str>, value: &NtValue) -> Op
 
 /// Convert a quaternion `(w, x, y, z)` to planar yaw in radians (rotation about +Z).
 pub fn quaternion_to_yaw(qw: f64, qx: f64, qy: f64, qz: f64) -> f64 {
-    (2.0 * (qw * qz + qx * qy)).atan2(1.0 - 2.0 * (qy * qy + qz * qz))
+    (2.0 * (qw * qz + qx * qy)).atan2(qw * qw + qx * qx - qy * qy - qz * qz)
 }
 
 /// Decode a WPILib `struct:Pose2d` binary payload (24-byte little-endian
@@ -652,6 +652,13 @@ mod tests {
         assert!(decode_pose3d(&bad, None).is_none());
         bad[24..32].copy_from_slice(&f64::NEG_INFINITY.to_le_bytes());
         assert!(decode_pose3d(&bad, None).is_none());
+
+        // quaternion_to_yaw is scale-invariant and returns 0.0 for the zero quaternion.
+        assert!(
+            (quaternion_to_yaw(2.5 * s, 0.0, 0.0, 2.5 * s) - std::f64::consts::FRAC_PI_2).abs()
+                < 1e-9
+        );
+        assert_eq!(quaternion_to_yaw(0.0, 0.0, 0.0, 0.0), 0.0);
     }
 
     #[test]

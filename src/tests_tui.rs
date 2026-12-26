@@ -2533,13 +2533,13 @@ fn struct_pose2d_array_empty_and_large_render_without_swerve_vectors() {
     let mut empty = Tui::new();
     empty.connect();
     feed_raw_struct(&mut empty, "Auto/EmptyPath", "struct:Pose2d[]", Vec::new());
+    assert!(empty.app.is_field_card("Auto/EmptyPath"));
     empty.pin_via_search("EmptyPath");
     let _ = empty.text();
-    if empty.app.is_field_card("Auto/EmptyPath") {
-        empty.key(KeyCode::Tab);
-        empty.key(KeyCode::Char('f'));
-        assert!(empty.text().contains("0 poses"));
-    }
+    empty.key(KeyCode::Tab);
+    empty.key(KeyCode::Char('f'));
+    let empty_fv = empty.text();
+    assert!(empty_fv.contains("0 poses"), "{empty_fv}");
 
     // Multi-pose (>8) Pose2d[] renders compact points, summarizes count, and skips swerve vectors.
     let mut t = Tui::new();
@@ -2648,4 +2648,143 @@ fn field_view_scales_proportionally_and_pins_footer_on_compact_screen() {
         narrow_text.contains("v card  f/Esc close"),
         "expected pinned footer on 90x20:\n{narrow_text}"
     );
+}
+
+#[test]
+fn inspector_rejected_struct_schema_falls_back_to_leaves_and_hex() {
+    let mut t = Tui::new();
+    t.connect();
+    let topic = t.app.store.ensure("odometry/bad_pose");
+    topic.set_type_str(Some("struct:Pose2d".into()));
+    topic.set_struct_schema("Pose2d{east:double, north:double, heading:double}".into());
+    let bytes = vec![
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+    ];
+    t.feed_owned(vec![("odometry/bad_pose".to_string(), NtValue::Raw(bytes))]);
+    t.jump("odometry/bad_pose");
+    let text = t.text();
+    assert!(text.contains("<24 bytes>"), "{text}");
+    assert!(text.contains("east"), "{text}");
+    assert!(text.contains("north"), "{text}");
+    assert!(text.contains("heading"), "{text}");
+    assert!(text.contains("0000 11 22 33 44 55 66 77 88"), "{text}");
+    assert!(
+        !text.contains("translation.x") && !text.contains("rotation.value"),
+        "rejected structSchema must not decode via canonical registry:\n{text}"
+    );
+    assert!(
+        !text.contains(" = "),
+        "rejected structSchema must fall back to leaves + hex, not key = value rows:\n{text}"
+    );
+}
+
+#[test]
+fn field_view_legend_ellipsizes_long_paths_and_caps_overlay_overflow() {
+    // Long Pose3d topic path on 90x20: ellipsize path while preserving z:/theta: and degree sign.
+    let mut narrow = Tui::with_size(90, 20);
+    narrow.connect();
+    let long_topic = "Robot/Subsystems/Vision/AprilTag/Estimated/CameraLeft/Pose3dLongTopicName";
+    feed_raw_struct(
+        &mut narrow,
+        long_topic,
+        "struct:Pose3d",
+        pose3d_payload(2.5, 3.5, 1.25, 1.0, 0.0, 0.0, 0.0),
+    );
+    narrow.pin_via_search("Pose3dLongTopicName");
+    narrow.key(KeyCode::Tab);
+    narrow.key(KeyCode::Char('f'));
+    assert_eq!(narrow.app.mode, Mode::FieldView);
+    narrow.app.toasts.clear();
+    let narrow_lines = narrow.render();
+    let top_border = narrow_lines
+        .iter()
+        .find(|l| l.contains("FIELD VIEW"))
+        .expect("FIELD VIEW top border");
+    let left_col = top_border
+        .chars()
+        .position(|c| c == '┌')
+        .expect("left border");
+    let right_col = top_border
+        .chars()
+        .enumerate()
+        .filter(|&(_, c)| c == '┐')
+        .map(|(i, _)| i)
+        .last()
+        .expect("right border");
+    let legend_row = narrow_lines
+        .iter()
+        .find(|l| l.contains("z: 1.25 m"))
+        .expect("Pose3d legend row");
+    assert_eq!(legend_row.chars().nth(left_col), Some('│'), "{legend_row}");
+    assert_eq!(legend_row.chars().nth(right_col), Some('│'), "{legend_row}");
+    let legend_inner: String = legend_row
+        .chars()
+        .skip(left_col + 1)
+        .take(right_col - left_col - 1)
+        .collect();
+    assert!(
+        legend_inner.contains("theta: 0.0\u{00b0}"),
+        "{legend_inner}"
+    );
+    assert!(legend_inner.contains('…'), "{legend_inner}");
+    assert!(
+        legend_inner.contains("Pose3dLongTopicName"),
+        "{legend_inner}"
+    );
+
+    // Pose2d non-3D readout also carries the degree symbol.
+    let mut p2 = Tui::with_size(90, 20);
+    p2.connect();
+    feed_pose2d(&mut p2, "Drive/Pose2d", 2.0, 4.0, 0.0);
+    p2.pin_via_search("Drive/Pose2d");
+    p2.key(KeyCode::Tab);
+    p2.key(KeyCode::Char('f'));
+    let p2_text = p2.text();
+    assert!(p2_text.contains("theta: 0.0\u{00b0}"), "{p2_text}");
+
+    // >5 overlay members reserve the last legend row for `… +N more`.
+    let mut ov = Tui::with_size(120, 36);
+    ov.connect();
+    let topics: Vec<String> = (0..6).map(|i| format!("Odom/Pose{i}")).collect();
+    for (i, name) in topics.iter().enumerate() {
+        feed_pose2d(&mut ov, name, 1.0 + i as f64, 2.0, 0.0);
+    }
+    ov.app.watchlist = topics
+        .iter()
+        .map(|n| MatrixSource::Topic(n.clone()))
+        .collect();
+    ov.app.config.field.overlay_topics = topics;
+    assert_eq!(ov.app.watchlist_cells().len(), 1);
+    ov.key(KeyCode::Tab);
+    ov.key(KeyCode::Char('f'));
+    assert_eq!(ov.app.mode, Mode::FieldView);
+    let fv_text = ov.text();
+    assert!(fv_text.contains("overlay (6 topics)"), "{fv_text}");
+    assert!(fv_text.contains("… +2 more"), "{fv_text}");
+    assert!(fv_text.contains("v card  f/Esc close"), "{fv_text}");
+}
+
+#[test]
+fn field2d_type_revocation_reverts_robot_to_numeric_card() {
+    let mut t = Tui::new();
+    t.connect();
+    t.feed(vec![
+        ("SmartDashboard/Field/.type", NtValue::Str("Field2d".into())),
+        (
+            "SmartDashboard/Field/Robot",
+            NtValue::DoubleArray(vec![3.0, 4.0, 90.0]),
+        ),
+    ]);
+    t.pin_via_search("Field/Robot");
+    assert!(t.app.is_field_card("SmartDashboard/Field/Robot"));
+    assert!(braille_chars(&t.text()) > 20);
+
+    t.feed(vec![(
+        "SmartDashboard/Field/.type",
+        NtValue::Str("Other".into()),
+    )]);
+    assert!(!t.app.is_field_card("SmartDashboard/Field/Robot"));
+    assert!(t.app.field_reading("SmartDashboard/Field/Robot").is_none());
+    assert_eq!(braille_chars(&t.text()), 0);
 }

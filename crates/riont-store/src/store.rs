@@ -370,6 +370,10 @@ pub struct TopicData {
     /// sends an empty array with no target) — without stickiness the field
     /// card would flicker on/off every update cycle.
     pose_sticky: bool,
+    /// Separate sticky marker for `Field2d` `<prefix>/Robot` topics so revoking
+    /// `<prefix>/.type == "Field2d"` clears field classification without
+    /// disturbing true pose topics.
+    field2d_sticky: bool,
 }
 
 /// Active sliding window for fast/normal streams (>= 0.5 Hz).
@@ -411,6 +415,7 @@ impl TopicData {
             last_non_monotonic: None,
             pose_trail: VecDeque::new(),
             pose_sticky: false,
+            field2d_sticky: false,
         }
     }
 
@@ -425,6 +430,9 @@ impl TopicData {
     /// Set `struct_schema`, pre-parsing its flattened leaves once and caching
     /// canonical layout validation for hot-path struct decoding.
     pub fn set_struct_schema(&mut self, schema: String) {
+        if self.struct_schema.as_deref() == Some(schema.as_str()) {
+            return;
+        }
         let leaves = crate::schema::parse_struct_schema(&schema);
         self.parsed_schema = if leaves.is_empty() {
             None
@@ -433,6 +441,39 @@ impl TopicData {
         };
         self.struct_schema = Some(schema);
         self.recompute_schema_validity();
+    }
+
+    /// Clear `struct_schema` and its cached parse/validation state (e.g. on
+    /// NT4 property deletion `{"structSchema": null}`).
+    pub fn clear_struct_schema(&mut self) {
+        self.struct_schema = None;
+        self.parsed_schema = None;
+        self.schema_valid_sig = None;
+    }
+
+    /// Returns whether an undecoded `NtValue::Raw` struct topic may fall back
+    /// to the dynamic `Store::schemas` registry. Rejects legacy brace-format
+    /// `structSchema` overrides and built-in struct types whose advertised
+    /// `structSchema` already failed canonical validation.
+    pub fn allows_dynamic_registry_decode(&self) -> bool {
+        if let Some(s) = self.struct_schema.as_deref() {
+            if s.contains('{') {
+                return false;
+            }
+            if matches!(
+                self.type_str.as_deref(),
+                Some(
+                    "struct:Pose2d"
+                        | "struct:Pose3d"
+                        | "struct:ChassisSpeeds"
+                        | "struct:ChassisVelocities"
+                        | "struct:Twist2d"
+                )
+            ) {
+                return false;
+            }
+        }
+        true
     }
 
     fn recompute_schema_validity(&mut self) {
@@ -556,8 +597,11 @@ impl TopicData {
             && matches!(self.current, Some(NtValue::Pose2dArray(_)))
             && !self.pose_sticky
         {
+            let became = !self.is_pose_source();
             self.pose_sticky = true;
-            became_pose = true;
+            if became {
+                became_pose = true;
+            }
         }
         if let Some(p) = pose_reading {
             if self.record_pose(p, server_ts) {
@@ -568,17 +612,19 @@ impl TopicData {
     }
 
     fn record_pose(&mut self, p: crate::pose::PoseReading, server_ts: u64) -> bool {
-        let mut became_pose = false;
-        if !self.pose_sticky {
-            self.pose_sticky = true;
-            became_pose = true;
-        }
+        let became_pose = !self.is_pose_source();
+        self.pose_sticky = true;
+        self.push_pose_trail(p.x, p.y, server_ts);
+        became_pose
+    }
+
+    fn push_pose_trail(&mut self, x: f64, y: f64, server_ts: u64) {
         if let Some((_, _, last_ts)) = self.pose_trail.back() {
             if server_ts.saturating_add(CLOCK_REBOOT_BACKWARD_US) < *last_ts {
                 self.pose_trail.clear();
             }
         }
-        self.pose_trail.push_back((p.x, p.y, server_ts));
+        self.pose_trail.push_back((x, y, server_ts));
         while self.pose_trail.len() > POSE_TRAIL_CAP {
             self.pose_trail.pop_front();
         }
@@ -589,7 +635,6 @@ impl TopicData {
         {
             self.pose_trail.pop_front();
         }
-        became_pose
     }
 
     /// Retroactively mark a `Field2d` `<prefix>/Robot` topic as sticky and
@@ -598,7 +643,23 @@ impl TopicData {
         let Some(p) = self.current.as_ref().and_then(field2d_pose_from_value) else {
             return false;
         };
-        self.record_pose(p, server_ts)
+        let became = !self.is_pose_source();
+        self.field2d_sticky = true;
+        self.push_pose_trail(p.x, p.y, server_ts);
+        became
+    }
+
+    /// Clear `field2d_sticky` (and `pose_trail` unless `pose_sticky` is also
+    /// set). Returns `true` if `field2d_sticky` transitioned from `true` to `false`.
+    pub(crate) fn clear_field2d_sticky(&mut self) -> bool {
+        if !self.field2d_sticky {
+            return false;
+        }
+        self.field2d_sticky = false;
+        if !self.pose_sticky {
+            self.pose_trail.clear();
+        }
+        true
     }
 
     /// Pose trail for field rendering (may be empty).
@@ -606,10 +667,11 @@ impl TopicData {
         &self.pose_trail
     }
 
-    /// True once this topic has EVER classified as a robot pose. See
-    /// pose_sticky: empty/no-estimate updates must not un-field a card.
+    /// True once this topic has EVER classified as a robot pose (or is an
+    /// active `Field2d` `<prefix>/Robot` source). See pose_sticky:
+    /// empty/no-estimate updates must not un-field a card.
     pub fn is_pose_source(&self) -> bool {
-        self.pose_sticky
+        self.pose_sticky || self.field2d_sticky
     }
 
     /// Continuous interval-based publish rate in Hz (uses a 2 s active
@@ -779,6 +841,13 @@ fn schema_sig(type_str: &str, schema: &str) -> u64 {
     h
 }
 
+fn schema_struct_name(name: &str) -> Option<&str> {
+    name.strip_prefix('/')
+        .unwrap_or(name)
+        .strip_prefix(".schema/struct:")
+        .filter(|s| !s.is_empty())
+}
+
 fn field2d_pose_from_value(v: &NtValue) -> Option<crate::pose::PoseReading> {
     if let NtValue::DoubleArray(a) = v {
         if a.len() >= 3 && a.iter().all(|x| x.is_finite()) {
@@ -866,22 +935,16 @@ impl Store {
             became
         };
         let mut meta_changed = false;
-        if let Some(struct_name) = name
-            .strip_prefix('/')
-            .unwrap_or(name)
-            .strip_prefix(".schema/struct:")
-        {
-            if !struct_name.is_empty() {
-                let text = match self.topics.get(name).and_then(|t| t.current.as_ref()) {
-                    Some(NtValue::Raw(b)) => std::str::from_utf8(b).ok(),
-                    Some(NtValue::Str(s)) => Some(s.as_str()),
-                    _ => None,
-                };
-                if let Some(fields) = text.and_then(crate::schema::parse_wpilib_schema) {
-                    if self.schemas.get(struct_name) != Some(&fields) {
-                        self.schemas.insert(struct_name.to_string(), fields);
-                        meta_changed = true;
-                    }
+        if let Some(struct_name) = schema_struct_name(name) {
+            let text = match self.topics.get(name).and_then(|t| t.current.as_ref()) {
+                Some(NtValue::Raw(b)) => std::str::from_utf8(b).ok(),
+                Some(NtValue::Str(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            if let Some(fields) = text.and_then(crate::schema::parse_wpilib_schema) {
+                if self.schemas.get(struct_name) != Some(&fields) {
+                    self.schemas.insert(struct_name.to_string(), fields);
+                    meta_changed = true;
                 }
             }
         }
@@ -903,6 +966,10 @@ impl Store {
                 }
             } else if self.field2d_prefixes.remove(prefix) {
                 meta_changed = true;
+                let robot_topic = format!("{prefix}/Robot");
+                if let Some(robot_td) = self.topics.get_mut(&robot_topic) {
+                    robot_td.clear_field2d_sticky();
+                }
             }
         } else if let Some(prefix) = name.strip_suffix("/Robot") {
             if self.field2d_prefixes.contains(prefix) {
@@ -910,6 +977,10 @@ impl Store {
                     if td.mark_pose_from_field2d(server_ts, now) {
                         became_pose = true;
                     }
+                }
+            } else if let Some(td) = self.topics.get_mut(name) {
+                if td.clear_field2d_sticky() {
+                    meta_changed = true;
                 }
             }
         }
@@ -922,11 +993,28 @@ impl Store {
     /// Remove a topic and clean up secondary indices.
     pub fn remove_topic(&mut self, name: &str) -> Option<TopicData> {
         self.swerve_candidates.remove(name);
+        let mut index_changed = false;
+        if let Some(struct_name) = schema_struct_name(name) {
+            if let Some(builtin) = crate::schema::builtin_wpilib_schemas().remove(struct_name) {
+                if self.schemas.get(struct_name) != Some(&builtin) {
+                    self.schemas.insert(struct_name.to_string(), builtin);
+                    index_changed = true;
+                }
+            } else if self.schemas.remove(struct_name).is_some() {
+                index_changed = true;
+            }
+        }
         if let Some(prefix) = name.strip_suffix("/.type") {
-            self.field2d_prefixes.remove(prefix);
+            if self.field2d_prefixes.remove(prefix) {
+                index_changed = true;
+                let robot_topic = format!("{prefix}/Robot");
+                if let Some(robot_td) = self.topics.get_mut(&robot_topic) {
+                    robot_td.clear_field2d_sticky();
+                }
+            }
         }
         let removed = self.topics.remove(name);
-        if removed.is_some() {
+        if removed.is_some() || index_changed {
             self.topology_gen = self.topology_gen.wrapping_add(1);
         }
         removed
@@ -1496,7 +1584,7 @@ mod tests {
             .expect("field2 pose");
         assert_eq!(p2.x, 5.0);
 
-        // Changing or removing .type revokes Field2d classification.
+        // Changing or removing .type revokes Field2d classification and clears sticky state.
         store.apply_value(
             "SmartDashboard/Field1/.type",
             NtValue::Str("Other".into()),
@@ -1504,7 +1592,71 @@ mod tests {
             now,
         );
         assert_eq!(store.field2d_pose("SmartDashboard/Field1/Robot"), None);
+        assert!(!store.topics["SmartDashboard/Field1/Robot"].is_pose_source());
+        assert!(store.topics["SmartDashboard/Field1/Robot"]
+            .pose_trail()
+            .is_empty());
+
         store.remove_topic("SmartDashboard/Field2/.type");
         assert_eq!(store.field2d_pose("SmartDashboard/Field2/Robot"), None);
+        assert!(!store.topics["SmartDashboard/Field2/Robot"].is_pose_source());
+        assert!(store.topics["SmartDashboard/Field2/Robot"]
+            .pose_trail()
+            .is_empty());
+    }
+
+    #[test]
+    fn schema_helpers_and_removal_cleanup() {
+        let now = Instant::now();
+        let mut td = TopicData::new("Robot/Pose".into());
+        td.set_type_str(Some("struct:Pose2d".into()));
+        assert!(td.allows_dynamic_registry_decode());
+
+        // Legacy brace schema blocks dynamic registry fallback.
+        td.set_struct_schema("Pose2d{x:double}".into());
+        assert!(!td.allows_dynamic_registry_decode());
+        // Repeating the identical schema is a no-op and preserves parsed_schema.
+        td.set_struct_schema("Pose2d{x:double}".into());
+        assert!(td.parsed_schema.is_some());
+
+        // Known built-in struct with non-brace schema also blocks dynamic fallback.
+        td.set_struct_schema("double a;double b".into());
+        assert!(!td.allows_dynamic_registry_decode());
+
+        // Clearing struct_schema resets cached state and re-allows fallback.
+        td.clear_struct_schema();
+        assert!(td.struct_schema.is_none());
+        assert!(td.parsed_schema.is_none());
+        assert!(td.schema_valid_sig.is_none());
+        assert!(td.allows_dynamic_registry_decode());
+
+        // Custom struct types with semicolon schemas remain eligible.
+        let mut custom = TopicData::new("Robot/Custom".into());
+        custom.set_type_str(Some("struct:Custom".into()));
+        custom.set_struct_schema("double a;int32 b".into());
+        assert!(custom.allows_dynamic_registry_decode());
+
+        // Removing custom schema drops it; removing overridden built-in restores canonical.
+        let mut store = Store::new();
+        let canonical_pose2d = store.schemas["Pose2d"].clone();
+        store.apply_value(
+            ".schema/struct:Custom",
+            NtValue::Raw(b"double a".to_vec()),
+            1,
+            now,
+        );
+        store.apply_value(
+            "/.schema/struct:Pose2d",
+            NtValue::Str("double x".into()),
+            2,
+            now,
+        );
+        assert!(store.schemas.contains_key("Custom"));
+        assert_ne!(store.schemas["Pose2d"], canonical_pose2d);
+
+        store.remove_topic(".schema/struct:Custom");
+        assert!(!store.schemas.contains_key("Custom"));
+        store.remove_topic("/.schema/struct:Pose2d");
+        assert_eq!(store.schemas["Pose2d"], canonical_pose2d);
     }
 }

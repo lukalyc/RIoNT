@@ -24,7 +24,7 @@ it by `scripts/release.sh` when the batch is ready to ship.
   force a full terminal clear and redraw if output is ever corrupted, replacing
   the old unconditional 500 ms reset.
 - **WPILib struct schema registry and dynamic `INSPECT` decoding.** Struct
-  definitions advertised on `.schema/struct:*` topics now decode binary payloads
+  definitions advertised on `/.schema/struct:*` topics now decode binary payloads
   into named `field = value` rows in the `INSPECT` dock, falling back to schema
   leaves and hex when a schema is missing or undecodable.
 - **More WPILib struct and `Field2d` pose types.** Decodes `struct:Pose3d`

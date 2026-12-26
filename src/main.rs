@@ -228,8 +228,10 @@ fn apply_nt_update(app: &mut App, update: NtUpdate, in_flight_values: &AtomicUsi
             if let Some(ts) = type_str {
                 t.set_type_str(Some(ts));
             }
-            if let Some(schema) = struct_schema {
-                t.set_struct_schema(schema);
+            match struct_schema {
+                Some(Some(schema)) => t.set_struct_schema(schema),
+                Some(None) => t.clear_struct_schema(),
+                None => {}
             }
         }
         NtUpdate::TopicRemoved(name) => {

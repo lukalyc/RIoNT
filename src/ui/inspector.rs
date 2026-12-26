@@ -81,7 +81,7 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
             .unwrap_or(std::borrow::Cow::Borrowed("-"));
         lines.push(Line::from(vec![
             dim("Value: "),
-            plain(super::watchlist::ellipsize(&val, w.saturating_sub(8))),
+            plain(ellipsize_right(&val, w.saturating_sub(7))),
         ]));
 
         // Struct topics whose wire value is still Raw(bytes): first try
@@ -91,10 +91,13 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
         // Pre-decoded structs (Pose2d, Pose3d, etc.) keep the plain Value line.
         if let Some(type_str) = t.type_str.as_deref().filter(|s| s.starts_with("struct:")) {
             if let Some(riont_store::store::NtValue::Raw(bytes)) = &t.current {
-                if let Some(fields) =
+                let dynamic_fields = if t.allows_dynamic_registry_decode() {
                     riont_store::schema::decode_dynamic_struct(type_str, bytes, &app.store.schemas)
                         .filter(|fields| !fields.is_empty())
-                {
+                } else {
+                    None
+                };
+                if let Some(fields) = dynamic_fields {
                     let budget = inner.height.saturating_sub(4) as usize;
                     if budget > 0 {
                         let (shown, remaining) = if fields.len() > budget {
@@ -104,17 +107,20 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
                             (fields.len(), 0)
                         };
                         for (name, val) in fields.iter().take(shown) {
+                            if name == "\u{2026}" {
+                                lines.push(Line::from(dim(ellipsize_right(
+                                    &format!("  \u{2026} {}", val),
+                                    w,
+                                ))));
+                                continue;
+                            }
                             let prefix = "  ";
                             let sep = " = ";
                             let val_budget = w.saturating_sub(prefix.len() + sep.len() + 4);
-                            let val_disp = if val.chars().count() > val_budget && val_budget >= 2 {
-                                super::watchlist::ellipsize(val, val_budget)
-                            } else {
-                                val.clone()
-                            };
+                            let val_disp = ellipsize_right(val, val_budget);
                             let val_len = val_disp.chars().count();
                             let name_budget = w.saturating_sub(prefix.len() + sep.len() + val_len);
-                            let name_disp = ellipsize_left(name, name_budget.max(1));
+                            let name_disp = ellipsize_left(name, name_budget);
                             lines.push(Line::from(vec![
                                 plain(prefix),
                                 plain(name_disp),
@@ -123,7 +129,10 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
                             ]));
                         }
                         if remaining > 0 {
-                            lines.push(Line::from(dim(format!("… +{} more", remaining))));
+                            lines.push(Line::from(dim(ellipsize_right(
+                                &format!("… +{} more", remaining),
+                                w,
+                            ))));
                         }
                     }
                 } else {
@@ -171,11 +180,32 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Right-ellipsize to fit within `width` display chars (`""` at 0, `"…"` at 1).
+fn ellipsize_right(s: &str, width: usize) -> String {
+    let n = s.chars().count();
+    if n <= width {
+        return s.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    if width == 1 {
+        return "…".to_string();
+    }
+    format!("{}…", s.chars().take(width - 1).collect::<String>())
+}
+
 /// Left-ellipsize: keep the tail (most specific path segments) visible.
 fn ellipsize_left(s: &str, width: usize) -> String {
     let n = s.chars().count();
-    if n <= width || width < 2 {
+    if n <= width {
         return s.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    if width == 1 {
+        return "…".to_string();
     }
     format!("…{}", s.chars().skip(n - width + 1).collect::<String>())
 }

@@ -745,70 +745,81 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
         ..value_area
     };
 
-    let length = app.field_map.length_m;
-    let mut lines: Vec<Line> = Vec::new();
-    for m in &members {
-        let dot = Span::styled("\u{25cf} ", Style::default().fg(m.color));
-        if m.is_pose_array {
-            let count = match app
-                .store
-                .topics
-                .get(&m.topic)
-                .and_then(|td| td.current.as_ref())
-            {
-                Some(riont_store::store::NtValue::Pose2dArray(poses)) => poses.len(),
-                _ => 0,
-            };
-            lines.push(Line::from(vec![
-                dot,
-                plain(format!("{}  ", m.topic)),
-                bold(format!("{} poses", count)),
-            ]));
-            continue;
-        }
-        match &m.reading {
-            Some(r) => {
-                let dx = if app.config.field.alliance == "red" {
-                    length - r.x
-                } else {
-                    r.x
-                };
-                let readout = match app
+    if legend_area.height > 0 {
+        let max_rows = legend_area.height as usize;
+        let (shown, overflow) = if members.len() > max_rows {
+            let show = max_rows - 1;
+            (show, members.len() - show)
+        } else {
+            (members.len(), 0)
+        };
+        let max_w = legend_area.width as usize;
+        let length = app.field_map.length_m;
+        let mut lines: Vec<Line> = Vec::with_capacity(shown + usize::from(overflow > 0));
+        for m in members.iter().take(shown) {
+            let (readout, readout_is_dim) = if m.is_pose_array {
+                let count = match app
                     .store
                     .topics
                     .get(&m.topic)
                     .and_then(|td| td.current.as_ref())
                 {
-                    Some(riont_store::store::NtValue::Pose3d { z, .. }) => format!(
-                        "x: {:.2} m  y: {:.2} m  z: {:.2} m  theta: {:.1}\u{00b0}",
-                        dx,
-                        r.y,
-                        z,
-                        r.radians.to_degrees()
-                    ),
-                    _ => format!(
-                        "x: {:.2} m  y: {:.2} m  theta: {:.1}",
-                        dx,
-                        r.y,
-                        r.radians.to_degrees()
-                    ),
+                    Some(riont_store::store::NtValue::Pose2dArray(poses)) => poses.len(),
+                    _ => 0,
                 };
-                lines.push(Line::from(vec![
-                    dot,
-                    plain(format!("{}  ", m.topic)),
-                    bold(readout),
-                ]));
-            }
-            None => {
-                lines.push(Line::from(vec![
-                    dot,
-                    plain(format!("{}  ", m.topic)),
-                    dim("no pose estimate"),
-                ]));
-            }
+                (format!("{} poses", count), false)
+            } else {
+                match &m.reading {
+                    Some(r) => {
+                        let dx = if app.config.field.alliance == "red" {
+                            length - r.x
+                        } else {
+                            r.x
+                        };
+                        let text = match app
+                            .store
+                            .topics
+                            .get(&m.topic)
+                            .and_then(|td| td.current.as_ref())
+                        {
+                            Some(riont_store::store::NtValue::Pose3d { z, .. }) => format!(
+                                "x: {:.2} m  y: {:.2} m  z: {:.2} m  theta: {:.1}\u{00b0}",
+                                dx,
+                                r.y,
+                                z,
+                                r.radians.to_degrees()
+                            ),
+                            _ => format!(
+                                "x: {:.2} m  y: {:.2} m  theta: {:.1}\u{00b0}",
+                                dx,
+                                r.y,
+                                r.radians.to_degrees()
+                            ),
+                        };
+                        (text, false)
+                    }
+                    None => ("no pose estimate".to_string(), true),
+                }
+            };
+            lines.push(format_field_view_legend_line(
+                &m.topic,
+                m.color,
+                readout,
+                readout_is_dim,
+                max_w,
+            ));
         }
-    }
-    if legend_area.height > 0 {
+        if overflow > 0 {
+            let more = format!("… +{} more", overflow);
+            let more_disp = if max_w == 0 {
+                String::new()
+            } else if more.chars().count() > max_w {
+                super::watchlist::ellipsize(&more, max_w)
+            } else {
+                more
+            };
+            lines.push(Line::from(dim(more_disp)));
+        }
         f.render_widget(Paragraph::new(lines), legend_area);
     }
     if footer_area.height > 0 {
@@ -819,6 +830,70 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &App) {
             footer_area,
         );
     }
+}
+
+/// Format one `FieldView` legend row to fit within `max_w` columns, keeping
+/// the live readout visible by left-ellipsizing long topic paths (or
+/// right-ellipsizing the readout only when it alone exceeds `max_w`).
+fn format_field_view_legend_line(
+    topic: &str,
+    color: Color,
+    readout: String,
+    readout_is_dim: bool,
+    max_w: usize,
+) -> Line<'static> {
+    if max_w == 0 {
+        return Line::default();
+    }
+    let readout_span = |s: String| {
+        if readout_is_dim {
+            dim(s)
+        } else {
+            bold(s)
+        }
+    };
+    let dot_w = 2usize; // "\u{25cf} "
+    let sep = "  ";
+    let sep_w = 2usize;
+    let topic_w = topic.chars().count();
+    let readout_w = readout.chars().count();
+
+    if dot_w + topic_w + sep_w + readout_w <= max_w {
+        return Line::from(vec![
+            Span::styled("\u{25cf} ", Style::default().fg(color)),
+            plain(format!("{topic}{sep}")),
+            readout_span(readout),
+        ]);
+    }
+    if max_w > dot_w + sep_w + readout_w {
+        let topic_budget = max_w - dot_w - sep_w - readout_w;
+        let topic_disp = if topic_budget >= 2 {
+            format!(
+                "…{}",
+                topic
+                    .chars()
+                    .skip(topic_w - topic_budget + 1)
+                    .collect::<String>()
+            )
+        } else {
+            "…".to_string()
+        };
+        return Line::from(vec![
+            Span::styled("\u{25cf} ", Style::default().fg(color)),
+            plain(format!("{topic_disp}{sep}")),
+            readout_span(readout),
+        ]);
+    }
+    if max_w >= dot_w + readout_w {
+        return Line::from(vec![
+            Span::styled("\u{25cf} ", Style::default().fg(color)),
+            readout_span(readout),
+        ]);
+    }
+    if max_w >= readout_w {
+        return Line::from(readout_span(readout));
+    }
+    Line::from(readout_span(super::watchlist::ellipsize(&readout, max_w)))
 }
 
 #[cfg(test)]
