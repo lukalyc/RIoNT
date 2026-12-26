@@ -9,9 +9,14 @@ mod input;
 mod palette;
 mod presets;
 mod search;
+pub mod text_input;
 mod watchlist;
 
+pub(crate) use helpers::lookup_store_topic;
+#[cfg(test)]
+pub(crate) use helpers::parse_value;
 pub use helpers::resolve_target;
+use text_input::TextInput;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
@@ -35,6 +40,10 @@ pub enum Mode {
     /// watchlist card. `f` opens (from Watchlist focus on a pose card)
     /// and `f`/Esc closes.
     FieldView,
+    /// Option picker popup for NT4 `String Chooser` (SendableChooser) topics.
+    PickOption,
+    /// Full-value scrollable inspection modal (`i` key).
+    ValueView,
 }
 
 /// Keyboard focus: topic tree, watchlist canvas, or top-right HUD preset bar.
@@ -93,9 +102,13 @@ pub enum Command {
     ReconnectNt,
     RestartRobotCode,
     CopyTopicPath,
+    CopyTopicValue,
+    TreeCollapseAll,
+    TreeExpandAll,
+    TreeToggleInternal,
 }
 
-pub const COMMANDS: [(Command, &str); 16] = [
+pub const COMMANDS: [(Command, &str); 20] = [
     (Command::SettingsOpen, "Settings: Open Configuration"),
     (Command::SettingsView, "Settings: View Settings"),
     (Command::SettingsAddTarget, "Settings: Add Robot Target"),
@@ -124,6 +137,10 @@ pub const COMMANDS: [(Command, &str); 16] = [
     (Command::ReconnectNt, "NetworkTables: Reconnect Socket"),
     (Command::RestartRobotCode, "System: Restart Robot Code"),
     (Command::CopyTopicPath, "Copy Active Topic Path"),
+    (Command::CopyTopicValue, "Copy Active Topic Value"),
+    (Command::TreeCollapseAll, "Tree: Collapse All"),
+    (Command::TreeExpandAll, "Tree: Expand All"),
+    (Command::TreeToggleInternal, "Tree: Toggle Internal Topics"),
 ];
 
 /// The focused single-input prompts opened from the palette or preset bar.
@@ -272,29 +289,41 @@ pub struct App {
 
     // modes
     pub mode: Mode,
-    pub query: String,
+    pub query: TextInput,
     /// Matched topic NAMES (score-ordered). Names, never indices into a
     /// sorted_names() snapshot: topics announce/unannounce mid-search, and a
     /// stale index would pin or jump to the WRONG topic.
     pub search_matches: Vec<String>,
     pub search_cursor: usize,
     pub edit_topic: Option<String>,
-    pub edit_input: String,
+    pub edit_input: TextInput,
     pub edit_error: Option<String>,
-    pub connect_input: String,
+    pub connect_input: TextInput,
     /// Connection Picker: highlighted row in the saved-target list.
     pub connect_cursor: usize,
     /// Generic prompt state (mode == Prompt).
     pub prompt_kind: PromptKind,
-    pub prompt_input: String,
+    pub prompt_input: TextInput,
     pub prompt_error: Option<String>,
     /// Slot pending confirmation in `Mode::ConfirmClearPreset`.
     pub clear_preset_slot: Option<usize>,
     /// Shared cursor for the list pickers (PickTarget / PickPreset).
     pub picker_cursor: usize,
-    pub palette_query: String,
+    pub palette_query: TextInput,
     pub palette_matches: Vec<usize>, // indices into COMMANDS
     pub palette_cursor: usize,
+    /// `String Chooser` picker state (`Mode::PickOption`).
+    pub chooser_dir: Option<String>,
+    pub chooser_options: Vec<String>,
+    pub chooser_active: Option<String>,
+    pub chooser_cursor: usize,
+    /// Full-value inspection modal state (`Mode::ValueView`).
+    pub value_view_topic: Option<String>,
+    pub value_view_scroll: usize,
+    pub value_view_max_scroll: Option<usize>,
+    /// When true, topics with any segment starting with `.` or `$` are hidden
+    /// from the tree, search results, and watchlist glob expansion.
+    pub hide_internal_topics: bool,
 
     /// Last rendered HUD dimensions (used to size preset name limits dynamically).
     pub hud_width: u16,
@@ -408,22 +437,30 @@ impl App {
             watchlist_scroll: 0,
             watchlist_vscroll: 0,
             mode: Mode::Normal,
-            query: String::new(),
+            query: TextInput::new(),
             search_matches: Vec::new(),
             search_cursor: 0,
             edit_topic: None,
-            edit_input: String::new(),
+            edit_input: TextInput::new(),
             edit_error: None,
-            connect_input: String::new(),
+            connect_input: TextInput::new(),
             connect_cursor: 0,
             prompt_kind: PromptKind::AddTarget,
-            prompt_input: String::new(),
+            prompt_input: TextInput::new(),
             prompt_error: None,
             clear_preset_slot: None,
             picker_cursor: 0,
-            palette_query: String::new(),
+            palette_query: TextInput::new(),
             palette_matches: Vec::new(),
             palette_cursor: 0,
+            chooser_dir: None,
+            chooser_options: Vec::new(),
+            chooser_active: None,
+            chooser_cursor: 0,
+            value_view_topic: None,
+            value_view_scroll: 0,
+            value_view_max_scroll: None,
+            hide_internal_topics: false,
             hud_width: 120,
             hud_left_width: 72,
             toasts: Vec::new(),
@@ -802,6 +839,7 @@ impl App {
         fnv_u64(&mut h, self.store.topology_gen);
         fnv_usize(&mut h, self.store.topics.len());
         fnv_u64(&mut h, self.topology_gen);
+        fnv_byte(&mut h, u8::from(self.hide_internal_topics));
         fnv_usize(&mut h, self.expanded.len());
         let mut expanded_sum = 0u64;
         for k in &self.expanded {
@@ -819,7 +857,8 @@ impl App {
             !matches!(&*cache, Some((k, _)) if *k == key)
         };
         if needs_rebuild {
-            let rows = crate::ui::tree::build_tree(&self.store, &self.expanded);
+            let rows =
+                crate::ui::tree::build_tree(&self.store, &self.expanded, self.hide_internal_topics);
             *self.tree_cache.borrow_mut() = Some((key, rows));
         }
         let cache = self.tree_cache.borrow();
@@ -856,6 +895,16 @@ impl App {
             }
         }
     }
+}
+
+/// True if any `/`-separated segment of `topic` (ignoring a leading `/`) starts
+/// with `.` or `$` (NT4 metadata/schema/internal entries).
+pub(crate) fn is_internal_topic(topic: &str) -> bool {
+    topic
+        .strip_prefix('/')
+        .unwrap_or(topic)
+        .split('/')
+        .any(|seg| seg.starts_with('.') || seg.starts_with('$'))
 }
 
 pub(super) fn next_field_map_gen() -> u64 {

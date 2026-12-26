@@ -2,6 +2,7 @@
 
 use super::centered_rect;
 use super::hud::fmt_delta;
+use super::sanitize::sanitize_inline;
 use super::theme::{bold, dim, muted, plain, Theme};
 use super::watchlist::short_name;
 use crate::app::App;
@@ -190,14 +191,14 @@ pub(super) fn render_field_card(
         for (i, m) in members.iter().enumerate() {
             let sep = if i > 0 { " " } else { "" };
             let dot = "\u{25cf} ";
-            let name = leaf_name(&m.topic);
+            let name = sanitize_inline(leaf_name(&m.topic));
             let piece_w = sep.chars().count() + dot.chars().count() + name.chars().count();
             if used + piece_w <= max_w {
                 if !sep.is_empty() {
                     spans.push(muted(sep, th));
                 }
                 spans.push(Span::styled(dot, Style::default().fg(m.color)));
-                spans.push(plain(name));
+                spans.push(plain(name.into_owned()));
                 used += piece_w;
             } else {
                 let rem = max_w.saturating_sub(used);
@@ -208,7 +209,7 @@ pub(super) fn render_field_card(
                     }
                     spans.push(Span::styled(dot, Style::default().fg(m.color)));
                     let name_budget = rem - sep.chars().count() - dot.chars().count();
-                    spans.push(plain(super::watchlist::ellipsize(name, name_budget)));
+                    spans.push(plain(super::watchlist::ellipsize(&name, name_budget)));
                 } else if rem >= 1 {
                     spans.push(dim("…", th));
                 }
@@ -710,7 +711,7 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &mut App) {
     let title = if members.len() > 1 {
         format!(" FIELD VIEW - overlay ({} topics) ", members.len())
     } else {
-        format!(" FIELD VIEW - {} ", head)
+        format!(" FIELD VIEW - {} ", sanitize_inline(&head))
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -856,6 +857,7 @@ fn format_field_view_legend_line(
             bold(s)
         }
     };
+    let topic = sanitize_inline(topic);
     let dot_w = 2usize; // "\u{25cf} "
     let sep = "  ";
     let sep_w = 2usize;

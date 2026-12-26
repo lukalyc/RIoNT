@@ -1,6 +1,7 @@
 //! Passive `INSPECT` dock rendering (metadata, schema leaves, hex view).
 
 use super::hud::fmt_delta;
+use super::sanitize::{sanitize_inline, sanitize_inline_cow};
 use super::theme::{dim, muted, plain};
 use crate::app::{App, Focus};
 use ratatui::layout::Rect;
@@ -40,12 +41,19 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
     if path.is_empty() {
         lines.push(Line::from(dim("(no topic selected)", th)));
     } else if !is_topic {
-        lines.push(Line::from(vec![dim("Path:  ", th), plain(&path)]));
-        lines.push(Line::from(dim("(directory)", th)));
-    } else if let Some(t) = app.store.topics.get(&path) {
         lines.push(Line::from(vec![
             dim("Path:  ", th),
-            plain(ellipsize_left(&path, w.saturating_sub(7))),
+            plain(sanitize_inline(&path)),
+        ]));
+        lines.push(Line::from(dim("(directory)", th)));
+        if app.is_chooser_dir(&path) {
+            lines.push(Line::from(dim("Chooser: press e to pick option", th)));
+        }
+    } else if let Some((_, t)) = crate::app::lookup_store_topic(&app.store, &path) {
+        let clean_path = sanitize_inline(&path);
+        lines.push(Line::from(vec![
+            dim("Path:  ", th),
+            plain(ellipsize_left(&clean_path, w.saturating_sub(7))),
         ]));
 
         let flags = match (t.persistent, t.retained) {
@@ -75,15 +83,19 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
             dim(format!("  \u{394} {}", age), th),
         ]));
 
-        let val = t
-            .current
-            .as_ref()
-            .map(|v| v.format_bounded(w))
-            .unwrap_or(std::borrow::Cow::Borrowed("-"));
+        let val = sanitize_inline_cow(
+            t.current
+                .as_ref()
+                .map(|v| v.format_bounded(w))
+                .unwrap_or(std::borrow::Cow::Borrowed("-")),
+        );
         lines.push(Line::from(vec![
             dim("Value: ", th),
             plain(ellipsize_right(&val, w.saturating_sub(7))),
         ]));
+        if app.is_chooser_topic(&path) {
+            lines.push(Line::from(dim("Chooser: press e to pick option", th)));
+        }
 
         // Struct topics whose wire value is still Raw(bytes): first try
         // dynamic decoding against the store's `.schema/struct:*` registry.
@@ -108,20 +120,22 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
                             (fields.len(), 0)
                         };
                         for (name, val) in fields.iter().take(shown) {
+                            let clean_val = sanitize_inline(val);
                             if name == "\u{2026}" {
                                 lines.push(Line::from(dim(
-                                    ellipsize_right(&format!("  \u{2026} {}", val), w),
+                                    ellipsize_right(&format!("  \u{2026} {}", clean_val), w),
                                     th,
                                 )));
                                 continue;
                             }
+                            let clean_name = sanitize_inline(name);
                             let prefix = "  ";
                             let sep = " = ";
                             let val_budget = w.saturating_sub(prefix.len() + sep.len() + 4);
-                            let val_disp = ellipsize_right(val, val_budget);
+                            let val_disp = ellipsize_right(&clean_val, val_budget);
                             let val_len = val_disp.chars().count();
                             let name_budget = w.saturating_sub(prefix.len() + sep.len() + val_len);
-                            let name_disp = ellipsize_left(name, name_budget);
+                            let name_disp = ellipsize_left(&clean_name, name_budget);
                             lines.push(Line::from(vec![
                                 plain(prefix),
                                 plain(name_disp),
@@ -147,9 +161,10 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
                             };
                         if leaves.is_empty() {
                             // Malformed/empty schema: degrade to the raw string.
+                            let clean_schema = sanitize_inline(schema);
                             lines.push(Line::from(vec![
                                 dim("Schema: ", th),
-                                dim(ellipsize_left(schema, w.saturating_sub(8)), th),
+                                dim(ellipsize_left(&clean_schema, w.saturating_sub(8)), th),
                             ]));
                         } else {
                             // Cap the leaf list so a wide schema can't push the
@@ -158,8 +173,8 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
                             for leaf in leaves.iter().take(MAX_SCHEMA_LEAVES) {
                                 lines.push(Line::from(vec![
                                     plain("  "),
-                                    plain(leaf.name.clone()),
-                                    dim(format!(" {}", leaf.ty), th),
+                                    plain(sanitize_inline(&leaf.name).into_owned()),
+                                    dim(format!(" {}", sanitize_inline(&leaf.ty)), th),
                                 ]));
                             }
                             if leaves.len() > MAX_SCHEMA_LEAVES {
@@ -170,8 +185,12 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
                             }
                         }
                     }
-                    for row in hex_rows(bytes) {
+                    let (rows, remaining) = format_hex_dump(bytes, HEX_VIEW_CAP);
+                    for row in rows {
                         lines.push(Line::from(dim(row, th)));
+                    }
+                    if remaining > 0 {
+                        lines.push(Line::from(dim(format!("… +{} bytes", remaining), th)));
                     }
                 }
             }
@@ -217,11 +236,10 @@ pub(super) fn ellipsize_left(s: &str, width: usize) -> String {
 /// past its fixed pane height — rows must never force a scroll or wrap.
 const HEX_VIEW_CAP: usize = 64;
 
-fn hex_rows(bytes: &[u8]) -> Vec<String> {
+pub(super) fn format_hex_dump(bytes: &[u8], cap: usize) -> (Vec<String>, usize) {
     use std::fmt::Write;
-    let shown = &bytes[..bytes.len().min(HEX_VIEW_CAP)];
-    let mut rows =
-        Vec::with_capacity(shown.len().div_ceil(8) + usize::from(bytes.len() > HEX_VIEW_CAP));
+    let shown = &bytes[..bytes.len().min(cap)];
+    let mut rows = Vec::with_capacity(shown.len().div_ceil(8));
     for (i, chunk) in shown.chunks(8).enumerate() {
         let mut row = String::with_capacity(4 + chunk.len() * 3);
         let _ = write!(row, "{:04x}", i * 8);
@@ -230,8 +248,5 @@ fn hex_rows(bytes: &[u8]) -> Vec<String> {
         }
         rows.push(row);
     }
-    if bytes.len() > HEX_VIEW_CAP {
-        rows.push(format!("… +{} bytes", bytes.len() - HEX_VIEW_CAP));
-    }
-    rows
+    (rows, bytes.len().saturating_sub(cap))
 }

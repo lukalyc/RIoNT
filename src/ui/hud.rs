@@ -1,5 +1,6 @@
 //! One-line driver-station HUD with top-right `[1]`–`[9]` preset bar.
 
+use super::sanitize::sanitize_inline;
 use super::theme::{bold, dim, plain, Theme};
 use super::watchlist::ellipsize;
 use crate::app::{App, Focus};
@@ -27,7 +28,7 @@ const OFFLINE_FRAMES: [&str; 4] = [
 
 pub(super) fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, now: std::time::Instant) {
     let th = &app.theme;
-    let ip = app.target.split(':').next().unwrap_or(&app.target);
+    let ip = sanitize_inline(app.target.split(':').next().unwrap_or(&app.target)).into_owned();
     let comm = if app.connected {
         Span::styled(
             format!("CONNECTED ({})", ip),
@@ -199,10 +200,10 @@ fn build_preset_bar(app: &App, avail: usize) -> PresetBarLayout {
             // Priority: hovered slot expands first, then active slot.
             if let Some(hi) = hovered_slot {
                 if let Some(ps) = &slots[hi] {
-                    let disp = display_preset_name(hi, &ps.name);
+                    let disp = sanitize_inline(display_preset_name(hi, &ps.name));
                     if !disp.is_empty() && extra >= 2 {
                         let budget = extra - 1;
-                        let shown = ellipsize(disp, budget);
+                        let shown = ellipsize(&disp, budget);
                         extra -= 1 + shown.chars().count();
                         names[hi] = shown;
                     }
@@ -211,10 +212,10 @@ fn build_preset_bar(app: &App, avail: usize) -> PresetBarLayout {
             if let Some(ai) = active_slot {
                 if Some(ai) != hovered_slot {
                     if let Some(ps) = &slots[ai] {
-                        let disp = display_preset_name(ai, &ps.name);
+                        let disp = sanitize_inline(display_preset_name(ai, &ps.name));
                         if !disp.is_empty() && extra >= 2 {
                             let budget = extra - 1;
-                            let shown = ellipsize(disp, budget);
+                            let shown = ellipsize(&disp, budget);
                             names[ai] = shown;
                         }
                     }
@@ -272,10 +273,10 @@ fn build_preset_bar(app: &App, avail: usize) -> PresetBarLayout {
                 let hovered = hovered_slot == Some(idx);
                 let mut inner = format!("{}", idx + 1);
                 if let Some(ps) = &slots[idx] {
-                    let disp = display_preset_name(idx, &ps.name);
+                    let disp = sanitize_inline(display_preset_name(idx, &ps.name));
                     if !disp.is_empty() {
                         inner.push(':');
-                        inner.push_str(disp);
+                        inner.push_str(&disp);
                     }
                 }
                 if active && preset_dirty {

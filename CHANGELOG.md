@@ -60,6 +60,34 @@ it by `scripts/release.sh` when the batch is ready to ship.
   to dismiss it without disturbing panes behind it. Hold `Shift` (or `Option`
   on macOS) to drag-select text, or set `ui.mouse: false` in `config.json` to
   disable mouse capture completely.
+- **Full-featured modal text editing, pre-filled values, and boolean shorthand.**
+  All input prompts (search, value edit, connect, target/preset prompts, and
+  palette) now support cursor movement (`Left`/`Right`/`Home`/`End`),
+  `Delete`, `Ctrl+A`/`E`/`U`/`K`/`W`, full-selection replacement on edit
+  (press `Enter` untouched on `e` to leave the value unchanged), and `Ctrl+C`
+  to cancel any modal without quitting. Editing pre-fills the topic's full
+  precision (no rounding on doubles) and boolean topics accept `t`/`f`, `1`/`0`,
+  `on`/`off`, and `yes`/`no`.
+- **Interactive `SendableChooser` picker (`e`).** Press `e` on a WPILib
+  `String Chooser` folder (marked `[chooser]` in the tree, with an `INSPECT`
+  hint) or its `selected`/`active`/`default`/`options` topic to open a
+  scrollable option picker highlighting the active choice and publish straight
+  to `<dir>/selected`.
+- **Full-value inspector modal (`i`).** Press `i` on any topic in the tree or
+  watchlist to open a scrollable popup showing full scalar/array values,
+  2-space pretty-printed JSON, or decoded struct fields with an extended hex
+  dump (up to 4,096 bytes for all raw payloads); press `y` to copy the raw
+  value or `i`/`Esc`/`q` to close.
+- **Tree and clipboard palette commands.** Added `Copy Active Topic Value`,
+  `Tree: Collapse All`, `Tree: Expand All`, and `Tree: Toggle Internal Topics`.
+  Off by default; when enabled, the tree title shows `(internal hidden)` and
+  internal metadata topics (`/.schema/*`, `.type`, etc.) are hidden from the
+  tree, search, and glob expansion while remaining ingested for decoding and
+  choosers.
+- **Watchlist reordering (`J`/`K`) and reveal-in-tree (`r`).** Press `J`/`K`
+  in the watchlist to reorder pinned cards/groups (skipping empty globs and
+  collapsed overlays) and press `r` to jump straight to the active card's topic
+  in the tree (with a warning toast if unannounced or filtered).
 
 ### Changed
 
@@ -80,6 +108,20 @@ it by `scripts/release.sh` when the batch is ready to ship.
 - **Inspector `Value:` line keeps the start visible.** Long values (structs,
   arrays, JSON) now right-ellipsize instead of left-ellipsizing in the
   `INSPECT` dock.
+- **Tree directory child counts and glob-pin stars.** Folder rows now show a
+  dim `(count)` suffix and display the amber/dim `* ` pin marker before
+  `[+]`/`[-]` when subtree-pinned.
+- **Responsive priority-ordered status bar and compact modal layouts.** The
+  bottom hint bar now drops lower-priority hints cleanly on narrower terminals
+  instead of clipping mid-token, collapses card hints (`hjkl move`,
+  `x/spc unpin`), and surfaces `i view`, `J/K order`, and `r tree`. Long
+  topic paths in `e` edit mode left-ellipsize so the input box and publish hint
+  stay visible, and the Add Robot Target prompt stacks input and errors cleanly
+  on separate rows.
+- **Capped array inline display summaries.** Large `BooleanArray`,
+  `StringArray`, `DoubleArray`, and `IntArray` values now summarize only a
+  bounded prefix with a `… (+N)` tail so giant NT arrays stay snappy to inspect
+  (press `i` for the full array).
 
 ### Fixed
 
@@ -96,6 +138,9 @@ it by `scripts/release.sh` when the batch is ready to ship.
   wheel speeds in both blue- and red-alliance views.
 - **Narrow field-card legend overflow.** Multi-member overlay card legends now
   ellipsize to the card width instead of overflowing on `90x20` terminals.
+- **ANSI escape and control-character sanitization.** Rendered NT topic names,
+  values, schemas, diagnostics, and toasts now strip ANSI CSI/OSC sequences and
+  control characters so malformed strings cannot corrupt your terminal.
 
 ## [0.9.2] - 2026-11-21
 

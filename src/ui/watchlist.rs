@@ -2,6 +2,7 @@
 
 use super::field::{field_members_ui, render_field_card};
 use super::hud::fmt_delta;
+use super::sanitize::{sanitize_inline, sanitize_inline_cow};
 use super::theme::{bold, dim, muted, plain, Theme};
 use crate::app::{App, Focus};
 use ratatui::layout::Rect;
@@ -24,11 +25,12 @@ pub(super) fn short_name(path: &str, width: usize) -> String {
         },
         None => path,
     };
-    let n = tail.chars().count();
+    let clean = sanitize_inline(tail);
+    let n = clean.chars().count();
     if n > width && width > 1 {
-        format!("…{}", tail.chars().skip(n - width + 1).collect::<String>())
+        format!("…{}", clean.chars().skip(n - width + 1).collect::<String>())
     } else {
-        tail.to_string()
+        clean.into_owned()
     }
 }
 
@@ -54,7 +56,7 @@ fn format_array_elem(v: &riont_store::store::NtValue, idx: usize, out: &mut Stri
         V::IntArray(a) => {
             let _ = write!(out, "{}", a[idx]);
         }
-        V::StringArray(a) => out.push_str(&a[idx]),
+        V::StringArray(a) => out.push_str(&sanitize_inline(&a[idx])),
         _ => {}
     }
 }
@@ -102,16 +104,20 @@ fn value_lines(v: &riont_store::store::NtValue, width: usize, th: &Theme) -> Vec
             Style::default().fg(th.cyan).add_modifier(Modifier::BOLD),
         ))],
         V::Str(_) => {
-            let s = format!("\"{}\"", v.format_bounded(w));
+            let clean = sanitize_inline_cow(v.format_bounded(w));
+            let s = format!("\"{clean}\"");
             vec![Line::from(Span::styled(
                 ellipsize(&s, w),
                 Style::default().fg(th.amber),
             ))]
         }
-        V::Json(_) => vec![Line::from(Span::styled(
-            ellipsize(&v.format_bounded(w.saturating_add(1)), w),
-            Style::default().fg(th.amber),
-        ))],
+        V::Json(_) => {
+            let clean = sanitize_inline_cow(v.format_bounded(w.saturating_add(1)));
+            vec![Line::from(Span::styled(
+                ellipsize(&clean, w),
+                Style::default().fg(th.amber),
+            ))]
+        }
         // Decoded structs (Pose2d, Pose3d, Pose2dArray, ChassisSpeeds,
         // Twist2d, SwerveModuleStates): string-like single-line card, warm
         // amber like strings — each variant's `format()` carries its NAMED
@@ -123,7 +129,7 @@ fn value_lines(v: &riont_store::store::NtValue, width: usize, th: &Theme) -> Vec
         | V::ChassisSpeeds { .. }
         | V::Twist2d { .. }
         | V::SwerveModuleStates(_) => vec![Line::from(Span::styled(
-            ellipsize(&v.format(), w),
+            ellipsize(&sanitize_inline(&v.format()), w),
             Style::default().fg(th.amber),
         ))],
         arr @ (V::BooleanArray(_) | V::DoubleArray(_) | V::IntArray(_) | V::StringArray(_)) => {
@@ -200,7 +206,7 @@ fn value_lines(v: &riont_store::store::NtValue, width: usize, th: &Theme) -> Vec
             }
         }
         V::Raw(_) => vec![Line::from(Span::styled(
-            ellipsize(&v.format(), w),
+            ellipsize(&sanitize_inline(&v.format()), w),
             Style::default().fg(th.muted),
         ))],
     }
@@ -557,7 +563,7 @@ pub(super) fn draw_watchlist(f: &mut Frame, app: &mut App, area: Rect, now: std:
             if let Some((name, total)) = &col.group {
                 let width = w as usize;
                 let mut line = String::with_capacity(width * 3);
-                let _ = write!(line, "─ {} ({}) ", name, total);
+                let _ = write!(line, "─ {} ({}) ", sanitize_inline(name), total);
                 let mut chars = line.chars().count();
                 if chars > width {
                     if let Some((byte_idx, _)) = line.char_indices().nth(width) {

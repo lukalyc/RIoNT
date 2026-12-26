@@ -1,6 +1,19 @@
 //! Stateless value parsing, clipboard, and target resolution helpers.
 
-use riont_store::store::{NtType, NtValue};
+use riont_store::store::{NtType, NtValue, Store, TopicData};
+
+/// Look up a topic in `store` accepting keys stored with or without a leading `/`.
+pub(crate) fn lookup_store_topic<'a>(
+    store: &'a Store,
+    path: &str,
+) -> Option<(&'a String, &'a TopicData)> {
+    let stripped = path.strip_prefix('/').unwrap_or(path);
+    if let Some(pair) = store.topics.get_key_value(stripped) {
+        return Some(pair);
+    }
+    let with_slash = format!("/{stripped}");
+    store.topics.get_key_value(&with_slash)
+}
 
 /// Parse user input into an NtValue, guided by the topic's current type.
 pub(crate) fn parse_value(s: &str, hint: Option<NtType>) -> Result<NtValue, String> {
@@ -9,9 +22,26 @@ pub(crate) fn parse_value(s: &str, hint: Option<NtType>) -> Result<NtValue, Stri
         return Err("empty value".into());
     }
     match hint {
-        Some(NtType::Boolean) | None
-            if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") =>
-        {
+        Some(NtType::Boolean) => {
+            if s.eq_ignore_ascii_case("true")
+                || s.eq_ignore_ascii_case("t")
+                || s == "1"
+                || s.eq_ignore_ascii_case("on")
+                || s.eq_ignore_ascii_case("yes")
+            {
+                Ok(NtValue::Boolean(true))
+            } else if s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("f")
+                || s == "0"
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("no")
+            {
+                Ok(NtValue::Boolean(false))
+            } else {
+                Err("enter true/false (or t/f, 1/0, on/off, yes/no)".into())
+            }
+        }
+        None if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") => {
             Ok(NtValue::Boolean(s.eq_ignore_ascii_case("true")))
         }
         Some(NtType::Int) => s
@@ -23,10 +53,6 @@ pub(crate) fn parse_value(s: &str, hint: Option<NtType>) -> Result<NtValue, Stri
             .map(NtValue::Double)
             .map_err(|_| format!("not a number: {}", s)),
         Some(NtType::Str) => Ok(NtValue::Str(s.to_string())),
-        // Explicit boolean failure BEFORE the catch-all: a bool topic IS
-        // editable, so "only boolean/int/double/string topics are editable"
-        // reads as a lie when it is the INPUT (not the topic) that is invalid.
-        Some(NtType::Boolean) => Err("enter true or false".into()),
         None => {
             // Unknown type: try int, then double, then string.
             if let Ok(i) = s.parse::<i64>() {
@@ -114,5 +140,38 @@ mod tests {
         assert_eq!(cells.len(), 1, "cells: {:?}", cells);
         let members = app.field_members("SmartDashboard/botpose_wpiblue");
         assert_eq!(members.len(), 2, "members: {:?}", members);
+    }
+
+    #[test]
+    fn parse_value_boolean_shorthands_and_strict_untyped_hint() {
+        use super::parse_value;
+        use riont_store::store::NtType;
+
+        for s in ["true", "TRUE", "t", "T", "1", "on", "ON", "yes", " Yes "] {
+            assert_eq!(
+                parse_value(s, Some(NtType::Boolean)),
+                Ok(NtValue::Boolean(true)),
+                "{s:?}"
+            );
+        }
+        for s in ["false", "FALSE", "f", "F", "0", "off", "OFF", "no", " No "] {
+            assert_eq!(
+                parse_value(s, Some(NtType::Boolean)),
+                Ok(NtValue::Boolean(false)),
+                "{s:?}"
+            );
+        }
+        assert_eq!(
+            parse_value("maybe", Some(NtType::Boolean)),
+            Err("enter true/false (or t/f, 1/0, on/off, yes/no)".into())
+        );
+
+        // Untyped topics keep 1/0 as Int and shorthands like "t"/"yes" as Str.
+        assert_eq!(parse_value("1", None), Ok(NtValue::Int(1)));
+        assert_eq!(parse_value("0", None), Ok(NtValue::Int(0)));
+        assert_eq!(parse_value("t", None), Ok(NtValue::Str("t".into())));
+        assert_eq!(parse_value("yes", None), Ok(NtValue::Str("yes".into())));
+        assert_eq!(parse_value("true", None), Ok(NtValue::Boolean(true)));
+        assert_eq!(parse_value("false", None), Ok(NtValue::Boolean(false)));
     }
 }

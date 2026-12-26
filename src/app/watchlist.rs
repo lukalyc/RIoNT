@@ -28,7 +28,6 @@ impl App {
             .any(|s| matches!(s, MatrixSource::Glob(p) if matches_glob(topic, p)))
     }
 
-    #[allow(dead_code)] // wired in PR 4 tree glob-pin folder indicator
     pub fn is_exact_glob_pinned(&self, dir: &str) -> bool {
         self.watchlist
             .iter()
@@ -79,7 +78,11 @@ impl App {
             MatrixSource::Glob(p) => !matches_glob(topic, p),
         });
         if let Some(p) = glob_removed.first() {
-            let cards = self.store.topics_with_prefix(p).count();
+            let cards = self
+                .store
+                .topics_with_prefix(p)
+                .filter(|(n, _)| !self.hide_internal_topics || !is_internal_topic(n))
+                .count();
             self.toast(
                 ToastKind::Info,
                 format!("unpinned glob {}/* ({} cards removed)", p, cards),
@@ -165,6 +168,7 @@ impl App {
         fnv_u64(&mut h, self.store.topology_gen);
         fnv_usize(&mut h, self.store.topics.len());
         fnv_u64(&mut h, self.watchlist_gen);
+        fnv_byte(&mut h, u8::from(self.hide_internal_topics));
         fnv_usize(&mut h, self.watchlist.len());
         for src in &self.watchlist {
             match src {
@@ -193,11 +197,11 @@ impl App {
         h
     }
 
-    fn build_watchlist_grouped(&self) -> Vec<(String, Option<String>)> {
-        let raw = self.watchlist_cells_raw();
+    fn watchlist_grouped_with_sources(&self) -> Vec<(String, Option<String>, usize)> {
+        let raw = self.watchlist_cells_raw_with_sources();
         let mut overlay_seen = false;
         raw.into_iter()
-            .filter(|(c, _)| {
+            .filter(|(c, _, _)| {
                 if self.is_field_card(c) && self.config.field.overlay_topics.iter().any(|t| t == c)
                 {
                     if overlay_seen {
@@ -207,6 +211,13 @@ impl App {
                 }
                 true
             })
+            .collect()
+    }
+
+    fn build_watchlist_grouped(&self) -> Vec<(String, Option<String>)> {
+        self.watchlist_grouped_with_sources()
+            .into_iter()
+            .map(|(c, p, _)| (c, p))
             .collect()
     }
 
@@ -229,27 +240,133 @@ impl App {
 
     /// Pinned topics in display order WITHOUT overlay collapsing, each
     /// tagged with the folder pin (glob prefix) it came from — None for
-    /// explicitly pinned topics. Uses `BTreeMap::range` for O(log T + K) globs.
-    fn watchlist_cells_raw(&self) -> Vec<(String, Option<String>)> {
-        let mut out: Vec<(String, Option<String>)> = Vec::new();
+    /// explicitly pinned topics — and its owning `MatrixSource` index.
+    /// Uses `BTreeMap::range` for O(log T + K) globs.
+    fn watchlist_cells_raw_with_sources(&self) -> Vec<(String, Option<String>, usize)> {
+        let mut out: Vec<(String, Option<String>, usize)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for src in &self.watchlist {
+        for (src_idx, src) in self.watchlist.iter().enumerate() {
             match src {
                 MatrixSource::Topic(t) => {
                     if seen.insert(t.clone()) {
-                        out.push((t.clone(), None));
+                        out.push((t.clone(), None, src_idx));
                     }
                 }
                 MatrixSource::Glob(prefix) => {
                     for (n, _) in self.store.topics_with_prefix(prefix) {
+                        if self.hide_internal_topics && is_internal_topic(n) {
+                            continue;
+                        }
                         if seen.insert(n.clone()) {
-                            out.push((n.clone(), Some(prefix.clone())));
+                            out.push((n.clone(), Some(prefix.clone()), src_idx));
                         }
                     }
                 }
             }
         }
         out
+    }
+
+    fn watchlist_cells_raw(&self) -> Vec<(String, Option<String>)> {
+        self.watchlist_cells_raw_with_sources()
+            .into_iter()
+            .map(|(c, p, _)| (c, p))
+            .collect()
+    }
+
+    /// Expand `topic`'s ancestors, focus the tree, and move the tree cursor
+    /// onto `topic`. Returns `false` with a warning when missing or filtered.
+    pub(super) fn reveal_in_tree(&mut self, topic: &str) -> bool {
+        if lookup_store_topic(&self.store, topic).is_none() {
+            self.toast(ToastKind::Warn, "topic no longer announced");
+            return false;
+        }
+        if self.hide_internal_topics && is_internal_topic(topic) {
+            self.toast(
+                ToastKind::Warn,
+                "topic is hidden (internal topics filtered)",
+            );
+            return false;
+        }
+        self.expand_ancestors(topic);
+        self.mode = Mode::Normal;
+        self.focus = Focus::Tree;
+        let norm = topic.strip_prefix('/').unwrap_or(topic);
+        if let Some(pos) =
+            self.with_tree_rows(|rows| rows.iter().position(|r| r.is_topic && r.path == norm))
+        {
+            self.tree_cursor = pos;
+        }
+        true
+    }
+
+    /// Swap the active card's owning `MatrixSource` with the next (`forward`)
+    /// or previous visible `MatrixSource`, keeping the cursor on the moved card.
+    pub(super) fn move_watchlist_source(&mut self, forward: bool) {
+        let entries = self.watchlist_grouped_with_sources();
+        let Some((moved_topic, _, cur_src)) = entries.get(self.watchlist_cursor).cloned() else {
+            return;
+        };
+        let mut visible_srcs: Vec<usize> = Vec::with_capacity(entries.len());
+        for &(_, _, src_idx) in &entries {
+            if visible_srcs.last().copied() != Some(src_idx) {
+                visible_srcs.push(src_idx);
+            }
+        }
+        let Some(pos) = visible_srcs.iter().position(|&idx| idx == cur_src) else {
+            return;
+        };
+        let target_src = if forward {
+            let Some(&next) = visible_srcs.get(pos + 1) else {
+                return;
+            };
+            next
+        } else {
+            if pos == 0 {
+                return;
+            }
+            visible_srcs[pos - 1]
+        };
+        let moved_was_overlay = self.is_field_card(&moved_topic)
+            && self
+                .config
+                .field
+                .overlay_topics
+                .iter()
+                .any(|t| t == &moved_topic);
+        self.watchlist.swap(cur_src, target_src);
+        self.bump_watchlist_gen();
+        let old_cursor = self.watchlist_cursor;
+        let new_idx = self.with_watchlist_grouped(|g| {
+            g.iter().position(|(t, _)| t == &moved_topic).or_else(|| {
+                if moved_was_overlay {
+                    g.iter().position(|(t, _)| {
+                        self.is_field_card(t)
+                            && self.config.field.overlay_topics.iter().any(|x| x == t)
+                    })
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(idx) = new_idx {
+            self.watchlist_cursor = idx;
+        } else {
+            self.clamp_watchlist_cursor();
+        }
+        if self.watchlist_cursor != old_cursor {
+            let cols = self.watch_cols_layout();
+            let old_col = cols
+                .iter()
+                .position(|(s, cnt)| old_cursor >= *s && old_cursor < s + cnt);
+            let new_col = cols.iter().position(|(s, cnt)| {
+                self.watchlist_cursor >= *s && self.watchlist_cursor < s + cnt
+            });
+            if old_col != new_col {
+                self.watchlist_vscroll = 0;
+            }
+        }
+        self.persist_watchlist();
     }
 
     /// The topics drawn together on the field card that `topic` belongs
