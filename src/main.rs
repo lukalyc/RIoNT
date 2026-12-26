@@ -8,7 +8,7 @@ mod ui;
 #[cfg(test)]
 mod tests_tui;
 
-use riont_nt4::{channel, command_channel, run_client, NtUpdate};
+use riont_nt4::{channel, command_channel, run_client_with_budget, NtUpdate};
 
 use app::{App, UiAction};
 use crossterm::{
@@ -17,7 +17,9 @@ use crossterm::{
     ExecutableCommand,
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
-use std::io::stdout;
+use std::io::{stdout, BufWriter, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// CLI: `riont 9986` (team number) or `riont 172.22.11.2` (direct IP).
@@ -32,32 +34,40 @@ struct Cli {
     target: Option<String>,
 }
 
-pub(crate) fn trace(msg: &str) {
-    if std::env::var("RIONT_TRACE")
-        .map(|v| v == "1")
-        .unwrap_or(false)
-    {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("riont-trace.log")
-        {
-            let _ = writeln!(f, "{}", msg);
+fn trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RIONT_TRACE")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
+fn trace_args(args: std::fmt::Arguments<'_>) {
+    static WRITER: Mutex<Option<BufWriter<std::fs::File>>> = Mutex::new(None);
+    if let Ok(mut guard) = WRITER.lock() {
+        if guard.is_none() {
+            *guard = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("riont-trace.log")
+                .ok()
+                .map(BufWriter::new);
+        }
+        if let Some(w) = guard.as_mut() {
+            let _ = w.write_fmt(args);
+            let _ = w.write_all(b"\n");
+            let _ = w.flush();
         }
     }
 }
 
-fn resolve_target(arg: Option<String>) -> String {
-    match arg {
-        Some(t) => crate::app::resolve_target(&t),
-        // No argument: fall back to the last successfully connected target
-        // (config.json), then the USB tether address.
-        None => {
-            let (config, _) = config::Config::load();
-            config.last_target.unwrap_or_else(|| "172.22.11.2".into())
+macro_rules! trace {
+    ($($arg:tt)*) => {
+        if trace_enabled() {
+            trace_args(format_args!($($arg)*));
         }
-    }
+    };
 }
 
 /// Append one panic record to `<dir>/riont-debug.log` — the same file the
@@ -70,14 +80,13 @@ pub(crate) fn append_panic_evidence(
     msg: &str,
     location: &str,
     backtrace: &str,
-) {
-    use std::io::Write;
+) -> bool {
     let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join("riont-debug.log"))
     else {
-        return; // cannot open the log: silently give up, still delegate
+        return false; // cannot open the log: caller may try fallback dir
     };
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -87,6 +96,15 @@ pub(crate) fn append_panic_evidence(
     let _ = writeln!(f, "message: {}", msg);
     let _ = writeln!(f, "location: {}", location);
     let _ = writeln!(f, "backtrace:\n{}", backtrace);
+    true
+}
+
+fn panic_fallback_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(home).join(".config").join("riont"))
 }
 
 /// A double-clicked .exe on Windows opens a console that closes the
@@ -110,39 +128,157 @@ fn install_panic_hook() {
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "<unknown>".to_string());
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
-        append_panic_evidence(std::path::Path::new("."), &msg, &location, &backtrace);
+        if !append_panic_evidence(std::path::Path::new("."), &msg, &location, &backtrace) {
+            if let Some(dir) = panic_fallback_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                append_panic_evidence(&dir, &msg, &location, &backtrace);
+            }
+        }
         default_hook(info);
     }));
 }
 
 fn main() -> anyhow::Result<()> {
     install_panic_hook();
-    trace("main start");
+    trace!("main start");
     let cli = <Cli as clap::Parser>::parse();
-    let target = resolve_target(cli.target);
-    trace(&format!("target resolved: {}", target));
+    let (loaded_cfg, loaded_err) = config::Config::load();
+    let target = match cli.target {
+        Some(t) => crate::app::resolve_target(&t),
+        // No argument: fall back to the last successfully connected target
+        // (config.json), then the USB tether address.
+        None => loaded_cfg
+            .last_target
+            .clone()
+            .unwrap_or_else(|| "172.22.11.2".into()),
+    };
+    trace!("target resolved: {}", target);
 
     // Runtime + channels: UI never blocks on the network.
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()?;
 
-    rt.block_on(async_main(&target))
+    rt.block_on(async_main(target, loaded_cfg, loaded_err))
 }
 
-async fn async_main(target: &str) -> anyhow::Result<()> {
-    trace("async_main entered");
-    let target = target.to_string();
+fn apply_nt_update(app: &mut App, update: NtUpdate, in_flight_values: &AtomicUsize) {
+    match update {
+        NtUpdate::Connecting => {
+            // An attempt is in flight: the link is down, and the last
+            // session's RUNTIME stays frozen until a session actually connects.
+            app.set_disconnected();
+        }
+        NtUpdate::Connected { server_info } => {
+            app.set_connected(server_info);
+            // Remember the ACTUALLY connected target in config.json for the
+            // next run (Connection Picker MRU ordering). NOT the launch target:
+            // after a picker retarget the two differ, and persisting the launch
+            // one silently drags the next launch back to a stale address.
+            app.config.last_target = Some(app.target.clone());
+            app.save_config_sync_warn();
+        }
+        // The client already logged the reason (debug log); the HUD only needs
+        // the state change — a disconnect is normal here (RIONT retries
+        // forever), not an error to shout.
+        NtUpdate::Disconnected => app.set_disconnected(),
+        NtUpdate::LinkDiagnostic { category, detail } => {
+            app.set_link_diagnostic(category, detail);
+        }
+        NtUpdate::Values(batch) => {
+            let mut cur = in_flight_values.load(Ordering::Acquire);
+            while cur > 0 {
+                match in_flight_values.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+            let now = Instant::now();
+            app.apply_values(batch, now);
+        }
+        NtUpdate::TopicMeta {
+            name,
+            id,
+            data_type,
+            persistent,
+            retained,
+            type_str,
+            struct_schema,
+        } => {
+            app.mark_topic_announced(&name);
+            let t = app.store.ensure(&name);
+            if id != u64::MAX {
+                t.id = id;
+            }
+            if let Some(dt) = data_type {
+                t.data_type = dt;
+            }
+            if let Some(p) = persistent {
+                t.persistent = p;
+            }
+            if let Some(r) = retained {
+                t.retained = r;
+            }
+            if let Some(ts) = type_str {
+                t.set_type_str(Some(ts));
+            }
+            if let Some(schema) = struct_schema {
+                t.set_struct_schema(schema);
+            }
+        }
+        NtUpdate::TopicRemoved(name) => {
+            app.store.remove_topic(&name);
+            app.clear_fms_if_removed(&name);
+        }
+        NtUpdate::PublishVerified {
+            topic,
+            written,
+            actual,
+        } => {
+            app.on_publish_verified(&topic, &written, &actual);
+        }
+        // The clock offset is engine-internal: it tunes clock-synced publishes
+        // and never reaches the HUD.
+        NtUpdate::ClockOffset(_) => {}
+    }
+}
+
+const FRAME_COALESCE: Duration = Duration::from_millis(16);
+// Mirrors `ui::hud::DOT_STEP_MS` (private to `ui::hud`) so the offline
+// heartbeat wakes up once per dot-animation step without 400-on-200 aliasing.
+const DISCONNECTED_DOT_STEP_MS: u128 = 400;
+
+fn disconnected_dot_bucket() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() / DISCONNECTED_DOT_STEP_MS)
+        .unwrap_or(0)
+}
+
+async fn async_main(
+    target: String,
+    loaded_cfg: config::Config,
+    loaded_err: Option<String>,
+) -> anyhow::Result<()> {
+    trace!("async_main entered");
     let (update_tx, mut update_rx) = channel();
     let (cmd_tx, cmd_rx) = command_channel();
-    // Background product operations (SSH restart) report back as toasts.
+    // Background product operations (SSH restart, config saves) report back as toasts.
     let (toast_tx, mut toast_rx) =
         tokio::sync::mpsc::unbounded_channel::<(app::ToastKind, String)>();
-    let handle = tokio::spawn(run_client(
+    let in_flight_values = Arc::new(AtomicUsize::new(0));
+    let handle = tokio::spawn(run_client_with_budget(
         target.clone(),
         update_tx,
         cmd_tx.clone(),
         cmd_rx,
+        Some(in_flight_values.clone()),
     ));
 
     // Headless test mode: fixed viewport, keystroke script on stdin, ANSI
@@ -159,8 +295,8 @@ async fn async_main(target: &str) -> anyhow::Result<()> {
                 Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
             })
             .unwrap_or((120u16, 36u16));
-        trace("headless terminal");
-        let backend = CrosstermBackend::new(stdout());
+        trace!("headless terminal");
+        let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, stdout()));
         let terminal = Terminal::with_options(
             backend,
             ratatui::TerminalOptions {
@@ -189,7 +325,7 @@ async fn async_main(target: &str) -> anyhow::Result<()> {
                     continue;
                 }
                 for token in line.split('\u{1f}') {
-                    trace(&format!("input token: {:?}", token));
+                    trace!("input token: {:?}", token);
                     match token {
                         "" => continue,
                         "TAB" | "RET" | "ESC" | "SPC" | "UP" | "DOWN" | "LEFT" | "RIGHT" => {
@@ -228,13 +364,13 @@ async fn async_main(target: &str) -> anyhow::Result<()> {
         });
         (terminal, key_rx, true)
     } else {
-        trace("before raw mode");
+        trace!("before raw mode");
         enable_raw_mode()?;
         stdout().execute(EnterAlternateScreen)?;
-        trace("raw mode ok");
-        let backend = CrosstermBackend::new(stdout());
+        trace!("raw mode ok");
+        let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, stdout()));
         let terminal = Terminal::new(backend)?;
-        trace("terminal ready");
+        trace!("terminal ready");
         let (key_tx, key_rx) = tokio::sync::mpsc::unbounded_channel();
         // Keyboard events on a dedicated OS thread -> unbounded channel.
         std::thread::spawn(move || loop {
@@ -255,163 +391,165 @@ async fn async_main(target: &str) -> anyhow::Result<()> {
         (terminal, key_rx, false)
     };
 
-    let mut app = App::new(target.clone());
+    let mut app = App::from_loaded_config(target, loaded_cfg, loaded_err);
+    let saver = ops::ConfigSaver::spawn(config::Config::path(), toast_tx.clone());
+    app.attach_config_saver(saver);
 
-    // ~120 fps ceiling; ratatui's diffing keeps redraws cheap. Actual work
-    // happens only when something changed.
-    let mut tick = tokio::time::interval(Duration::from_millis(8));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_draw = Instant::now();
-    let mut last_forced_repaint = Instant::now();
+    // Dirty-driven loop: housekeeping runs at 5 Hz; redraws fire immediately on
+    // keys/resize and otherwise coalesce to ~60 fps with liveness heartbeats.
+    let mut housekeeping = tokio::time::interval(Duration::from_millis(200));
+    housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut dirty = true;
+    let mut last_draw = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let mut force_immediate = true;
+    let mut last_dot_bucket: Option<u128> = None;
 
-    let result = loop {
+    let result = 'main: loop {
         tokio::select! {
-            // keyboard
+            // keyboard / resize
             maybe_key = key_rx.recv() => {
-                let key = match maybe_key {
+                let first_key = match maybe_key {
                     Some(k) => k,
-                    None => break Ok(()),
+                    None => break 'main Ok(()),
                 };
-                trace(&format!("key: {:?} mode-before {:?}", key, app.mode));
-                if key.code == KeyCode::F(24) {
-                    // resize marker: fall through, tick redraws anyway
-                } else {
-                    match app.handle_key(key) {
-                        UiAction::Quit => break Ok(()),
-                        UiAction::Client(cmd) => {
-                            cmd_tx.send(cmd).ok();
-                        }
-                        UiAction::RestartRobotCode { host, user, cmd } => {
-                            ops::spawn_restart(toast_tx.clone(), host, user, cmd);
-                        }
-                        UiAction::OpenEditor(path) => {
-                            match run_editor(&path, &mut terminal, headless) {
-                                Err(e) => {
-                                    app.toast(app::ToastKind::Error, format!("editor: {}", e));
-                                }
-                                Ok(()) => {
-                                    // The user just saved config.json in
-                                    // $EDITOR: reload it, otherwise the
-                                    // round-trip is a silent no-op until the
-                                    // next launch.
-                                    let (cfg, err) = config::Config::load();
-                                    app.config = cfg;
-                                    // A new walls_file/map may have been set
-                                    // in the editor — re-resolve geometry.
-                                    app.reload_field_map();
-                                    match err {
-                                        None => {
-                                            app.toast(app::ToastKind::Success, "config reloaded");
-                                        }
-                                        Some(e) => {
-                                            app.toast(
-                                                app::ToastKind::Error,
-                                                format!(
-                                                    "config invalid: {} — fix before restarting",
-                                                    e
-                                                ),
-                                            );
+                let mut next = Some(first_key);
+                while let Some(key) = next {
+                    trace!("key: {:?} mode-before {:?}", key, app.mode);
+                    if key.code == KeyCode::F(24) {
+                        // resize marker: redraw immediately
+                    } else {
+                        match app.handle_key(key) {
+                            UiAction::Quit => break 'main Ok(()),
+                            UiAction::Client(cmd) => {
+                                cmd_tx.send(cmd).ok();
+                            }
+                            UiAction::RestartRobotCode { host, user, cmd } => {
+                                ops::spawn_restart(toast_tx.clone(), host, user, cmd);
+                            }
+                            UiAction::ClearTerminal => {
+                                terminal.clear()?;
+                            }
+                            UiAction::OpenEditor(path) => {
+                                app.flush_config_saver();
+                                match run_editor(&path, &mut terminal, headless) {
+                                    Err(e) => {
+                                        app.toast(app::ToastKind::Error, format!("editor: {}", e));
+                                    }
+                                    Ok(()) => {
+                                        // The user just saved config.json in
+                                        // $EDITOR: reload it, otherwise the
+                                        // round-trip is a silent no-op until
+                                        // the next launch.
+                                        let (cfg, err) = config::Config::load();
+                                        match err {
+                                            None => {
+                                                app.config = cfg;
+                                                // A new walls_file/map may have
+                                                // been set in the editor —
+                                                // re-resolve geometry and
+                                                // refresh cached watchlist views.
+                                                app.reload_field_map();
+                                                app.bump_watchlist_gen();
+                                                app.toast(
+                                                    app::ToastKind::Success,
+                                                    "config reloaded",
+                                                );
+                                            }
+                                            Some(e) => {
+                                                // Mark corrupt so the next routine save/connect
+                                                // backs up the broken-but-fixable config.json to
+                                                // config.json.bak before overwriting it.
+                                                app.config.was_corrupt = true;
+                                                app.toast(
+                                                    app::ToastKind::Error,
+                                                    format!(
+                                                        "config invalid: {} — keeping previous config; fix before restarting",
+                                                        e
+                                                    ),
+                                                );
+                                            }
                                         }
                                     }
                                 }
+                                break;
                             }
+                            UiAction::None => {}
                         }
-                        UiAction::None => {}
                     }
+                    trace!("mode-after {:?} query {:?}", app.mode, app.query);
+                    next = key_rx.try_recv().ok();
                 }
-                trace(&format!("mode-after {:?} query {:?}", app.mode, app.query));
+                dirty = true;
+                force_immediate = true;
             }
             // network updates
             Some(update) = update_rx.recv() => {
-                match update {
-                    NtUpdate::Connecting => {
-                        // An attempt is in flight: the link is down, and the
-                        // last session's RUNTIME stays frozen until a session
-                        // actually connects.
-                        app.set_disconnected();
+                apply_nt_update(&mut app, update, &in_flight_values);
+                for _ in 0..255 {
+                    match update_rx.try_recv() {
+                        Ok(more) => apply_nt_update(&mut app, more, &in_flight_values),
+                        Err(_) => break,
                     }
-                    NtUpdate::Connected { server_info } => {
-                        app.set_connected(server_info);
-                        // Remember the ACTUALLY connected target in
-                        // config.json for the next run (Connection Picker
-                        // MRU ordering). NOT the launch target: after a
-                        // picker retarget the two differ, and persisting
-                        // the launch one silently drags the next launch
-                        // back to a stale address (observed: RIONT kept
-                        // re-trying a closed simulation after the operator
-                        // had moved to the robot).
-                        app.config.last_target = Some(app.target.clone());
-                        if let Err(e) = app.config.save() {
-                            app.toast(app::ToastKind::Warn, format!("save config: {}", e));
-                        }
-                    }
-                    // The client already logged the reason (debug log); the
-                    // HUD only needs the state change — a disconnect is normal
-                    // here (RIONT retries forever), not an error to shout.
-                    NtUpdate::Disconnected => app.set_disconnected(),
-                    NtUpdate::Values(batch) => {
-                        let now = Instant::now();
-                        app.apply_values(batch, now);
-                    }
-                    NtUpdate::TopicMeta { name, id, data_type, persistent, retained, type_str, struct_schema } => {
-                        let t = app.store.ensure(&name);
-                        if id != u64::MAX {
-                            t.id = id;
-                        }
-                        if let Some(dt) = data_type {
-                            t.data_type = dt;
-                        }
-                        if let Some(p) = persistent {
-                            t.persistent = p;
-                        }
-                        if let Some(r) = retained {
-                            t.retained = r;
-                        }
-                        if type_str.is_some() {
-                            t.type_str = type_str;
-                        }
-                        if struct_schema.is_some() {
-                            t.struct_schema = struct_schema;
-                        }
-                    }
-                    NtUpdate::TopicRemoved(name) => {
-                        app.store.topics.remove(&name);
-                    }
-                    NtUpdate::PublishVerified { topic, written, actual } => {
-                        app.on_publish_verified(&topic, &written, &actual);
-                    }
-                    // The clock offset is engine-internal: it tunes
-                    // clock-synced publishes and never reaches the HUD.
-                    NtUpdate::ClockOffset(_) => {}
                 }
+                dirty = true;
             }
-            // background product operations (SSH restart) reporting toasts
+            // background product operations (SSH restart, config saves)
             Some((kind, msg)) = toast_rx.recv() => {
                 app.toast(kind, msg);
-            }
-            // tick
-            _ = tick.tick() => {
-                app.prune_toasts();
-                if last_draw.elapsed() >= Duration::from_millis(8) {
-                    trace(&format!("draw mode={:?} topics={}", app.mode, app.store.topics.len()));
-                    // Every 500 ms force a full repaint: ratatui only emits
-                    // changed cells, so this keeps the screen honest if a
-                    // terminal glitches, and guarantees a heartbeat.
-                    if last_forced_repaint.elapsed() >= Duration::from_millis(500) {
-                        terminal.current_buffer_mut().reset();
-                        last_forced_repaint = Instant::now();
-                    }
-                    terminal.draw(|f| {
-                        ui::draw(f, &mut app);
-                    })?;
-                    last_draw = Instant::now();
+                while let Ok((k, m)) = toast_rx.try_recv() {
+                    app.toast(k, m);
                 }
+                dirty = true;
+            }
+            // housekeeping & heartbeats
+            _ = housekeeping.tick() => {
+                let toasts_before = app.toasts.len();
+                app.prune_toasts();
+                if app.toasts.len() != toasts_before {
+                    dirty = true;
+                }
+                if app.maybe_reconcile_stale_topics(Instant::now()) {
+                    dirty = true;
+                }
+                if !app.connected {
+                    let bucket = disconnected_dot_bucket();
+                    if last_dot_bucket != Some(bucket) {
+                        dirty = true;
+                    }
+                }
+                if (app.connected || !app.toasts.is_empty())
+                    && last_draw.elapsed() >= Duration::from_millis(250)
+                {
+                    dirty = true;
+                }
+            }
+            // coalesce isolated updates/toasts to ~60 fps instead of waiting for housekeeping
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                last_draw + FRAME_COALESCE,
+            )), if dirty && !force_immediate => {}
+        }
+
+        if dirty && (force_immediate || last_draw.elapsed() >= FRAME_COALESCE) {
+            trace!("draw mode={:?} topics={}", app.mode, app.store.topics.len());
+            let draw_dot_bucket = (!app.connected).then(disconnected_dot_bucket);
+            terminal.draw(|f| {
+                ui::draw(f, &mut app);
+            })?;
+            dirty = false;
+            force_immediate = false;
+            last_draw = Instant::now();
+            if let Some(bucket) = draw_dot_bucket {
+                last_dot_bucket = Some(bucket);
             }
         }
     };
 
     // Teardown.
+    app.flush_config_saver();
     handle.abort();
+    let _ = terminal.backend_mut().flush();
     if !key_tx_closed && !headless {
         disable_raw_mode()?;
         stdout().execute(LeaveAlternateScreen)?;
@@ -422,9 +560,9 @@ async fn async_main(target: &str) -> anyhow::Result<()> {
 /// Suspend the TUI, open `path` in the user's editor ($VISUAL / $EDITOR,
 /// falling back to notepad on Windows / vi elsewhere), then restore the
 /// terminal. Blocking by design: the user is editing the config.
-fn run_editor(
+fn run_editor<W: Write>(
     path: &std::path::Path,
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    terminal: &mut Terminal<CrosstermBackend<W>>,
     headless: bool,
 ) -> anyhow::Result<()> {
     if headless {
@@ -440,6 +578,7 @@ fn run_editor(
             }
         });
 
+    let _ = terminal.backend_mut().flush();
     disable_raw_mode()?;
     stdout().execute(LeaveAlternateScreen)?;
     let status = std::process::Command::new(&editor)

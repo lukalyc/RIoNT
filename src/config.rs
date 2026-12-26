@@ -233,25 +233,54 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::path();
+        self.save_to(&Self::path())
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
         // Data-loss guard: if this in-memory config came from the
         // defaults-on-parse-error path, writing it would replace the
         // user's (fixable) file with defaults. Back the original up to
         // config.json.bak first; if it parses now the user already fixed
         // it in $EDITOR, and a plain overwrite of a valid file is fine.
         if self.was_corrupt {
-            if let Ok(txt) = std::fs::read_to_string(&path) {
+            if let Ok(txt) = std::fs::read_to_string(path) {
                 if serde_json::from_str::<Config>(&txt).is_err() {
                     let bak = path.with_extension("json.bak");
-                    std::fs::copy(&path, &bak).map_err(|e| e.to_string())?;
+                    std::fs::copy(path, &bak).map_err(|e| e.to_string())?;
                 }
             }
         }
-        if let Some(dir) = path.parent() {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if dir != std::path::Path::new(".") {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let txt = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, txt).map_err(|e| e.to_string())
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("config");
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("{}.{}.{}.tmp", fname, std::process::id(), seq));
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(txt.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        })();
+        if written.is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+        // Guard against transient Windows Defender/indexer locks on the
+        // destination (non-atomic fallback traded for pit responsiveness).
+        std::fs::write(path, txt).map_err(|e| e.to_string())
     }
 
     /// Saved targets for the picker, most recently used first.
@@ -420,5 +449,91 @@ mod tests {
             parsed.field.disable_pose_topics,
             vec!["Drive/Pose2d".to_string()]
         );
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "riont-config-{}-{}-{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn save_to_writes_atomically_without_leftover_tmp() {
+        let dir = TempDir::new("atomic");
+        let path = dir.0.join("config.json");
+
+        let mut cfg = Config::with_defaults();
+        cfg.last_target = Some("10.0.0.2".into());
+        cfg.save_to(&path).expect("initial save");
+
+        cfg.last_target = Some("10.1.2.2".into());
+        cfg.save_to(&path).expect("overwrite save");
+
+        let txt = std::fs::read_to_string(&path).expect("read config");
+        let parsed: Config = serde_json::from_str(&txt).expect("parse config");
+        assert_eq!(parsed.last_target.as_deref(), Some("10.1.2.2"));
+
+        let entries: Vec<String> = std::fs::read_dir(&dir.0)
+            .expect("read temp dir")
+            .map(|e| {
+                e.expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(entries, vec!["config.json".to_string()]);
+    }
+
+    #[test]
+    fn save_to_concurrent_saves_do_not_collide_or_leave_tmp() {
+        let dir = TempDir::new("concurrent");
+        let path = dir.0.join("config.json");
+
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let target = path.clone();
+                s.spawn(move || {
+                    for j in 0..10 {
+                        let mut cfg = Config::with_defaults();
+                        cfg.last_target = Some(format!("10.{}.{}.2", i, j));
+                        cfg.save_to(&target).expect("concurrent save");
+                    }
+                });
+            }
+        });
+
+        let txt = std::fs::read_to_string(&path).expect("read config");
+        let parsed: Config = serde_json::from_str(&txt).expect("parse valid json");
+        assert!(parsed.last_target.is_some());
+
+        let entries: Vec<String> = std::fs::read_dir(&dir.0)
+            .expect("read temp dir")
+            .map(|e| {
+                e.expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(entries, vec!["config.json".to_string()]);
     }
 }

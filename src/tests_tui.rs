@@ -2213,3 +2213,161 @@ fn preset_bar_hover_styles_and_suppresses_redundant_slot_name() {
     assert!(l0.contains("[3]"), "{l0}");
     assert!(!l0.contains("[3:"), "{l0}");
 }
+
+// ---------------------------------------------------------------------------
+// PR 1 optimization & correctness regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn array_needs_two_lines_is_bounded_on_large_double_array() {
+    use crate::ui::array_needs_two_lines;
+    let huge = NtValue::DoubleArray(vec![1.234; 10_000]);
+    assert!(array_needs_two_lines(&huge, 40));
+    assert!(!array_needs_two_lines(&huge, 500));
+    let small = NtValue::DoubleArray(vec![1.0, 2.0]);
+    assert!(!array_needs_two_lines(&small, 30));
+}
+
+#[test]
+fn caches_invalidate_on_direct_mutations() {
+    let mut t = Tui::new();
+    t.connect();
+    t.feed(vec![
+        (
+            "SmartDashboard/botpose_wpiblue",
+            NtValue::DoubleArray(vec![2.0, 4.1, 0.0, 0.0, 0.0, 90.0]),
+        ),
+        (
+            "SmartDashboard/targetpose",
+            NtValue::DoubleArray(vec![1.0, 2.0, 0.0, 0.0, 0.0, 45.0]),
+        ),
+    ]);
+    t.app.watchlist = vec![
+        MatrixSource::Topic("SmartDashboard/botpose_wpiblue".into()),
+        MatrixSource::Topic("SmartDashboard/targetpose".into()),
+    ];
+    // Warm preset, tree, and watchlist caches.
+    t.render();
+    assert_eq!(t.app.watchlist_cells().len(), 2);
+
+    // 1. Direct `seed_slot` mutation invalidates preset slot cache.
+    seed_slot(&mut t, 1, "seeded", &["SmartDashboard/botpose_wpiblue"]);
+    assert_eq!(
+        t.app
+            .with_preset_slots(|s| s[0].as_ref().map(|p| p.name.clone())),
+        Some("seeded".to_string())
+    );
+
+    // 2. Direct `overlay_topics` / `force_pose_topics` mutations invalidate watchlist cache.
+    t.app
+        .config
+        .field
+        .force_pose_topics
+        .push("SmartDashboard/targetpose".into());
+    t.app.config.field.overlay_topics = vec![
+        "SmartDashboard/botpose_wpiblue".into(),
+        "SmartDashboard/targetpose".into(),
+    ];
+    assert_eq!(t.app.watchlist_cells().len(), 1);
+    assert!(t.text().contains("+1"));
+
+    // 3. `toggle_pose_view` (`v`) invalidates watchlist cache and removes braille.
+    t.app.focus = Focus::Watchlist;
+    t.key(KeyCode::Char('v'));
+    assert_eq!(t.app.watchlist_cells().len(), 2);
+    assert_eq!(braille_chars(&t.text()), 0);
+
+    // 4. Direct `store.topics.remove` invalidates tree row cache and swerve cache.
+    feed_raw_struct(
+        &mut t,
+        "Swerve/FrontStates",
+        "struct:SwerveModuleStates",
+        swerve_payload(&[(0.2, 2.0)]),
+    );
+    feed_raw_struct(
+        &mut t,
+        "Swerve/RearStates",
+        "struct:SwerveModuleStates",
+        swerve_payload(&[(0.3, 3.0)]),
+    );
+    t.app.expanded.insert("Swerve".into());
+    t.render();
+    assert_eq!(t.app.store.single_swerve_states(), None);
+    assert!(t
+        .app
+        .with_tree_rows(|rows| rows.iter().any(|r| r.path == "Swerve/RearStates")));
+    t.app.store.topics.remove("Swerve/RearStates");
+    assert_eq!(
+        t.app.store.single_swerve_states(),
+        Some([(0.2, 2.0)].as_slice())
+    );
+    assert!(!t
+        .app
+        .with_tree_rows(|rows| rows.iter().any(|r| r.path == "Swerve/RearStates")));
+}
+
+#[test]
+fn watch_cols_layout_honors_cached_watchlist_inner() {
+    use ratatui::layout::Rect;
+    let mut t = Tui::new();
+    t.connect();
+    t.feed_owned(
+        (0..5)
+            .map(|i| (format!("Grp/T{}", i), NtValue::Double(i as f64)))
+            .collect(),
+    );
+    t.app.watchlist = (0..5)
+        .map(|i| MatrixSource::Topic(format!("Grp/T{}", i)))
+        .collect();
+    t.app.focus = Focus::Watchlist;
+    t.app.watchlist_cursor = 0;
+
+    // Without a render, default inner height (31) fits all 5 four-row cards in column 0.
+    t.app.layout.watchlist_inner = Rect::default();
+    t.key(KeyCode::Char('l'));
+    assert_eq!(t.app.watchlist_cursor, 0);
+
+    // Cached non-default height (10) fits 2 four-row cards per column, so `l` jumps to index 2.
+    t.app.layout.watchlist_inner = Rect::new(0, 0, 80, 10);
+    t.key(KeyCode::Char('l'));
+    assert_eq!(t.app.watchlist_cursor, 2);
+}
+
+#[test]
+fn disconnect_cancels_reconcile_and_connect_to_clears_fms_and_swerve() {
+    let mut t = Tui::new();
+    t.connect();
+    t.feed(vec![
+        ("FMSInfo/IsRedAlliance", NtValue::Boolean(true)),
+        ("OldRobot/KeepAlive", NtValue::Double(1.0)),
+    ]);
+    feed_raw_struct(
+        &mut t,
+        "Swerve/ModuleStates",
+        "struct:SwerveModuleStates",
+        swerve_payload(&[(0.1, 1.5)]),
+    );
+    assert_eq!(t.app.fms_red, Some(true));
+    assert!(t.app.store.single_swerve_states().is_some());
+
+    // Reconnect arms stale-topic reconciliation, then disconnect cancels it so
+    // topics are not dropped while offline (even far past any deadline).
+    t.app.set_disconnected();
+    t.connect();
+    t.app.set_disconnected();
+    let far_future = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert!(!t.app.maybe_reconcile_stale_topics(far_future));
+    assert!(t.app.store.topics.contains_key("OldRobot/KeepAlive"));
+
+    // Switching targets via the Connection Picker clears FMS alliance and swerve candidates.
+    t.key(KeyCode::Char('c'));
+    t.type_str("127.0.0.1:5998");
+    let action = t.key(KeyCode::Enter);
+    assert!(matches!(
+        action,
+        UiAction::Client(ClientCommand::Retarget(ref tgt)) if tgt == "127.0.0.1:5998"
+    ));
+    assert_eq!(t.app.fms_red, None);
+    assert_eq!(t.app.store.single_swerve_states(), None);
+    assert!(t.app.store.topics.is_empty());
+}

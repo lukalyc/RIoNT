@@ -13,12 +13,12 @@ pub struct TreeRow {
     pub is_topic: bool,
 }
 
-struct Node {
-    dirs: BTreeMap<String, Node>,
-    topics: Vec<String>,
+struct Node<'a> {
+    dirs: BTreeMap<&'a str, Node<'a>>,
+    topics: Vec<&'a str>,
 }
 
-impl Node {
+impl<'a> Node<'a> {
     fn new() -> Self {
         Node {
             dirs: BTreeMap::new(),
@@ -27,38 +27,42 @@ impl Node {
     }
 }
 
-fn insert_topic(root: &mut Node, topic: &str) {
+fn insert_topic<'a>(root: &mut Node<'a>, topic: &'a str) {
     // NT4 topic names are absolute ("/a/b/c"); strip the leading slash.
     let topic = topic.strip_prefix('/').unwrap_or(topic);
-    let parts: Vec<&str> = topic.split('/').collect();
     let mut node = root;
-    for part in &parts[..parts.len() - 1] {
-        node = node.dirs.entry(part.to_string()).or_insert_with(Node::new);
+    let mut rest = topic;
+    while let Some((dir, tail)) = rest.split_once('/') {
+        node = node.dirs.entry(dir).or_insert_with(Node::new);
+        rest = tail;
     }
-    node.topics.push(parts[parts.len() - 1].to_string());
+    node.topics.push(rest);
 }
 
-fn walk(
-    node: &Node,
+fn walk<'a>(
+    node: &Node<'a>,
     prefix: &str,
     depth: usize,
     expanded: &HashSet<String>,
     out: &mut Vec<TreeRow>,
 ) {
-    for (name, child) in &node.dirs {
+    for (&name, child) in &node.dirs {
         let path = if prefix.is_empty() {
-            name.clone()
+            name.to_string()
         } else {
-            format!("{}/{}", prefix, name)
+            let mut p = String::with_capacity(prefix.len() + 1 + name.len());
+            p.push_str(prefix);
+            p.push('/');
+            p.push_str(name);
+            p
         };
         let is_open = expanded.contains(&path);
+        let mut label = String::with_capacity(4 + name.len());
+        label.push_str(if is_open { "[-] " } else { "[+] " });
+        label.push_str(name);
         out.push(TreeRow {
             depth,
-            label: if is_open {
-                format!("[-] {}", name)
-            } else {
-                format!("[+] {}", name)
-            },
+            label,
             path: path.clone(),
             is_topic: false,
         });
@@ -66,27 +70,31 @@ fn walk(
             walk(child, &path, depth + 1, expanded, out);
         }
     }
-    for topic in node.topics.iter() {
+    for &topic in &node.topics {
         let path = if prefix.is_empty() {
-            topic.clone()
+            topic.to_string()
         } else {
-            format!("{}/{}", prefix, topic)
+            let mut p = String::with_capacity(prefix.len() + 1 + topic.len());
+            p.push_str(prefix);
+            p.push('/');
+            p.push_str(topic);
+            p
         };
         out.push(TreeRow {
             depth,
-            label: topic.clone(),
+            label: topic.to_string(),
             path,
             is_topic: true,
         });
     }
 }
 
-/// Flat row list for rendering. Rebuilt per frame; topic counts in the pit
-/// are small (hundreds) so this stays well under a millisecond.
+/// Flat row list for rendering. Borrows topic segments from `Store` while
+/// building the temporary trie (zero `Vec<&str>` or existing-dir allocations).
 pub fn build_tree(store: &Store, expanded: &HashSet<String>) -> Vec<TreeRow> {
     let mut root = Node::new();
-    for name in store.sorted_names() {
-        insert_topic(&mut root, &name);
+    for name in store.topics.keys() {
+        insert_topic(&mut root, name.as_str());
     }
     let mut rows = Vec::new();
     walk(&root, "", 0, expanded, &mut rows);

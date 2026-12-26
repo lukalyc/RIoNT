@@ -1,6 +1,8 @@
 //! In-memory topic store: names, metadata, live values, timing/Hz.
 
-use std::collections::{HashMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as FmtWrite;
 use std::time::{Duration, Instant};
 
 /// Type of a topic's value.
@@ -115,23 +117,27 @@ pub enum NtValue {
 }
 
 impl NtValue {
-    pub fn type_name(&self) -> &'static str {
+    pub fn nt_type(&self) -> NtType {
         match self {
-            NtValue::Boolean(_) => "boolean",
-            NtValue::Double(_) => "double",
-            NtValue::Int(_) => "int",
-            NtValue::Str(_) => "string",
-            NtValue::BooleanArray(_) => "boolean[]",
-            NtValue::DoubleArray(_) => "double[]",
-            NtValue::IntArray(_) => "int[]",
-            NtValue::StringArray(_) => "string[]",
-            NtValue::Json(_) => "json",
-            NtValue::Raw(_) => "raw",
-            NtValue::Pose2d { .. } => "pose2d",
-            NtValue::ChassisSpeeds { .. } => "chassis_speeds",
-            NtValue::Twist2d { .. } => "twist2d",
-            NtValue::SwerveModuleStates(_) => "swerve_modules",
+            NtValue::Boolean(_) => NtType::Boolean,
+            NtValue::Double(_) => NtType::Double,
+            NtValue::Int(_) => NtType::Int,
+            NtValue::Str(_) => NtType::Str,
+            NtValue::BooleanArray(_) => NtType::BooleanArray,
+            NtValue::DoubleArray(_) => NtType::DoubleArray,
+            NtValue::IntArray(_) => NtType::IntArray,
+            NtValue::StringArray(_) => NtType::StringArray,
+            NtValue::Json(_) => NtType::Json,
+            NtValue::Raw(_) => NtType::Raw,
+            NtValue::Pose2d { .. } => NtType::Pose2d,
+            NtValue::ChassisSpeeds { .. } => NtType::ChassisSpeeds,
+            NtValue::Twist2d { .. } => NtType::Twist2d,
+            NtValue::SwerveModuleStates(_) => NtType::SwerveModuleStates,
         }
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        self.nt_type().as_str()
     }
 
     /// Numeric-tolerant equality for publish verification (read-back):
@@ -157,7 +163,13 @@ impl NtValue {
     /// Compact single-line rendering for the tree/inspector.
     pub fn format(&self) -> String {
         match self {
-            NtValue::Boolean(b) => b.to_string(),
+            NtValue::Boolean(b) => {
+                if *b {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
             NtValue::Double(f) => {
                 if f.abs() >= 1_000_000.0 || (*f != 0.0 && f.abs() < 0.001) {
                     format!("{:.3e}", f)
@@ -168,30 +180,52 @@ impl NtValue {
             NtValue::Int(i) => i.to_string(),
             NtValue::Str(s) => s.clone(),
             NtValue::BooleanArray(v) => {
-                format!(
-                    "[{}]",
-                    v.iter()
-                        .map(|b| if *b { "T" } else { "F" })
-                        .collect::<String>()
-                )
+                let mut out = String::with_capacity(v.len().min(64) + 2);
+                out.push('[');
+                for b in v {
+                    out.push(if *b { 'T' } else { 'F' });
+                }
+                out.push(']');
+                out
             }
-            NtValue::DoubleArray(v) => format!(
-                "[{}]",
-                v.iter()
-                    .take(8)
-                    .map(|f| format!("{:.3}", f))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
-            NtValue::IntArray(v) => format!(
-                "[{}]",
-                v.iter()
-                    .take(8)
-                    .map(|i| i.to_string())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
-            NtValue::StringArray(v) => format!("[{}]", v.join(", ")),
+            NtValue::DoubleArray(v) => {
+                let shown = v.len().min(8);
+                let mut out = String::with_capacity(shown * 9 + 2);
+                out.push('[');
+                for (i, f) in v.iter().take(shown).enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let _ = write!(out, "{:.3}", f);
+                }
+                out.push(']');
+                out
+            }
+            NtValue::IntArray(v) => {
+                let shown = v.len().min(8);
+                let mut out = String::with_capacity(shown * 6 + 2);
+                out.push('[');
+                for (i, n) in v.iter().take(shown).enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let _ = write!(out, "{}", n);
+                }
+                out.push(']');
+                out
+            }
+            NtValue::StringArray(v) => {
+                let mut out = String::with_capacity(v.len() * 8 + 2);
+                out.push('[');
+                for (i, s) in v.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(s);
+                }
+                out.push(']');
+                out
+            }
             NtValue::Json(s) => s.clone(),
             NtValue::Raw(b) => format!("<{} bytes>", b.len()),
             NtValue::Pose2d { x, y, radians } => format!(
@@ -208,14 +242,38 @@ impl NtValue {
                 "dx {:.2} m  dy {:.2} m  d\u{03b8} {:.2} rad",
                 dx, dy, dtheta
             ),
-            NtValue::SwerveModuleStates(states) => format!(
-                "[{}]",
-                states
-                    .iter()
-                    .map(|(a, s)| format!("{:.2}rad {:.2}m/s", a, s))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            NtValue::SwerveModuleStates(states) => {
+                let mut out = String::with_capacity(states.len() * 18 + 2);
+                out.push('[');
+                for (i, (a, s)) in states.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{:.2}rad {:.2}m/s", a, s);
+                }
+                out.push(']');
+                out
+            }
+        }
+    }
+
+    /// Borrow-friendly bounded formatting for single-line UI display: avoids
+    /// cloning multi-kilobyte `Str`/`Json` payloads (e.g. `limelight/json`)
+    /// when only a prefix will be shown.
+    pub fn format_bounded(&self, max_chars: usize) -> Cow<'_, str> {
+        match self {
+            NtValue::Str(s) | NtValue::Json(s) => {
+                if max_chars == 0 {
+                    return Cow::Borrowed("");
+                }
+                match s.char_indices().nth(max_chars) {
+                    Some((byte_idx, _)) => Cow::Borrowed(&s[..byte_idx]),
+                    None => Cow::Borrowed(s.as_str()),
+                }
+            }
+            NtValue::Boolean(true) => Cow::Borrowed("true"),
+            NtValue::Boolean(false) => Cow::Borrowed("false"),
+            other => Cow::Owned(other.format()),
         }
     }
 }
@@ -231,6 +289,12 @@ pub struct TopicData {
     /// Advertised `structSchema` announce property (needed to decode
     /// struct-typed raw payloads; see pose::decode_pose2d).
     pub struct_schema: Option<String>,
+    /// Pre-parsed leaf fields for `struct_schema`, populated by `set_struct_schema`.
+    pub parsed_schema: Option<Vec<crate::schema::SchemaLeaf>>,
+    /// Cached `(fnv1a_sig, valid)` result of checking `struct_schema` against
+    /// `type_str`'s canonical layout; invalidated automatically if either field
+    /// is mutated directly.
+    schema_valid_sig: Option<(u64, bool)>,
     pub persistent: bool,
     pub retained: bool,
     pub current: Option<NtValue>,
@@ -238,6 +302,8 @@ pub struct TopicData {
     pub last_server_ts: Option<u64>,
     /// Recent updates `(local_receipt_instant, server_ts_us)` for Hz estimation.
     hz_samples: VecDeque<(Instant, u64)>,
+    /// Last arrival instant where `server_ts` decreased relative to the previous sample.
+    last_non_monotonic: Option<Instant>,
     /// Pose trail for field rendering: (x_m, y_m, server_ts_us). Only
     /// populated for topics that classify as a robot pose (pose::classify).
     pose_trail: VecDeque<(f64, f64, u64)>,
@@ -253,6 +319,9 @@ pub struct TopicData {
 const HZ_WINDOW: Duration = Duration::from_secs(2);
 /// Maximum retained interval for slow topics (0.1–0.5 Hz).
 const HZ_SLOW_WINDOW: Duration = Duration::from_secs(10);
+/// Hard cap on buffered Hz samples per topic (absorbs >1 kHz bursts without
+/// unbounded heap growth).
+const HZ_SAMPLE_CAP: usize = 2048;
 /// Minimum silence grace before decaying (absorbs 50 ms NT4 flush batching + jitter).
 const HZ_GRACE_MIN: f64 = 0.25;
 /// Minimum span required to divide by an interval (guards against micro-burst spikes).
@@ -263,6 +332,8 @@ const HZ_SERVER_TOLERANCE: f64 = 0.15;
 /// Pose trail caps: 300 points or 10 s of server time, whichever first.
 const POSE_TRAIL_CAP: usize = 300;
 const POSE_TRAIL_WINDOW_US: u64 = 10_000_000;
+/// Backward server timestamp jump threshold treated as a robot clock reboot.
+const CLOCK_REBOOT_BACKWARD_US: u64 = 5_000_000;
 
 impl TopicData {
     fn new(name: String) -> Self {
@@ -272,30 +343,95 @@ impl TopicData {
             data_type: NtType::Unknown,
             type_str: None,
             struct_schema: None,
+            parsed_schema: None,
+            schema_valid_sig: None,
             persistent: false,
             retained: false,
             current: None,
             last_update: None,
             last_server_ts: None,
             hz_samples: VecDeque::new(),
+            last_non_monotonic: None,
             pose_trail: VecDeque::new(),
             pose_sticky: false,
         }
     }
 
-    fn apply(&mut self, v: NtValue, server_ts: u64, now: Instant) {
+    /// Set `type_str` and invalidate the cached schema validity flag.
+    pub fn set_type_str(&mut self, type_str: Option<String>) {
+        if self.type_str != type_str {
+            self.type_str = type_str;
+            self.recompute_schema_validity();
+        }
+    }
+
+    /// Set `struct_schema`, pre-parsing its flattened leaves once and caching
+    /// canonical layout validation for hot-path struct decoding.
+    pub fn set_struct_schema(&mut self, schema: String) {
+        let leaves = crate::schema::parse_struct_schema(&schema);
+        self.parsed_schema = if leaves.is_empty() {
+            None
+        } else {
+            Some(leaves)
+        };
+        self.struct_schema = Some(schema);
+        self.recompute_schema_validity();
+    }
+
+    fn recompute_schema_validity(&mut self) {
+        self.schema_valid_sig = match (self.type_str.as_deref(), self.struct_schema.as_deref()) {
+            (Some(t @ "struct:Pose2d"), Some(s)) => {
+                Some((schema_sig(t, s), crate::pose::schema_matches_canonical(s)))
+            }
+            (Some(t @ "struct:ChassisSpeeds"), Some(s)) => Some((
+                schema_sig(t, s),
+                crate::pose::schema_matches_chassis_speeds(s),
+            )),
+            (Some(t @ "struct:Twist2d"), Some(s)) => {
+                Some((schema_sig(t, s), crate::pose::schema_matches_twist2d(s)))
+            }
+            _ => None,
+        };
+    }
+
+    /// Returns whether the topic's cached `struct_schema` matches its `type_str`,
+    /// falling back to on-the-fly validation if fields were mutated directly.
+    fn schema_ok_for(&self, type_str: &str) -> bool {
+        let Some(s) = self.struct_schema.as_deref() else {
+            return true;
+        };
+        if let Some((sig, valid)) = self.schema_valid_sig {
+            if sig == schema_sig(type_str, s) {
+                return valid;
+            }
+        }
+        match type_str {
+            "struct:Pose2d" => crate::pose::schema_matches_canonical(s),
+            "struct:ChassisSpeeds" => crate::pose::schema_matches_chassis_speeds(s),
+            "struct:Twist2d" => crate::pose::schema_matches_twist2d(s),
+            _ => true,
+        }
+    }
+
+    /// Apply a value update, returning `true` if `pose_sticky` transitioned from
+    /// `false` to `true` (so callers can invalidate watchlist/card caches).
+    fn apply(&mut self, v: NtValue, server_ts: u64, now: Instant) -> bool {
         // Struct-aware decode: known WPILib struct topics' binary
         // payloads become real typed values; unknown struct types stay
         // raw — never guess a schema we were not told about.
         let decoded = match (&v, self.type_str.as_deref()) {
-            (NtValue::Raw(bytes), Some("struct:Pose2d")) => {
-                crate::pose::decode_pose2d(bytes, self.struct_schema.as_deref())
+            (NtValue::Raw(bytes), Some("struct:Pose2d")) if self.schema_ok_for("struct:Pose2d") => {
+                crate::pose::decode_pose2d(bytes, None)
             }
-            (NtValue::Raw(bytes), Some("struct:ChassisSpeeds")) => {
-                crate::pose::decode_chassis_speeds(bytes, self.struct_schema.as_deref())
+            (NtValue::Raw(bytes), Some("struct:ChassisSpeeds"))
+                if self.schema_ok_for("struct:ChassisSpeeds") =>
+            {
+                crate::pose::decode_chassis_speeds(bytes, None)
             }
-            (NtValue::Raw(bytes), Some("struct:Twist2d")) => {
-                crate::pose::decode_twist2d(bytes, self.struct_schema.as_deref())
+            (NtValue::Raw(bytes), Some("struct:Twist2d"))
+                if self.schema_ok_for("struct:Twist2d") =>
+            {
+                crate::pose::decode_twist2d(bytes, None)
             }
             (NtValue::Raw(bytes), Some("struct:SwerveModuleStates")) => {
                 crate::pose::decode_swerve_module_states(bytes)
@@ -303,13 +439,20 @@ impl TopicData {
             _ => None,
         };
         let v = decoded.unwrap_or(v);
-        self.current = Some(v.clone());
+        // Classify BEFORE moving `v` into `self.current` (avoids cloning large values).
+        let pose_reading = crate::pose::classify(&self.name, self.type_str.as_deref(), &v);
+        let nt_type = v.nt_type();
+        self.current = Some(v);
         self.last_update = Some(now);
         self.last_server_ts = Some(server_ts);
-        self.data_type = match NtType::parse(v.type_name()) {
-            NtType::Unknown => self.data_type,
-            t => t,
-        };
+        if nt_type != NtType::Unknown {
+            self.data_type = nt_type;
+        }
+        if let Some((_, prev_s)) = self.hz_samples.back() {
+            if server_ts < *prev_s {
+                self.last_non_monotonic = Some(now);
+            }
+        }
         self.hz_samples.push_back((now, server_ts));
         let fast_cutoff = now.checked_sub(HZ_WINDOW);
         let slow_cutoff = now.checked_sub(HZ_SLOW_WINDOW);
@@ -324,12 +467,29 @@ impl TopicData {
                 self.hz_samples.pop_front();
             }
         }
+        while self.hz_samples.len() > HZ_SAMPLE_CAP {
+            self.hz_samples.pop_front();
+        }
+        if self.hz_samples.capacity() > 256
+            && self.hz_samples.capacity() > self.hz_samples.len() * 4
+        {
+            self.hz_samples.shrink_to_fit();
+        }
         // Pose trail: only for values that classify (cheap exact-name/type
         // check); non-pose topics never allocate trail entries. The FIRST
         // classified value marks the topic as a pose source for good — see
         // pose_sticky.
-        if let Some(p) = crate::pose::classify(&self.name, self.type_str.as_deref(), &v) {
-            self.pose_sticky = true;
+        let mut became_pose = false;
+        if let Some(p) = pose_reading {
+            if !self.pose_sticky {
+                self.pose_sticky = true;
+                became_pose = true;
+            }
+            if let Some((_, _, last_ts)) = self.pose_trail.back() {
+                if server_ts.saturating_add(CLOCK_REBOOT_BACKWARD_US) < *last_ts {
+                    self.pose_trail.clear();
+                }
+            }
             self.pose_trail.push_back((p.x, p.y, server_ts));
             while self.pose_trail.len() > POSE_TRAIL_CAP {
                 self.pose_trail.pop_front();
@@ -337,11 +497,12 @@ impl TopicData {
             while self
                 .pose_trail
                 .front()
-                .is_some_and(|(_, _, ts)| *ts + POSE_TRAIL_WINDOW_US <= server_ts)
+                .is_some_and(|(_, _, ts)| ts.saturating_add(POSE_TRAIL_WINDOW_US) <= server_ts)
             {
                 self.pose_trail.pop_front();
             }
         }
+        became_pose
     }
 
     /// Pose trail for field rendering (may be empty).
@@ -364,65 +525,65 @@ impl TopicData {
     }
 
     /// Publish rate in Hz ending at `now`.
-    /// Returns `None` if never updated, `Some(0.0)` when only a single sample
-    /// exists or updates have stopped, and a continuous interval-based rate
-    /// (`(n - 1) / span`) while updating — using server timestamps when they
-    /// agree with local arrival times (eliminating 50 ms batch quantization).
+    /// Uses an $O(1)$ fast path for live streams whose samples all fall inside
+    /// the active 2 s window, and $O(\log n)$ binary search otherwise.
     pub fn hz_at(&self, now: Instant) -> Option<f64> {
         self.last_update?;
+        let n = self.hz_samples.len();
+        if n == 0 {
+            return Some(0.0);
+        }
         let fast_cutoff = now.checked_sub(HZ_WINDOW);
 
-        let mut fast_count: usize = 0;
-        let mut fast_first: Option<(Instant, u64)> = None;
-        let mut fast_last: Option<(Instant, u64)> = None;
-        let mut fast_server_monotonic = true;
-        let mut prev_overall: Option<(Instant, u64)> = None;
-        let mut last_overall: Option<(Instant, u64)> = None;
-
-        for &(t, s) in &self.hz_samples {
-            if t > now {
-                break;
+        // O(1) fast path: all samples are <= now and >= fast_cutoff.
+        let (first_t, _) = *self.hz_samples.front()?;
+        let (last_t, _) = *self.hz_samples.back()?;
+        if last_t <= now && fast_cutoff.is_none_or(|fc| first_t >= fc) {
+            if n >= 2 {
+                let (t0, s0) = *self.hz_samples.front()?;
+                let (t1, s1) = *self.hz_samples.back()?;
+                let mono = self.last_non_monotonic.is_none_or(|nm| nm < t0);
+                return Some(fast_rate(t0, s0, t1, s1, n, mono, now));
             }
-            prev_overall = last_overall;
-            last_overall = Some((t, s));
-            if fast_cutoff.is_none_or(|fc| t >= fc) {
-                if let Some((_, prev_s)) = fast_last {
-                    if s < prev_s {
-                        fast_server_monotonic = false;
-                    }
-                } else {
-                    fast_first = Some((t, s));
-                }
-                fast_last = Some((t, s));
-                fast_count += 1;
-            }
+            return Some(0.0);
         }
 
+        // General O(log n) path over the deque slices (supports historical `now`).
+        let end_idx = self.sample_partition_point(|&(t, _)| t <= now);
+        if end_idx == 0 {
+            return Some(0.0);
+        }
+        let start_idx = match fast_cutoff {
+            Some(fc) => self.sample_partition_point(|&(t, _)| t < fc).min(end_idx),
+            None => 0,
+        };
+        let fast_count = end_idx - start_idx;
         if fast_count >= 2 {
-            let (t0, s0) = fast_first?;
-            let (t1, s1) = fast_last?;
-            let local_span = t1.duration_since(t0).as_secs_f64();
-            let span = best_span(local_span, s0, s1, fast_server_monotonic);
-            if span < HZ_MIN_SPAN {
-                return Some(fast_count as f64 / HZ_WINDOW.as_secs_f64());
-            }
-            let intervals = (fast_count - 1) as f64;
-            let period = span / intervals;
-            let age = now.duration_since(t1).as_secs_f64();
-            let grace = (period * 1.5).max(HZ_GRACE_MIN);
-            let denom = if age <= grace {
-                span
+            let (t0, s0) = self.hz_samples[start_idx];
+            let (t1, s1) = self.hz_samples[end_idx - 1];
+            let mono = if self.last_non_monotonic.is_none_or(|nm| nm < t0) {
+                true
             } else {
-                span + (age - grace)
+                // Only check slice monotonicity if a backward jump happened inside it.
+                let mut ok = true;
+                for i in (start_idx + 1)..end_idx {
+                    if self.hz_samples[i].1 < self.hz_samples[i - 1].1 {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
             };
-            return Some(intervals / denom);
+            return Some(fast_rate(t0, s0, t1, s1, fast_count, mono, now));
         }
 
         // Fewer than 2 samples in the 2 s fast window: use the last pair for
         // genuinely slow topics (0.1–1.0 Hz), decaying and timing out once overdue.
-        let (Some((t0, s0)), Some((t1, s1))) = (prev_overall, last_overall) else {
+        if end_idx < 2 {
             return Some(0.0);
-        };
+        }
+        let (t0, s0) = self.hz_samples[end_idx - 2];
+        let (t1, s1) = self.hz_samples[end_idx - 1];
         let local_period = t1.duration_since(t0).as_secs_f64();
         let period = best_span(local_period, s0, s1, s1 >= s0);
         if period < HZ_MIN_SPAN || period > HZ_SLOW_WINDOW.as_secs_f64() {
@@ -444,10 +605,52 @@ impl TopicData {
         Some(1.0 / denom)
     }
 
+    fn sample_partition_point(&self, mut pred: impl FnMut(&(Instant, u64)) -> bool) -> usize {
+        let (s1, s2) = self.hz_samples.as_slices();
+        let p1 = s1.partition_point(&mut pred);
+        if p1 < s1.len() {
+            p1
+        } else {
+            s1.len() + s2.partition_point(pred)
+        }
+    }
+
     /// Seconds since last update (or None).
     pub fn age_secs(&self) -> Option<f64> {
-        self.last_update.map(|t| t.elapsed().as_secs_f64())
+        self.age_secs_at(Instant::now())
     }
+
+    /// Seconds since last update evaluated at a shared frame timestamp `now`.
+    pub fn age_secs_at(&self, now: Instant) -> Option<f64> {
+        self.last_update
+            .map(|t| now.saturating_duration_since(t).as_secs_f64())
+    }
+}
+
+fn fast_rate(
+    t0: Instant,
+    s0: u64,
+    t1: Instant,
+    s1: u64,
+    fast_count: usize,
+    server_monotonic: bool,
+    now: Instant,
+) -> f64 {
+    let local_span = t1.duration_since(t0).as_secs_f64();
+    let span = best_span(local_span, s0, s1, server_monotonic);
+    if span < HZ_MIN_SPAN {
+        return fast_count as f64 / HZ_WINDOW.as_secs_f64();
+    }
+    let intervals = (fast_count - 1) as f64;
+    let period = span / intervals;
+    let age = now.duration_since(t1).as_secs_f64();
+    let grace = (period * 1.5).max(HZ_GRACE_MIN);
+    let denom = if age <= grace {
+        span
+    } else {
+        span + (age - grace)
+    };
+    intervals / denom
 }
 
 fn best_span(local_span: f64, s0: u64, s1: u64, server_monotonic: bool) -> f64 {
@@ -460,10 +663,39 @@ fn best_span(local_span: f64, s0: u64, s1: u64, server_monotonic: bool) -> f64 {
     local_span
 }
 
+fn schema_sig(type_str: &str, schema: &str) -> u64 {
+    // FNV-1a 64-bit hash with a separator byte and length mix to bind (type_str, schema).
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut h = OFFSET;
+    for b in type_str.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(PRIME);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(PRIME);
+    for b in schema.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(PRIME);
+    }
+    h ^= (type_str.len() as u64).rotate_left(17) ^ (schema.len() as u64);
+    h = h.wrapping_mul(PRIME);
+    h
+}
+
 /// Full topic store owned by the UI side; mutated from client updates.
+///
+/// Backed by `BTreeMap` so topic names are always sorted and glob prefix
+/// scans run in `O(log T + K)` via `range`.
 #[derive(Debug, Default)]
 pub struct Store {
-    pub topics: HashMap<String, TopicData>,
+    pub topics: BTreeMap<String, TopicData>,
+    /// Candidate topic names that have held `NtValue::SwerveModuleStates`.
+    /// Enables `O(1)` lookup in `single_swerve_states` while still validating
+    /// against `self.topics` in case a caller removes from `topics` directly.
+    swerve_candidates: BTreeSet<String>,
+    /// Monotonic counter incremented on topic-set or pose-source transitions.
+    pub topology_gen: u64,
 }
 
 impl Store {
@@ -471,14 +703,96 @@ impl Store {
         Store::default()
     }
 
+    /// Zero-allocation lookup on hit; inserts only when `name` is new.
     pub fn ensure(&mut self, name: &str) -> &mut TopicData {
-        self.topics
-            .entry(name.to_string())
-            .or_insert_with(|| TopicData::new(name.to_string()))
+        if !self.topics.contains_key(name) {
+            self.topics
+                .insert(name.to_string(), TopicData::new(name.to_string()));
+            self.topology_gen = self.topology_gen.wrapping_add(1);
+        }
+        self.topics.get_mut(name).expect("just inserted")
     }
 
-    pub fn apply_value(&mut self, name: &str, v: NtValue, server_ts: u64, now: Instant) {
-        self.ensure(name).apply(v, server_ts, now);
+    /// Returns `(is_new_topic, became_pose_source)`.
+    pub fn apply_value(
+        &mut self,
+        name: &str,
+        v: NtValue,
+        server_ts: u64,
+        now: Instant,
+    ) -> (bool, bool) {
+        let is_new = !self.topics.contains_key(name);
+        if is_new {
+            self.topics
+                .insert(name.to_string(), TopicData::new(name.to_string()));
+        }
+        let became_pose = {
+            let td = self.topics.get_mut(name).expect("just inserted");
+            let became = td.apply(v, server_ts, now);
+            if matches!(td.current, Some(NtValue::SwerveModuleStates(_))) {
+                if !self.swerve_candidates.contains(name) {
+                    self.swerve_candidates.insert(name.to_string());
+                }
+            } else {
+                self.swerve_candidates.remove(name);
+            }
+            became
+        };
+        if is_new || became_pose {
+            self.topology_gen = self.topology_gen.wrapping_add(1);
+        }
+        (is_new, became_pose)
+    }
+
+    /// Remove a topic and clean up secondary indices.
+    pub fn remove_topic(&mut self, name: &str) -> Option<TopicData> {
+        self.swerve_candidates.remove(name);
+        let removed = self.topics.remove(name);
+        if removed.is_some() {
+            self.topology_gen = self.topology_gen.wrapping_add(1);
+        }
+        removed
+    }
+
+    /// Clear all topics and secondary indices.
+    pub fn clear(&mut self) {
+        self.topics.clear();
+        self.swerve_candidates.clear();
+        self.topology_gen = self.topology_gen.wrapping_add(1);
+    }
+
+    /// Returns the decoded `SwerveModuleStates` slice when **exact** one live
+    /// topic in the store currently holds one; `None` when zero or multiple.
+    pub fn single_swerve_states(&self) -> Option<&[(f64, f64)]> {
+        let mut found: Option<&[(f64, f64)]> = None;
+        let mut count = 0usize;
+        for name in &self.swerve_candidates {
+            if let Some(NtValue::SwerveModuleStates(states)) =
+                self.topics.get(name).and_then(|t| t.current.as_ref())
+            {
+                count += 1;
+                if count > 1 {
+                    return None;
+                }
+                found = Some(states.as_slice());
+            }
+        }
+        found
+    }
+
+    /// Iterate topics strictly under `prefix/` in sorted order in `O(log T + K)`.
+    pub fn topics_with_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a TopicData)> + 'a {
+        // ASCII '/' is 0x2f; the next byte 0x30 ('0') forms an exclusive upper bound.
+        let mut start = String::with_capacity(prefix.len() + 1);
+        start.push_str(prefix);
+        start.push('/');
+        let mut end = String::with_capacity(prefix.len() + 1);
+        end.push_str(prefix);
+        end.push('0');
+        self.topics.range(start..end)
     }
 
     /// Pose trail samples for `name` (None if the topic was never seen or
@@ -488,9 +802,7 @@ impl Store {
     }
 
     pub fn sorted_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.topics.keys().cloned().collect();
-        names.sort_unstable();
-        names
+        self.topics.keys().cloned().collect()
     }
 }
 
@@ -734,5 +1046,81 @@ mod tests {
             (rate - 1.25).abs() < 1e-6,
             "expected 1.25 Hz from local span, got {rate}"
         );
+    }
+
+    #[test]
+    fn hz_sample_buffer_is_capped_and_supports_historical_queries() {
+        let base = Instant::now();
+        let mut td = TopicData::new("Swerve/Burst".into());
+        for i in 0..4000u64 {
+            let t = base + Duration::from_micros(i * 200); // 5 kHz burst over 0.8s
+            td.apply(NtValue::Double(i as f64), i * 200, t);
+        }
+        assert!(td.hz_samples.len() <= HZ_SAMPLE_CAP);
+        // Historical query before the end of the burst stays valid via binary search.
+        let mid = td
+            .hz_at(base + Duration::from_millis(600))
+            .expect("rate at historical time");
+        assert!(mid > 100.0, "expected high rate, got {mid}");
+    }
+
+    #[test]
+    fn store_prefix_range_and_single_swerve_states() {
+        let now = Instant::now();
+        let mut store = Store::new();
+        store.apply_value("Swerve/FrontLeft/Vel", NtValue::Double(1.0), 1, now);
+        store.apply_value("Swerve/FrontRight/Vel", NtValue::Double(2.0), 2, now);
+        store.apply_value("Swerve2/Other", NtValue::Double(3.0), 3, now);
+        let names: Vec<&str> = store
+            .topics_with_prefix("Swerve")
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(names, vec!["Swerve/FrontLeft/Vel", "Swerve/FrontRight/Vel"]);
+
+        assert_eq!(store.single_swerve_states(), None);
+        store.apply_value(
+            "Swerve/StatesA",
+            NtValue::SwerveModuleStates(vec![(0.1, 1.0)]),
+            4,
+            now,
+        );
+        assert_eq!(store.single_swerve_states(), Some([(0.1, 1.0)].as_slice()));
+        store.apply_value(
+            "Swerve/StatesB",
+            NtValue::SwerveModuleStates(vec![(0.2, 2.0)]),
+            5,
+            now,
+        );
+        assert_eq!(store.single_swerve_states(), None);
+        // Direct removal from `store.topics` (as tests do) stays accurate.
+        store.topics.remove("Swerve/StatesB");
+        assert_eq!(store.single_swerve_states(), Some([(0.1, 1.0)].as_slice()));
+    }
+
+    #[test]
+    fn format_bounded_borrows_large_strings_without_cloning() {
+        let v = NtValue::Json("x".repeat(10_000));
+        let b = v.format_bounded(32);
+        assert!(matches!(b, Cow::Borrowed(_)));
+        assert_eq!(b.chars().count(), 32);
+    }
+
+    #[test]
+    fn pose_trail_clears_on_backward_clock_reboot() {
+        let base = Instant::now();
+        let mut td = TopicData::new("SmartDashboard/botpose_wpiblue".into());
+        td.apply(
+            NtValue::DoubleArray(vec![1.0, 2.0, 0.0, 0.0, 0.0, 0.0]),
+            10_000_000,
+            base,
+        );
+        assert_eq!(td.pose_trail().len(), 1);
+        td.apply(
+            NtValue::DoubleArray(vec![3.0, 4.0, 0.0, 0.0, 0.0, 0.0]),
+            1_000_000,
+            base + Duration::from_millis(50),
+        );
+        assert_eq!(td.pose_trail().len(), 1);
+        assert_eq!(td.pose_trail()[0].0, 3.0);
     }
 }
