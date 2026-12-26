@@ -38,6 +38,7 @@ pub(super) fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             (1, "u restore"),
             (0, ": commands"),
             (3, "c connect"),
+            (3, ", settings"),
             (0, "q quit"),
         ],
         Focus::Watchlist if app.watchlist.is_empty() => &[
@@ -47,6 +48,7 @@ pub(super) fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             (2, "/ find"),
             (0, ": commands"),
             (2, "c connect"),
+            (3, ", settings"),
             (0, "q quit"),
         ],
         Focus::Watchlist
@@ -70,6 +72,7 @@ pub(super) fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 (1, "u restore"),
                 (0, ": commands"),
                 (3, "c connect"),
+                (3, ", settings"),
                 (0, "q quit"),
             ]
         }
@@ -92,6 +95,7 @@ pub(super) fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 (1, "u restore"),
                 (0, ": commands"),
                 (3, "c connect"),
+                (3, ", settings"),
                 (0, "q quit"),
             ]
         }
@@ -108,6 +112,7 @@ pub(super) fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             (1, "u restore"),
             (0, ": commands"),
             (3, "c connect"),
+            (3, ", settings"),
             (0, "q quit"),
         ],
         Focus::Presets => &[
@@ -1410,7 +1415,7 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
         lines.push(Line::from(""));
         lines.push(Line::from(dim(
             ellipsize_right(
-                "edit with 'Settings: Set External Editor' / 'Settings: Open Configuration'",
+                "press e for Settings Table · or 'Settings: Open Configuration'",
                 inner_w,
             ),
             th,
@@ -1701,4 +1706,430 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
             footer_area,
         );
     }
+}
+
+fn pad_right(s: &str, width: usize) -> String {
+    let len = s.chars().count();
+    if len >= width {
+        s.to_string()
+    } else {
+        format!("{}{}", s, " ".repeat(width - len))
+    }
+}
+
+/// Interactive grouped settings table (`,` / `Settings: Open Settings Table`).
+pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
+    use crate::app::{SettingsRow, SETTINGS_ROWS};
+
+    let root = f.area();
+    if root.width < 4 || root.height < 5 {
+        app.layout.overlay_rect = None;
+        return;
+    }
+
+    let w = root.width.saturating_sub(4).clamp(62, 98).min(root.width);
+    let h = root.height.saturating_sub(4).clamp(14, 26).min(root.height);
+    let area = centered_rect(root, w, h);
+    app.layout.overlay_rect = Some(area);
+    f.render_widget(Clear, area);
+
+    let mut display_items: Vec<Option<usize>> = Vec::with_capacity(SETTINGS_ROWS.len() + 4);
+    let mut prev_section: Option<&'static str> = None;
+    let cursor = app
+        .settings_table_cursor
+        .min(SETTINGS_ROWS.len().saturating_sub(1));
+    let mut cursor_display_idx = 0usize;
+    for (idx, row) in SETTINGS_ROWS.iter().enumerate() {
+        let sec = row.section().label();
+        if prev_section != Some(sec) {
+            display_items.push(None);
+            prev_section = Some(sec);
+        }
+        if idx == cursor {
+            cursor_display_idx = display_items.len();
+        }
+        display_items.push(Some(idx));
+    }
+
+    let has_error = app.settings_table_error.is_some();
+    let fixed_rows = 3usize + usize::from(has_error);
+    let est_body_h = (area.height.saturating_sub(2) as usize).saturating_sub(fixed_rows);
+    let scroll_ind = if est_body_h > 0 && display_items.len() > est_body_h {
+        format!(" ({}/{})", cursor + 1, SETTINGS_ROWS.len())
+    } else {
+        String::new()
+    };
+    let title_full = format!(" [SETTINGS TABLE]{} ", scroll_ind);
+    let title = ellipsize_right(&title_full, area.width.saturating_sub(2) as usize);
+
+    let border_style = Style::default()
+        .fg(app.theme.cyan)
+        .add_modifier(Modifier::BOLD);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(Span::styled(title, border_style));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let constraints = if has_error {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ]
+    } else {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ]
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(inner);
+    let header_area = chunks[0];
+    let divider_area = chunks[1];
+    let body_area = chunks[2];
+    let (error_area, footer_area) = if has_error {
+        (Some(chunks[3]), chunks[4])
+    } else {
+        (None, chunks[3])
+    };
+
+    let body_h = body_area.height as usize;
+    let scroll = if body_h == 0 || display_items.len() <= body_h {
+        0
+    } else {
+        let max_scroll = display_items.len().saturating_sub(body_h);
+        let mut s = app.settings_table_scroll.min(max_scroll);
+        let wants_header_idx =
+            if cursor_display_idx > 0 && display_items[cursor_display_idx - 1].is_none() {
+                cursor_display_idx - 1
+            } else {
+                cursor_display_idx
+            };
+        if cursor_display_idx >= s + body_h {
+            s = cursor_display_idx + 1 - body_h;
+        } else if wants_header_idx < s {
+            if cursor_display_idx - wants_header_idx < body_h {
+                s = wants_header_idx;
+            } else {
+                s = cursor_display_idx;
+            }
+        }
+        s.min(max_scroll)
+    };
+    app.settings_table_scroll = scroll;
+
+    let inner_w = inner.width as usize;
+    let (setting_w, value_w, control_w) = if inner_w >= 78 {
+        let sw = 26usize;
+        let cw = 26usize;
+        let vw = inner_w.saturating_sub(sw + cw + 4);
+        (sw, vw, cw)
+    } else {
+        let sw = (inner_w / 2).clamp(10, 24).min(inner_w);
+        let vw = inner_w.saturating_sub(sw + 2);
+        (sw, vw, 0usize)
+    };
+
+    let th = &app.theme;
+    let hdr_style = Style::default().fg(th.muted).add_modifier(Modifier::BOLD);
+
+    if header_area.height > 0 {
+        let mut hdr_spans = vec![
+            Span::styled(
+                pad_right(&ellipsize_right("  SETTING", setting_w), setting_w),
+                hdr_style,
+            ),
+            plain("  "),
+            Span::styled(
+                pad_right(&ellipsize_right("VALUE", value_w), value_w),
+                hdr_style,
+            ),
+        ];
+        if control_w > 0 {
+            hdr_spans.push(plain("  "));
+            hdr_spans.push(Span::styled(
+                pad_right(&ellipsize_right("CONTROL", control_w), control_w),
+                hdr_style,
+            ));
+        }
+        f.render_widget(Paragraph::new(Line::from(hdr_spans)), header_area);
+    }
+
+    if divider_area.height > 0 {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(inner_w),
+                Style::default().fg(th.border_grey),
+            ))),
+            divider_area,
+        );
+    }
+
+    let mut new_rects: Vec<(usize, Rect)> = Vec::new();
+    if body_area.height > 0 {
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(body_h);
+        let section_style = Style::default().fg(th.amber).add_modifier(Modifier::BOLD);
+        for (y, &item) in display_items.iter().skip(scroll).take(body_h).enumerate() {
+            let Some(row_idx) = item else {
+                // Find the section label from the immediately following row.
+                let sec_label = display_items
+                    .get(scroll + y + 1)
+                    .and_then(|next| *next)
+                    .map(|idx| SETTINGS_ROWS[idx].section().label())
+                    .unwrap_or("");
+                lines.push(Line::from(Span::styled(
+                    ellipsize_right(sec_label, inner_w),
+                    section_style,
+                )));
+                continue;
+            };
+
+            let row = SETTINGS_ROWS[row_idx];
+            new_rects.push((
+                row_idx,
+                Rect::new(body_area.x, body_area.y + y as u16, body_area.width, 1),
+            ));
+            let is_selected = row_idx == cursor;
+            let is_editing = is_selected && app.settings_table_editing;
+
+            let label_budget = setting_w.saturating_sub(2);
+            let label_col = pad_right(&ellipsize_right(row.label(), label_budget), label_budget);
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            if is_selected {
+                spans.push(rev("> "));
+                spans.push(Span::styled(
+                    label_col,
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                ));
+                if is_editing {
+                    spans.push(plain("  "));
+                } else {
+                    spans.push(rev("  "));
+                }
+            } else {
+                spans.push(plain("  "));
+                spans.push(plain(label_col));
+                spans.push(plain("  "));
+            }
+
+            if is_editing {
+                if value_w >= 4 {
+                    let input_spans = text_input_spans(
+                        &app.settings_table_input,
+                        Style::default().add_modifier(Modifier::BOLD),
+                        None,
+                        None,
+                        value_w - 4,
+                    );
+                    let used_w: usize = input_spans.iter().map(|s| s.content.chars().count()).sum();
+                    spans.push(plain("[ "));
+                    spans.extend(input_spans);
+                    spans.push(plain(" ]"));
+                    if 4 + used_w < value_w {
+                        spans.push(plain(" ".repeat(value_w - 4 - used_w)));
+                    }
+                } else {
+                    let input_spans = text_input_spans(
+                        &app.settings_table_input,
+                        Style::default().add_modifier(Modifier::BOLD),
+                        None,
+                        None,
+                        value_w,
+                    );
+                    let used_w: usize = input_spans.iter().map(|s| s.content.chars().count()).sum();
+                    spans.extend(input_spans);
+                    if used_w < value_w {
+                        spans.push(plain(" ".repeat(value_w - used_w)));
+                    }
+                }
+            } else if matches!(row, SettingsRow::Theme) {
+                let raw_theme = app.config.ui.theme.trim();
+                let resolved_theme = crate::ui::theme::Theme::by_id(raw_theme)
+                    .unwrap_or_else(crate::ui::theme::Theme::default_palette);
+                let preset_label = crate::ui::theme::THEME_PRESETS
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(resolved_theme.name))
+                    .map(|p| p.label)
+                    .unwrap_or(resolved_theme.name);
+                let swatches = th.swatches();
+                let ov_suffix = if th.overrides_applied > 0 {
+                    format!(" (+{})", th.overrides_applied)
+                } else {
+                    String::new()
+                };
+                let swatch_block_w = if value_w >= 16 { 8 } else { 0 };
+                let text_budget = value_w.saturating_sub(swatch_block_w);
+                let label_with_ov = if !ov_suffix.is_empty()
+                    && preset_label.chars().count() + ov_suffix.chars().count() <= text_budget
+                {
+                    format!("{}{}", preset_label, ov_suffix)
+                } else {
+                    ellipsize_right(preset_label, text_budget)
+                };
+                let label_padded = pad_right(&label_with_ov, text_budget);
+                let label_style = if is_selected {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                spans.push(Span::styled(label_padded, label_style));
+                if swatch_block_w > 0 {
+                    spans.push(plain(" "));
+                    for (di, color) in swatches.into_iter().enumerate() {
+                        if di > 0 {
+                            spans.push(plain(" "));
+                        }
+                        // Keep swatch dots non-reversed so true palette colors remain visible.
+                        spans.push(Span::styled("●", Style::default().fg(color)));
+                    }
+                }
+            } else {
+                let (val_text, base_style, left_truncate) = match row {
+                    SettingsRow::Theme => unreachable!("handled above"),
+                    SettingsRow::TreeWidthPct => (
+                        format!("{}%", app.config.ui.tree_width_pct.clamp(20, 60)),
+                        Style::default(),
+                        false,
+                    ),
+                    SettingsRow::TreeHeightPct => (
+                        format!("{}%", app.config.ui.tree_height_pct.clamp(30, 85)),
+                        Style::default(),
+                        false,
+                    ),
+                    SettingsRow::MouseSupport => {
+                        if app.config.ui.mouse {
+                            ("on".to_string(), Style::default().fg(th.ok), false)
+                        } else {
+                            ("off".to_string(), Style::default().fg(th.muted), false)
+                        }
+                    }
+                    SettingsRow::FieldAlliance => {
+                        if app.config.field.alliance.eq_ignore_ascii_case("red") {
+                            ("red".to_string(), Style::default().fg(th.robot_red), false)
+                        } else {
+                            (
+                                "blue".to_string(),
+                                Style::default().fg(th.robot_blue),
+                                false,
+                            )
+                        }
+                    }
+                    SettingsRow::FieldMap => {
+                        let name = sanitize_inline(&app.field_map.name);
+                        let text = if app.config.field.walls_file.is_some() {
+                            format!("{} (custom)", name)
+                        } else {
+                            name.into_owned()
+                        };
+                        (text, Style::default(), false)
+                    }
+                    SettingsRow::RobotLengthM => (
+                        format!("{:.2} m", app.config.field.robot_length_m),
+                        Style::default(),
+                        false,
+                    ),
+                    SettingsRow::RobotWidthM => (
+                        format!("{:.2} m", app.config.field.robot_width_m),
+                        Style::default(),
+                        false,
+                    ),
+                    SettingsRow::PoseTrail => {
+                        if app.show_pose_trail {
+                            ("on".to_string(), Style::default().fg(th.ok), false)
+                        } else {
+                            ("off".to_string(), Style::default().fg(th.muted), false)
+                        }
+                    }
+                    SettingsRow::HideInternalTopics => {
+                        if app.hide_internal_topics {
+                            ("on".to_string(), Style::default().fg(th.ok), false)
+                        } else {
+                            ("off".to_string(), Style::default().fg(th.muted), false)
+                        }
+                    }
+                    SettingsRow::ExternalEditor => match app.resolve_configured_editor() {
+                        Some((cmd, crate::app::EditorSource::Config)) => {
+                            (sanitize_inline(&cmd).into_owned(), Style::default(), false)
+                        }
+                        Some((cmd, src)) => (
+                            format!("default ({}: {})", src.label(), sanitize_inline(&cmd)),
+                            Style::default(),
+                            false,
+                        ),
+                        None => ("none".to_string(), Style::default().fg(th.muted), false),
+                    },
+                    SettingsRow::SshUser => (
+                        sanitize_inline(&app.config.system.ssh_user).into_owned(),
+                        Style::default(),
+                        false,
+                    ),
+                    SettingsRow::RestartCmd => (
+                        sanitize_inline(&app.config.system.restart_cmd).into_owned(),
+                        Style::default(),
+                        false,
+                    ),
+                    SettingsRow::OpenConfigFile => {
+                        let path_raw = crate::config::Config::path().display().to_string();
+                        (
+                            sanitize_inline(&path_raw).into_owned(),
+                            Style::default(),
+                            true,
+                        )
+                    }
+                };
+                let truncated = if left_truncate {
+                    ellipsize_left(&val_text, value_w)
+                } else {
+                    ellipsize_right(&val_text, value_w)
+                };
+                let val_style = if is_selected {
+                    base_style.add_modifier(Modifier::REVERSED)
+                } else {
+                    base_style
+                };
+                spans.push(Span::styled(pad_right(&truncated, value_w), val_style));
+            }
+
+            if control_w > 0 {
+                let ctrl_text =
+                    pad_right(&ellipsize_right(row.control_hint(), control_w), control_w);
+                spans.push(plain("  "));
+                spans.push(dim(ctrl_text, th));
+            }
+            lines.push(Line::from(spans));
+        }
+        f.render_widget(Paragraph::new(lines), body_area);
+    }
+
+    if let (Some(err_area), Some(msg)) = (error_area, app.settings_table_error.as_deref()) {
+        if err_area.height > 0 {
+            let text = ellipsize_right(&sanitize_inline(msg), err_area.width as usize);
+            f.render_widget(Paragraph::new(Line::from(err(text, th))), err_area);
+        }
+    }
+
+    if footer_area.height > 0 {
+        let footer_text = if app.settings_table_editing {
+            "Enter save  Esc cancel edit"
+        } else if footer_area.width < 56 {
+            "j/k  h/l  Enter  r  Esc"
+        } else {
+            "j/k move  h/l adjust  Enter edit/toggle  r reset  Esc close"
+        };
+        let footer = ellipsize_right(footer_text, footer_area.width as usize);
+        f.render_widget(
+            Paragraph::new(Line::from(dim(footer, th))).alignment(Alignment::Left),
+            footer_area,
+        );
+    }
+
+    app.layout.settings_table_row_rects = new_rects;
 }

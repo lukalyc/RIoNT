@@ -181,11 +181,16 @@ impl App {
                 UiAction::None
             }
             Command::ThemeMenu => {
+                self.theme_return_to_settings = false;
                 self.open_theme_picker();
                 UiAction::None
             }
             Command::SettingsView => {
                 self.mode = Mode::SettingsView;
+                UiAction::None
+            }
+            Command::SettingsTable => {
+                self.open_settings_table();
                 UiAction::None
             }
             Command::SettingsAddTarget => {

@@ -54,13 +54,16 @@ season-tested reason:
 
 ### UX / configuration
 
-Split sizing and `ui.colors` hex overrides remain config-file only; built-in
-`ui.theme` presets are selectable in-app via `Theme: Select Theme`.
+Pane splits, built-in themes, mouse capture, and common field/navigation/system
+settings are editable in-app via the Settings Table (`,`,
+`Settings: Open Settings Table`) and `Theme: Select Theme`; `ui.colors` hex
+overrides remain in `config.json`.
 
-5. **Tree/watchlist split sizing via config.** ✅ **Done** (pending release in
+5. **Tree/watchlist split sizing.** ✅ **Done** (pending release in
    `[Unreleased]`) — `ui.tree_width_pct` (`20`–`60`, default `35`) and
-   `ui.tree_height_pct` (`30`–`85`, default `70`) in `config.json`,
-   live-reloaded from `$EDITOR`. Deliberately no in-app UI for it.
+   `ui.tree_height_pct` (`30`–`85`, default `70`) are editable in-app via the
+   Settings Table (`,`) or directly in `config.json` (live-reloaded from
+   `$EDITOR`).
 6. **Customizable color themes.** ✅ **Done** (pending release in
    `[Unreleased]`) — 9 built-in presets are selectable in-app via
    `Theme: Select Theme` with live preview, while `ui.colors` semantic
