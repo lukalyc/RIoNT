@@ -3556,6 +3556,7 @@ fn palette_harness_queries_rank_exact_commands_first() {
     assert_eq!(COMMANDS[19].0, Command::TreeToggleInternal);
     assert_eq!(COMMANDS[20].0, Command::SettingsSetEditor);
     assert_eq!(COMMANDS[21].0, Command::ThemeMenu);
+    assert_eq!(COMMANDS[22].0, Command::SettingsTable);
 
     let cases = [
         ("clear", Command::WatchlistClear),
@@ -3569,6 +3570,8 @@ fn palette_harness_queries_rank_exact_commands_first() {
         ("set", Command::SettingsOpen),
         ("set editor", Command::SettingsSetEditor),
         ("theme", Command::ThemeMenu),
+        ("settings table", Command::SettingsTable),
+        ("table", Command::SettingsTable),
     ];
 
     for (query, expected) in cases {
@@ -4085,6 +4088,7 @@ fn responsive_status_bar_80_120_160_no_mid_token_cut() {
         "u restore",
         ": commands",
         "c connect",
+        ", settings",
         "q quit",
         "tab tree",
         "hjkl move",
@@ -5221,4 +5225,435 @@ fn theme_picker_wrap_clamp_overrides_and_responsive_sizes() {
     assert_overlay_borders_intact(&ulines, uov, 90);
     let ufull = ulines.join("\n");
     assert!(!ufull.contains("(1/9)"), "{ufull}");
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Settings Table (`,` / Settings: Open Settings Table)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn settings_table_edits_persists_resets_and_syncs_mouse() {
+    use crate::app::{SettingsRow, SETTINGS_ROWS};
+    use crate::ui::theme::THEME_PRESETS;
+
+    let row_idx = |target: SettingsRow| {
+        SETTINGS_ROWS
+            .iter()
+            .position(|r| *r == target)
+            .expect("row present in SETTINGS_ROWS")
+    };
+    let read_saved_json = |path: &std::path::Path| -> serde_json::Value {
+        let raw = std::fs::read_to_string(path).expect("config.json saved");
+        serde_json::from_str(&raw).expect("valid config.json")
+    };
+
+    let mut t = Tui::with_size(90, 20);
+    let cfg_path = crate::config::Config::path();
+    let _ = std::fs::remove_file(&cfg_path);
+
+    // Entry point 1: command palette (:settings table).
+    t.key(KeyCode::Char(':'));
+    t.type_str("settings table");
+    assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+    assert_eq!(t.app.mode, Mode::SettingsTable);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.mode, Mode::Normal);
+
+    // Entry point 2: Normal-mode ',' shortcut.
+    t.key(KeyCode::Char(','));
+    assert_eq!(t.app.mode, Mode::SettingsTable);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.mode, Mode::Normal);
+
+    // Entry point 3: 'e' from SettingsView (and verify updated body hint).
+    t.app.mode = Mode::SettingsView;
+    let sv_lines = t.render();
+    let sv_text = sv_lines.join("\n");
+    assert!(sv_text.contains("press e for Settings Table"), "{sv_text}");
+    assert!(sv_text.contains("j/k scroll  [Esc] close"), "{sv_text}");
+    t.key(KeyCode::Char('e'));
+    assert_eq!(t.app.mode, Mode::SettingsTable);
+
+    // Theme: h/l live-cycles and persists; Enter opens ThemePicker and returns on Esc/Enter.
+    t.app.settings_table_cursor = row_idx(SettingsRow::Theme);
+    t.key(KeyCode::Char('l'));
+    let next_id = THEME_PRESETS[1].id;
+    assert_eq!(t.app.config.ui.theme, next_id);
+    assert_eq!(t.app.theme.name, next_id);
+    assert_eq!(read_saved_json(&cfg_path)["ui"]["theme"], next_id);
+    t.key(KeyCode::Char('h'));
+    assert_eq!(t.app.config.ui.theme, "default");
+    assert_eq!(t.app.theme.name, "default");
+
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.mode, Mode::ThemePicker);
+    assert!(t.app.theme_return_to_settings);
+    t.type_str("drac");
+    assert_eq!(t.app.theme.name, "dracula");
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.mode, Mode::SettingsTable);
+    assert!(!t.app.theme_return_to_settings);
+    assert_eq!(t.app.config.ui.theme, "default");
+    assert_eq!(t.app.theme.name, "default");
+
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.mode, Mode::ThemePicker);
+    t.type_str("drac");
+    assert_eq!(t.app.theme.name, "dracula");
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.mode, Mode::SettingsTable);
+    assert!(!t.app.theme_return_to_settings);
+    assert_eq!(t.app.config.ui.theme, "dracula");
+    assert_eq!(t.app.theme.name, "dracula");
+    assert_eq!(read_saved_json(&cfg_path)["ui"]["theme"], "dracula");
+
+    t.key(KeyCode::Char('r'));
+    assert_eq!(t.app.config.ui.theme, "default");
+    assert_eq!(t.app.theme.name, "default");
+
+    // TreeWidthPct & TreeHeightPct: h/l stepping/clamping + inline edit validation + Esc cancel.
+    t.app.settings_table_cursor = row_idx(SettingsRow::TreeWidthPct);
+    assert_eq!(t.app.config.ui.tree_width_pct, 35);
+    t.key(KeyCode::Char('l'));
+    assert_eq!(t.app.config.ui.tree_width_pct, 40);
+    assert_eq!(read_saved_json(&cfg_path)["ui"]["tree_width_pct"], 40);
+    for _ in 0..10 {
+        t.key(KeyCode::Char('l'));
+    }
+    assert_eq!(t.app.config.ui.tree_width_pct, 60);
+    for _ in 0..12 {
+        t.key(KeyCode::Char('h'));
+    }
+    assert_eq!(t.app.config.ui.tree_width_pct, 20);
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    t.app.settings_table_input.set("99".into());
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    assert!(t.app.settings_table_error.is_some());
+    t.app.settings_table_input.set("42".into());
+    t.key(KeyCode::Enter);
+    assert!(!t.app.settings_table_editing);
+    assert!(t.app.settings_table_error.is_none());
+    assert_eq!(t.app.config.ui.tree_width_pct, 42);
+    t.key(KeyCode::Char('r'));
+    assert_eq!(t.app.config.ui.tree_width_pct, 35);
+
+    t.app.settings_table_cursor = row_idx(SettingsRow::TreeHeightPct);
+    t.key(KeyCode::Char('h'));
+    assert_eq!(t.app.config.ui.tree_height_pct, 65);
+    for _ in 0..10 {
+        t.key(KeyCode::Char('h'));
+    }
+    assert_eq!(t.app.config.ui.tree_height_pct, 30);
+    for _ in 0..15 {
+        t.key(KeyCode::Char('l'));
+    }
+    assert_eq!(t.app.config.ui.tree_height_pct, 85);
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    t.app.settings_table_input.set("12".into());
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    assert!(t.app.settings_table_error.is_some());
+    // Esc cancels inline edit without closing the table.
+    t.key(KeyCode::Esc);
+    assert!(!t.app.settings_table_editing);
+    assert!(t.app.settings_table_error.is_none());
+    assert_eq!(t.app.mode, Mode::SettingsTable);
+    t.key(KeyCode::Enter);
+    t.app.settings_table_input.set("75".into());
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.config.ui.tree_height_pct, 75);
+    assert_eq!(read_saved_json(&cfg_path)["ui"]["tree_height_pct"], 75);
+    t.key(KeyCode::Char('r'));
+    assert_eq!(t.app.config.ui.tree_height_pct, 70);
+
+    // MouseSupport: toggle & reset return UiAction::SyncMouse and persist.
+    t.app.settings_table_cursor = row_idx(SettingsRow::MouseSupport);
+    assert_eq!(t.key(KeyCode::Enter), UiAction::SyncMouse(false));
+    assert!(!t.app.config.ui.mouse);
+    assert_eq!(read_saved_json(&cfg_path)["ui"]["mouse"], false);
+    assert_eq!(t.key(KeyCode::Char('r')), UiAction::SyncMouse(true));
+    assert!(t.app.config.ui.mouse);
+    assert_eq!(read_saved_json(&cfg_path)["ui"]["mouse"], true);
+
+    // FieldAlliance & FieldMap (clears walls_file).
+    t.app.settings_table_cursor = row_idx(SettingsRow::FieldAlliance);
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.config.field.alliance, "red");
+    assert_eq!(read_saved_json(&cfg_path)["field"]["alliance"], "red");
+    t.key(KeyCode::Char('r'));
+    assert_eq!(t.app.config.field.alliance, "blue");
+
+    t.app.settings_table_cursor = row_idx(SettingsRow::FieldMap);
+    t.app.config.field.walls_file = Some("custom-field.json".into());
+    t.key(KeyCode::Char('l'));
+    assert!(t.app.config.field.walls_file.is_none());
+    assert_eq!(t.app.config.field.map, "2024-crescendo");
+    t.key(KeyCode::Char('r'));
+    assert_eq!(t.app.config.field.map, "2026-rebuilt");
+    assert!(t.app.config.field.walls_file.is_none());
+
+    // RobotLengthM & RobotWidthM: h/l ±0.05 + inline edit with trailing 'm' + out-of-range error.
+    t.app.settings_table_cursor = row_idx(SettingsRow::RobotLengthM);
+    t.key(KeyCode::Char('l'));
+    assert!((t.app.config.field.robot_length_m - 0.95).abs() < 1e-6);
+    t.key(KeyCode::Char('h'));
+    assert!((t.app.config.field.robot_length_m - 0.90).abs() < 1e-6);
+    t.key(KeyCode::Enter);
+    t.app.settings_table_input.set("5.00".into());
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    assert!(t.app.settings_table_error.is_some());
+    t.app.settings_table_input.set("1.25 m".into());
+    t.key(KeyCode::Enter);
+    assert!(!t.app.settings_table_editing);
+    assert!((t.app.config.field.robot_length_m - 1.25).abs() < 1e-6);
+    t.key(KeyCode::Char('r'));
+    assert!((t.app.config.field.robot_length_m - 0.90).abs() < 1e-6);
+
+    t.app.settings_table_cursor = row_idx(SettingsRow::RobotWidthM);
+    t.key(KeyCode::Char('l'));
+    assert!((t.app.config.field.robot_width_m - 0.95).abs() < 1e-6);
+    t.key(KeyCode::Enter);
+    t.app.settings_table_input.set("0.05".into());
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    assert!(t.app.settings_table_error.is_some());
+    t.app.settings_table_input.set("0.80m".into());
+    t.key(KeyCode::Enter);
+    assert!(!t.app.settings_table_editing);
+    assert!((t.app.config.field.robot_width_m - 0.80).abs() < 1e-6);
+    t.key(KeyCode::Char('r'));
+    assert!((t.app.config.field.robot_width_m - 0.90).abs() < 1e-6);
+
+    // Session-only toggles: PoseTrail & HideInternalTopics.
+    t.app.settings_table_cursor = row_idx(SettingsRow::PoseTrail);
+    assert!(t.app.show_pose_trail);
+    t.key(KeyCode::Enter);
+    assert!(!t.app.show_pose_trail);
+    t.key(KeyCode::Char('r'));
+    assert!(t.app.show_pose_trail);
+
+    t.app.settings_table_cursor = row_idx(SettingsRow::HideInternalTopics);
+    assert!(!t.app.hide_internal_topics);
+    t.key(KeyCode::Char(' '));
+    assert!(t.app.hide_internal_topics);
+    t.key(KeyCode::Char('r'));
+    assert!(!t.app.hide_internal_topics);
+
+    // ExternalEditor: rejects directory & invalid quote, saves valid command, blank resets.
+    t.app.settings_table_cursor = row_idx(SettingsRow::ExternalEditor);
+    t.key(KeyCode::Enter);
+    t.app
+        .settings_table_input
+        .set(std::env::temp_dir().display().to_string());
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    assert!(t.app.settings_table_error.is_some());
+
+    t.app.settings_table_input.set("nvim 'unclosed".into());
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    assert!(t.app.settings_table_error.is_some());
+
+    t.app.settings_table_input.set("code --wait".into());
+    t.key(KeyCode::Enter);
+    assert!(!t.app.settings_table_editing);
+    assert_eq!(t.app.config.system.editor.as_deref(), Some("code --wait"));
+    assert_eq!(
+        read_saved_json(&cfg_path)["system"]["editor"],
+        "code --wait"
+    );
+
+    t.key(KeyCode::Enter);
+    t.app.settings_table_input.set("   ".into());
+    t.key(KeyCode::Enter);
+    assert!(!t.app.settings_table_editing);
+    assert!(t.app.config.system.editor.is_none());
+
+    // SshUser & RestartCmd: reject empty, save valid, reset to default.
+    t.app.settings_table_cursor = row_idx(SettingsRow::SshUser);
+    t.key(KeyCode::Enter);
+    t.app.settings_table_input.set("   ".into());
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    assert!(t.app.settings_table_error.is_some());
+    t.app.settings_table_input.set("lvuser".into());
+    t.key(KeyCode::Enter);
+    assert!(!t.app.settings_table_editing);
+    assert_eq!(t.app.config.system.ssh_user, "lvuser");
+    t.key(KeyCode::Char('r'));
+    assert_eq!(t.app.config.system.ssh_user, "admin");
+
+    t.app.settings_table_cursor = row_idx(SettingsRow::RestartCmd);
+    t.key(KeyCode::Enter);
+    t.app.settings_table_input.set("".into());
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    assert!(t.app.settings_table_error.is_some());
+    t.app
+        .settings_table_input
+        .set("systemctl restart robot".into());
+    t.key(KeyCode::Enter);
+    assert!(!t.app.settings_table_editing);
+    assert_eq!(t.app.config.system.restart_cmd, "systemctl restart robot");
+    t.key(KeyCode::Char('r'));
+    assert_eq!(
+        t.app.config.system.restart_cmd,
+        "/usr/local/frc/bin/frcRunRobot.sh restart"
+    );
+
+    // OpenConfigFile: clean error toast when unset, ConfirmOpenEditor when configured.
+    t.app.settings_table_cursor = row_idx(SettingsRow::OpenConfigFile);
+    t.app.toasts.clear();
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert!(
+        t.toast_text().to_ascii_lowercase().contains("editor"),
+        "expected missing-editor toast, got {:?}",
+        t.toast_text()
+    );
+
+    t.app.config.system.editor = Some("code --wait".into());
+    t.key(KeyCode::Char(','));
+    t.app.settings_table_cursor = row_idx(SettingsRow::OpenConfigFile);
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.mode, Mode::ConfirmOpenEditor);
+}
+
+#[test]
+fn settings_table_mouse_scroll_and_responsive_borders() {
+    use crate::app::{SettingsRow, SETTINGS_ROWS};
+    use crate::ui::theme::Theme;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::style::Modifier;
+
+    let mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::empty(),
+    };
+    let row_idx = |target: SettingsRow| {
+        SETTINGS_ROWS
+            .iter()
+            .position(|r| *r == target)
+            .expect("row present in SETTINGS_ROWS")
+    };
+    let row_rect = |t: &Tui, idx: usize| {
+        t.app
+            .layout
+            .settings_table_row_rects
+            .iter()
+            .find(|(i, _)| *i == idx)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("row {idx} rect missing"))
+    };
+
+    let mut t = Tui::with_size(90, 20);
+    t.key(KeyCode::Char(','));
+    assert_eq!(t.app.mode, Mode::SettingsTable);
+
+    // 90x20: intact borders, CONTROL column visible, non-reversed Theme swatch dots.
+    let lines = t.render();
+    let ov = t.app.layout.overlay_rect.expect("settings table overlay");
+    assert_overlay_borders_intact(&lines, ov, 90);
+    let full = lines.join("\n");
+    assert!(full.contains("SETTING"), "{full}");
+    assert!(full.contains("VALUE"), "{full}");
+    assert!(full.contains("CONTROL"), "{full}");
+    assert!(full.contains("APPEARANCE"), "{full}");
+
+    let theme_rect = row_rect(&t, row_idx(SettingsRow::Theme));
+    let buf = t.term.backend().buffer();
+    let bw = buf.area.width as usize;
+    let dots: Vec<_> = (theme_rect.x as usize..(theme_rect.x + theme_rect.width) as usize)
+        .filter_map(|x| {
+            let cell = &buf.content[theme_rect.y as usize * bw + x];
+            (cell.symbol() == "●").then_some(cell)
+        })
+        .collect();
+    let expected = Theme::default_palette().swatches();
+    assert_eq!(dots.len(), 4, "expected 4 swatch dots on Theme row");
+    for (idx, cell) in dots.iter().enumerate() {
+        assert_eq!(cell.fg, expected[idx], "swatch {idx} fg mismatch");
+        assert!(
+            !cell.modifier.contains(Modifier::REVERSED),
+            "swatch {idx} must not be reversed on selected row"
+        );
+    }
+
+    // Mouse wheel scrolls when not editing; ignored while inline editing.
+    let start_cursor = t.app.settings_table_cursor;
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollDown, ov.x + 2, ov.y + 3));
+    assert_eq!(t.app.settings_table_cursor, start_cursor + 1);
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    let edit_cursor = t.app.settings_table_cursor;
+    t.app
+        .handle_mouse(mouse(MouseEventKind::ScrollDown, ov.x + 2, ov.y + 3));
+    assert_eq!(t.app.settings_table_cursor, edit_cursor);
+
+    // Clicking an unselected row cancels active inline edit and selects that row.
+    let _ = t.render();
+    let mouse_idx = row_idx(SettingsRow::MouseSupport);
+    let mouse_rect = row_rect(&t, mouse_idx);
+    assert_eq!(
+        t.app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            mouse_rect.x + 2,
+            mouse_rect.y
+        )),
+        UiAction::None
+    );
+    assert!(!t.app.settings_table_editing);
+    assert_eq!(t.app.settings_table_cursor, mouse_idx);
+
+    // Clicking the already-selected MouseSupport row toggles it and returns SyncMouse(false).
+    assert_eq!(
+        t.app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            mouse_rect.x + 2,
+            mouse_rect.y
+        )),
+        UiAction::SyncMouse(false)
+    );
+    assert!(!t.app.config.ui.mouse);
+
+    // Re-enable mouse so we can verify click-outside dismissal while inline editing.
+    t.app.config.ui.mouse = true;
+    t.app.settings_table_cursor = row_idx(SettingsRow::TreeWidthPct);
+    t.key(KeyCode::Enter);
+    assert!(t.app.settings_table_editing);
+    let _ = t.render();
+    let ov = t.app.layout.overlay_rect.expect("settings table overlay");
+    assert!(ov.x > 0, "expected margin outside modal: {ov:?}");
+    assert_eq!(
+        t.app
+            .handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0)),
+        UiAction::None
+    );
+    assert_eq!(t.app.mode, Mode::Normal);
+    assert!(!t.app.settings_table_editing);
+
+    // Narrow 40x12: intact borders and CONTROL column cleanly hidden.
+    let mut narrow = Tui::with_size(40, 12);
+    narrow.key(KeyCode::Char(','));
+    let nlines = narrow.render();
+    let nov = narrow.app.layout.overlay_rect.expect("narrow overlay rect");
+    assert_overlay_borders_intact(&nlines, nov, 40);
+    let nfull = nlines.join("\n");
+    assert!(nfull.contains("SETTING"), "{nfull}");
+    assert!(nfull.contains("VALUE"), "{nfull}");
+    assert!(!nfull.contains("CONTROL"), "{nfull}");
+
+    // 0x0 render does not panic and clears overlay_rect / row rects.
+    let mut zero = Tui::with_size(0, 0);
+    zero.key(KeyCode::Char(','));
+    let _ = zero.render();
+    assert!(zero.app.layout.overlay_rect.is_none());
+    assert!(zero.app.layout.settings_table_row_rects.is_empty());
 }

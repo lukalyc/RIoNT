@@ -9,8 +9,11 @@ mod input;
 mod palette;
 mod presets;
 mod search;
+mod settings;
 pub mod text_input;
 mod watchlist;
+
+pub use settings::{SettingsRow, SETTINGS_ROWS};
 
 pub(crate) use helpers::lookup_store_topic;
 #[cfg(test)]
@@ -38,6 +41,8 @@ pub enum Mode {
     ConfirmOpenEditor,
     /// Read-only configuration summary.
     SettingsView,
+    /// Interactive settings table modal (`,` key).
+    SettingsTable,
     /// Enlarged field view: near-fullscreen field popup for the hovered
     /// watchlist card. `f` opens (from Watchlist focus on a pose card)
     /// and `f`/Esc closes.
@@ -112,9 +117,10 @@ pub enum Command {
     TreeToggleInternal,
     SettingsSetEditor,
     ThemeMenu,
+    SettingsTable,
 }
 
-pub const COMMANDS: [(Command, &str); 22] = [
+pub const COMMANDS: [(Command, &str); 23] = [
     (Command::SettingsOpen, "Settings: Open Configuration"),
     (Command::SettingsView, "Settings: View Settings"),
     (Command::SettingsAddTarget, "Settings: Add Robot Target"),
@@ -149,6 +155,7 @@ pub const COMMANDS: [(Command, &str); 22] = [
     (Command::TreeToggleInternal, "Tree: Toggle Internal Topics"),
     (Command::SettingsSetEditor, "Settings: Set External Editor"),
     (Command::ThemeMenu, "Theme: Select Theme"),
+    (Command::SettingsTable, "Settings: Open Settings Table"),
 ];
 
 /// The focused single-input prompts opened from the palette or preset bar.
@@ -180,6 +187,8 @@ pub enum UiAction {
     },
     /// Force a full terminal clear/repaint (Ctrl+L).
     ClearTerminal,
+    /// Update terminal mouse capture immediately after toggling `ui.mouse`.
+    SyncMouse(bool),
 }
 
 /// Cached pane/widget rects populated by the renderer each frame so mouse
@@ -196,6 +205,7 @@ pub struct LayoutCache {
     pub tree_scroll_start: usize,
     pub preset_pills: [Option<ratatui::layout::Rect>; 9],
     pub watchlist_card_rects: Vec<(usize, ratatui::layout::Rect)>,
+    pub settings_table_row_rects: Vec<(usize, ratatui::layout::Rect)>,
     pub overlay_rect: Option<ratatui::layout::Rect>,
 }
 
@@ -377,6 +387,14 @@ pub struct App {
     pub settings_scroll: usize,
     /// Max vertical scroll offset computed by the last `SettingsView` render.
     pub settings_max_scroll: Option<usize>,
+    /// Interactive settings table state (`Mode::SettingsTable`).
+    pub settings_table_cursor: usize,
+    pub settings_table_scroll: usize,
+    pub settings_table_editing: bool,
+    pub settings_table_input: TextInput,
+    pub settings_table_error: Option<String>,
+    /// When true, closing `Mode::ThemePicker` returns to `Mode::SettingsTable`.
+    pub theme_return_to_settings: bool,
 
     /// Last rendered pane/widget rects for mouse hit-testing and column math.
     pub layout: LayoutCache,
@@ -501,6 +519,12 @@ impl App {
             theme_gen: 0,
             settings_scroll: 0,
             settings_max_scroll: None,
+            settings_table_cursor: 0,
+            settings_table_scroll: 0,
+            settings_table_editing: false,
+            settings_table_input: TextInput::new(),
+            settings_table_error: None,
+            theme_return_to_settings: false,
             layout: LayoutCache::default(),
             matcher: fuzzy_matcher::skim::SkimMatcherV2::default(),
             topology_gen: 0,

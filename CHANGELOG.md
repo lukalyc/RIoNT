@@ -10,6 +10,15 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ### Added
 
+- **Interactive Settings Table (`,`, `Settings: Open Settings Table`).** Press
+  `,` from the dashboard, `e` from `Settings: View Settings`, or run
+  `Settings: Open Settings Table` from the command palette to adjust theme
+  (with live preview swatches or `Enter` for the Theme Picker), pane splits,
+  mouse capture, field alliance/map, robot footprint, pose trail and
+  internal-topic visibility (session-only), external editor, SSH user, restart
+  command, and open `config.json` in one grouped table (`j`/`k` move, `h`/`l`
+  adjust, `Enter` edit/toggle, `r` reset to default, `Esc` close; clicks and
+  mouse wheel supported).
 - **Live-preview theme picker (`Theme: Select Theme`).** Open
   `Theme: Select Theme` from the command palette (`:` / `Ctrl-P`) to
   fuzzy-filter and live-preview themes across the dashboard

@@ -56,6 +56,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let now = std::time::Instant::now();
     let root = f.area();
     app.layout.overlay_rect = None;
+    app.layout.settings_table_row_rects.clear();
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -105,6 +106,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::ConfirmClearPreset => draw_confirm_clear_preset(f, app),
         Mode::ConfirmOpenEditor => overlays::draw_confirm_open_editor(f, app),
         Mode::SettingsView => draw_settings_view(f, app),
+        Mode::SettingsTable => overlays::draw_settings_table(f, app),
         Mode::ValueView => draw_value_view(f, app),
         Mode::FieldView => draw_field_view(f, app),
         Mode::ThemePicker => overlays::draw_theme_picker(f, app),

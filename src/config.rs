@@ -139,9 +139,10 @@ pub struct PresetSlot {
     pub topics: Vec<String>,
 }
 
-/// UI split, theme, and mouse settings. Built-in `ui.theme` presets are
-/// selectable in-app via `Theme: Select Theme`, while split sizing and
-/// `ui.colors` hex overrides remain config-file only.
+/// UI split, theme, and mouse settings. Theme presets, pane splits, and
+/// mouse capture are editable in-app via the Settings Table (`,`,
+/// `Settings: Open Settings Table`) and Theme Picker, while `ui.colors`
+/// `"#RRGGBB"` hex overrides live in `config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UiSettings {
     #[serde(default = "default_tree_width_pct")]

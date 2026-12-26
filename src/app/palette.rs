@@ -188,6 +188,10 @@ impl App {
                 self.mode = Mode::SettingsView;
                 UiAction::None
             }
+            Command::SettingsTable => {
+                self.open_settings_table();
+                UiAction::None
+            }
             Command::SettingsAddTarget => {
                 self.mode = Mode::Prompt;
                 self.prompt_kind = PromptKind::AddTarget;

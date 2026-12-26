@@ -134,7 +134,7 @@ impl App {
         self.palette_cursor = 0;
     }
 
-    fn active_theme_preset_index(&self) -> usize {
+    pub(super) fn active_theme_preset_index(&self) -> usize {
         let cfg_id = self.config.ui.theme.trim();
         let target = if cfg_id.is_empty() { "default" } else { cfg_id };
         THEME_PRESETS
@@ -207,7 +207,11 @@ impl App {
                     self.theme_gen = saved_gen;
                 }
                 self.theme_query.clear();
-                self.mode = Mode::Normal;
+                self.mode = if std::mem::take(&mut self.theme_return_to_settings) {
+                    Mode::SettingsTable
+                } else {
+                    Mode::Normal
+                };
             }
             KeyCode::Down | KeyCode::Char('n')
                 if key.code == KeyCode::Down || key.modifiers.contains(KeyModifiers::CONTROL) =>
@@ -262,7 +266,11 @@ impl App {
                     self.config.ui.theme = p.id.to_string();
                     self.theme_preview_saved = None;
                     self.theme_query.clear();
-                    self.mode = Mode::Normal;
+                    self.mode = if std::mem::take(&mut self.theme_return_to_settings) {
+                        Mode::SettingsTable
+                    } else {
+                        Mode::Normal
+                    };
                     self.theme = Theme::from_preset_with_overrides(p.id, &self.config.ui.colors).0;
                     self.bump_theme_gen();
                     self.save_config_sync_err();

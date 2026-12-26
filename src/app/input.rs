@@ -29,6 +29,7 @@ impl App {
                 | Mode::PickTarget
                 | Mode::PickPreset
                 | Mode::SettingsView
+                | Mode::SettingsTable
                 | Mode::FieldView
                 | Mode::PickOption
                 | Mode::ValueView
@@ -51,6 +52,7 @@ impl App {
             Mode::ConfirmClearPreset => self.handle_confirm_clear_preset(key),
             Mode::ConfirmOpenEditor => self.handle_confirm_open_editor(key),
             Mode::SettingsView => self.handle_settings_view(key),
+            Mode::SettingsTable => self.handle_settings_table(key),
             Mode::FieldView => self.handle_field_view(key),
             Mode::PickOption => self.handle_pick_option(key),
             Mode::ValueView => self.handle_value_view(key),
@@ -73,6 +75,35 @@ impl App {
 
         if self.mode != Mode::Normal {
             if is_left_down {
+                if self.mode == Mode::SettingsTable {
+                    if let Some(rect) = self.layout.overlay_rect {
+                        if !rect_contains(rect, col, row) {
+                            self.cancel_settings_table_edit();
+                            self.mode = Mode::Normal;
+                            return UiAction::None;
+                        }
+                    }
+                    if let Some((idx, _)) = self
+                        .layout
+                        .settings_table_row_rects
+                        .iter()
+                        .find(|(_, r)| rect_contains(*r, col, row))
+                        .copied()
+                    {
+                        let idx = idx.min(SETTINGS_ROWS.len().saturating_sub(1));
+                        if idx == self.settings_table_cursor {
+                            if !self.settings_table_editing {
+                                return self.activate_settings_row(SETTINGS_ROWS[idx]);
+                            }
+                        } else {
+                            if self.settings_table_editing {
+                                self.cancel_settings_table_edit();
+                            }
+                            self.settings_table_cursor = idx;
+                        }
+                    }
+                    return UiAction::None;
+                }
                 if let Some(rect) = self.layout.overlay_rect {
                     if !rect_contains(rect, col, row) {
                         return self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
@@ -90,6 +121,18 @@ impl App {
                         };
                     } else {
                         self.settings_scroll = self.settings_scroll.saturating_sub(1);
+                    }
+                }
+                Mode::SettingsTable => {
+                    if !self.settings_table_editing {
+                        let len = SETTINGS_ROWS.len();
+                        if is_scroll_down {
+                            self.settings_table_cursor =
+                                (self.settings_table_cursor + 1).min(len.saturating_sub(1));
+                        } else {
+                            self.settings_table_cursor =
+                                self.settings_table_cursor.saturating_sub(1);
+                        }
                     }
                 }
                 Mode::Search => {
@@ -284,6 +327,10 @@ impl App {
             // Global commands available from either focus.
             KeyCode::Char(':') => {
                 self.open_palette();
+                return UiAction::None;
+            }
+            KeyCode::Char(',') => {
+                self.open_settings_table();
                 return UiAction::None;
             }
             KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1262,6 +1309,11 @@ impl App {
             }
             KeyCode::Char('G') => {
                 self.settings_scroll = self.settings_max_scroll.unwrap_or(usize::MAX);
+            }
+            KeyCode::Char('e') => {
+                self.settings_scroll = 0;
+                self.settings_max_scroll = None;
+                self.open_settings_table();
             }
             _ => {}
         }

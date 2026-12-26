@@ -480,6 +480,13 @@ async fn async_main(
                         UiAction::ClearTerminal => {
                             terminal.clear()?;
                         }
+                        UiAction::SyncMouse(enabled) => {
+                            if !headless && INTERACTIVE_TTY.load(Ordering::SeqCst) {
+                                if let Err(me) = set_mouse_capture(enabled) {
+                                    break 'main Err(me.into());
+                                }
+                            }
+                        }
                         UiAction::OpenEditor { path, editor } => {
                             app.flush_config_saver();
                             if let Some((stop, reader)) = reader_handle.take() {
