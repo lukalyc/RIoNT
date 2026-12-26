@@ -199,7 +199,8 @@ the `RIONT_CONFIG` environment variable):
   },
   "system": {
     "ssh_user": "admin",
-    "restart_cmd": "/usr/local/frc/bin/frcRunRobot.sh restart"
+    "restart_cmd": "/usr/local/frc/bin/frcRunRobot.sh restart",
+    "editor": "code --wait"
   },
   "ui": {
     "tree_width_pct": 35,
@@ -221,7 +222,7 @@ team repo so everyone gets the same views. The live watchlist persists to
 `last_view` after every change and is restored on the next launch.
 
 The config-only `ui` block controls pane sizing, colors, and mouse input
-(live-reloaded when you save from `$EDITOR`, with a warning toast if any key
+(live-reloaded when you save from your external editor, with a warning toast if any key
 is invalid or out of range):
 
 - `tree_width_pct` (`20`–`60`, default `35`) and `tree_height_pct` (`30`–`85`,
@@ -245,7 +246,10 @@ Recent command palette (`:` / `Ctrl-P`) additions include:
 - `Tree: Collapse All` / `Tree: Expand All` — folds or expands every folder in the topic tree.
 - `Tree: Toggle Internal Topics` — hides or shows internal metadata topics (`/.schema/*`, `.type`, etc.) in the tree, search, and glob expansion while still ingesting them for struct decoding and choosers (session-only, off by default); when enabled, the tree header reads `TOPIC TREE (internal hidden)`.
 
-`Settings: View Settings` opens a scrollable popup (`j`/`k` scroll, `g`/`G` jump, `Esc`/`q`/`Enter`/`Ctrl-C` close) showing the config file path, active link state alongside the latest disconnect diagnostic (with age), and a resolved UI summary (`theme`, `split`, `mouse`, and color override counts).
+- `Settings: Set External Editor` — sets `system.editor` in `config.json` (accepts a path or command with arguments; leave blank to reset to the system default `$VISUAL`, then `$EDITOR`).
+- `Settings: Open Configuration` — opens `config.json` with `system.editor` (or `$VISUAL` / `$EDITOR` when unset). Before launching, RIONT shows a warning confirmation modal explaining that opening the editor will suspend RIONT until it closes (`y`/`Enter` opens, `e` changes the editor, `n`/`Esc` cancels). If no editor is configured and neither `$VISUAL` nor `$EDITOR` is set, RIONT stays open and reports an error toast.
+
+`Settings: View Settings` opens a scrollable popup (`j`/`k` scroll, `g`/`G` jump, `Esc`/`q`/`Enter`/`Ctrl-C` close) showing the config file path, active link state alongside the latest disconnect diagnostic (with age), resolved UI summary (`theme`, `split`, `mouse`, and color override counts), and active external editor setting (or `none`).
 
 ## Development & releases
 

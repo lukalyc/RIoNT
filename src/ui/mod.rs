@@ -103,6 +103,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::PickPreset => draw_pick_preset(f, app),
         Mode::PickOption => draw_pick_option(f, app),
         Mode::ConfirmClearPreset => draw_confirm_clear_preset(f, app),
+        Mode::ConfirmOpenEditor => overlays::draw_confirm_open_editor(f, app),
         Mode::SettingsView => draw_settings_view(f, app),
         Mode::ValueView => draw_value_view(f, app),
         Mode::FieldView => draw_field_view(f, app),

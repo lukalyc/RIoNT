@@ -32,6 +32,8 @@ pub struct SavedTarget {
 pub struct SystemSettings {
     pub ssh_user: String,
     pub restart_cmd: String,
+    #[serde(default)]
+    pub editor: Option<String>,
 }
 
 impl Default for SystemSettings {
@@ -39,6 +41,7 @@ impl Default for SystemSettings {
         SystemSettings {
             ssh_user: "admin".into(),
             restart_cmd: "/usr/local/frc/bin/frcRunRobot.sh restart".into(),
+            editor: None,
         }
     }
 }
@@ -607,5 +610,22 @@ mod tests {
             quirky.ui.colors.get("ok").map(String::as_str),
             Some("not-hex")
         );
+    }
+
+    #[test]
+    fn system_editor_defaults_none_and_roundtrips() {
+        let omitted: Config =
+            serde_json::from_str(r#"{"system": {"ssh_user": "admin", "restart_cmd": "reboot"}}"#)
+                .expect("config without system.editor must parse");
+        assert_eq!(omitted.system.editor, None);
+
+        let minimal: Config = serde_json::from_str("{}").expect("minimal config must parse");
+        assert_eq!(minimal.system.editor, None);
+
+        let mut cfg = Config::with_defaults();
+        cfg.system.editor = Some("code --wait".into());
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: Config = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.system.editor.as_deref(), Some("code --wait"));
     }
 }

@@ -95,6 +95,11 @@ it by `scripts/release.sh` when the batch is ready to ship.
   in the watchlist to reorder pinned cards/groups (skipping empty globs and
   collapsed overlays) and press `r` to jump straight to the active card's topic
   in the tree (with a warning toast if unannounced or filtered).
+- **Configurable external editor (`system.editor` and `Settings: Set External Editor`).**
+  Set a custom editor path or command (for example `code --wait` or `nvim`) from
+  the command palette or `config.json`, or leave it blank to use the system
+  default (`$VISUAL`, then `$EDITOR`). `Settings: View Settings` now shows the
+  active editor setting (or `none`).
 
 ### Changed
 
@@ -127,6 +132,11 @@ it by `scripts/release.sh` when the batch is ready to ship.
   `StringArray`, `DoubleArray`, and `IntArray` values now display up to 8
   elements with a `… (+N)` tail so giant NT arrays stay snappy to inspect
   (press `i` for the full array).
+- **Warning confirmation before launching the external editor.** Running
+  `Settings: Open Configuration` now shows a warning modal explaining that the
+  editor will suspend RIONT until it closes (`y`/`Enter` to open, `e` to change
+  the editor, `n`/`Esc` to cancel). If neither `system.editor` nor
+  `$VISUAL`/`$EDITOR` is set, RIONT stays open and shows an error toast.
 
 ### Fixed
 

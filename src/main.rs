@@ -505,9 +505,9 @@ async fn async_main(
                         UiAction::ClearTerminal => {
                             terminal.clear()?;
                         }
-                        UiAction::OpenEditor(path) => {
+                        UiAction::OpenEditor { path, editor } => {
                             app.flush_config_saver();
-                            match run_editor(&path, &mut terminal, headless) {
+                            match run_editor(&path, &editor, &mut terminal, headless) {
                                 Err(e) => {
                                     if !headless && INTERACTIVE_TTY.load(Ordering::SeqCst) {
                                         if let Err(me) = set_mouse_capture(app.config.ui.mouse) {
@@ -649,26 +649,19 @@ async fn async_main(
     result
 }
 
-/// Suspend the TUI, open `path` in the user's editor ($VISUAL / $EDITOR,
-/// falling back to notepad on Windows / vi elsewhere), then restore the
-/// terminal. Blocking by design: the user is editing the config.
+/// Suspend the TUI, open `path` in `editor`, then restore the terminal.
+/// Blocking by design: the user is editing the config.
 fn run_editor<W: Write>(
     path: &std::path::Path,
+    editor: &str,
     terminal: &mut Terminal<CrosstermBackend<W>>,
     headless: bool,
 ) -> anyhow::Result<()> {
     if headless {
         return Ok(()); // test mode: no interactive editor
     }
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| {
-            if cfg!(windows) {
-                "notepad".into()
-            } else {
-                "vi".into()
-            }
-        });
+    let (program, args) = crate::app::parse_editor_command(editor)
+        .ok_or_else(|| anyhow::anyhow!("invalid editor command: {}", editor))?;
 
     let _ = terminal.backend_mut().flush();
     set_mouse_capture(false)?;
@@ -690,10 +683,11 @@ fn run_editor<W: Write>(
         return Err(e.into());
     }
 
-    let status = std::process::Command::new(&editor)
+    let status = std::process::Command::new(&program)
+        .args(&args)
         .arg(path)
         .status()
-        .map_err(|e| anyhow::anyhow!("launch {}: {}", editor, e));
+        .map_err(|e| anyhow::anyhow!("launch {}: {}", program, e));
 
     let raw_on = enable_raw_mode();
     let alt_on = if raw_on.is_ok() {

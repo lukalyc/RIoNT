@@ -25,6 +25,7 @@ impl App {
                 | Mode::Palette
                 | Mode::Prompt
                 | Mode::ConfirmClearPreset
+                | Mode::ConfirmOpenEditor
                 | Mode::PickTarget
                 | Mode::PickPreset
                 | Mode::SettingsView
@@ -47,6 +48,7 @@ impl App {
             Mode::PickTarget => self.handle_pick_target(key),
             Mode::PickPreset => self.handle_pick_preset(key),
             Mode::ConfirmClearPreset => self.handle_confirm_clear_preset(key),
+            Mode::ConfirmOpenEditor => self.handle_confirm_open_editor(key),
             Mode::SettingsView => self.handle_settings_view(key),
             Mode::FieldView => self.handle_field_view(key),
             Mode::PickOption => self.handle_pick_option(key),
@@ -1010,6 +1012,16 @@ impl App {
         UiAction::Client(ClientCommand::Retarget(target))
     }
 
+    pub(super) fn open_set_editor_prompt(&mut self) {
+        self.mode = Mode::Prompt;
+        self.prompt_kind = PromptKind::SetEditor;
+        self.prompt_error = None;
+        match self.config.system.editor.clone() {
+            Some(existing) => self.prompt_input.set_selected(existing),
+            None => self.prompt_input.clear(),
+        }
+    }
+
     fn handle_prompt(&mut self, key: KeyEvent) -> UiAction {
         match key.code {
             KeyCode::Esc => {
@@ -1084,6 +1096,30 @@ impl App {
                         self.prompt_input.clear();
                         self.prompt_error = None;
                     }
+                    PromptKind::SetEditor => {
+                        if input.is_empty() {
+                            self.config.system.editor = None;
+                            self.save_config_sync_err();
+                            self.toast(
+                                ToastKind::Info,
+                                "editor reset to system default ($VISUAL / $EDITOR)",
+                            );
+                            self.mode = Mode::Normal;
+                            self.prompt_input.clear();
+                            self.prompt_error = None;
+                        } else if parse_editor_command(&input).is_none() {
+                            self.prompt_error =
+                                Some("invalid editor command (check quotes)".into());
+                            return UiAction::None;
+                        } else {
+                            self.config.system.editor = Some(input.clone());
+                            self.save_config_sync_err();
+                            self.toast(ToastKind::Success, format!("editor set to {}", input));
+                            self.mode = Mode::Normal;
+                            self.prompt_input.clear();
+                            self.prompt_error = None;
+                        }
+                    }
                 }
             }
             _ => {
@@ -1106,6 +1142,30 @@ impl App {
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 self.clear_preset_slot = None;
+                self.mode = Mode::Normal;
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn handle_confirm_open_editor(&mut self, key: KeyEvent) -> UiAction {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                self.mode = Mode::Normal;
+                if let Some((editor, _)) = self.pending_editor.take() {
+                    return UiAction::OpenEditor {
+                        path: crate::config::Config::path(),
+                        editor,
+                    };
+                }
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                self.pending_editor = None;
+                self.open_set_editor_prompt();
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.pending_editor = None;
                 self.mode = Mode::Normal;
             }
             _ => {}

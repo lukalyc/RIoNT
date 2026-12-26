@@ -95,6 +95,96 @@ pub fn resolve_target(input: &str) -> String {
     }
 }
 
+/// Where the resolved external editor command came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorSource {
+    Config,
+    EnvVisual,
+    EnvEditor,
+}
+
+impl EditorSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            EditorSource::Config => "configured",
+            EditorSource::EnvVisual => "$VISUAL",
+            EditorSource::EnvEditor => "$EDITOR",
+        }
+    }
+}
+
+/// Resolve the external editor command using priority:
+/// `config_editor` -> `$VISUAL` -> `$EDITOR`. Empty/whitespace entries are
+/// skipped; returns `None` when none are set (no hardcoded fallback).
+pub fn resolve_editor_from(
+    config_editor: Option<&str>,
+    visual: Option<&str>,
+    editor: Option<&str>,
+) -> Option<(String, EditorSource)> {
+    for (candidate, source) in [
+        (config_editor, EditorSource::Config),
+        (visual, EditorSource::EnvVisual),
+        (editor, EditorSource::EnvEditor),
+    ] {
+        if let Some(trimmed) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some((trimmed.to_string(), source));
+        }
+    }
+    None
+}
+
+/// Parse an editor command line into `(program, args)`.
+/// Existing file paths (including unquoted Windows paths with spaces) are
+/// returned intact as the program with no extra arguments. Otherwise tokens are
+/// split on whitespace respecting `"..."` and `'...'` quotes without stripping
+/// Windows `\` path separators. Returns `None` if empty, program is empty, or
+/// quotes are unmatched.
+pub fn parse_editor_command(raw: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if std::path::Path::new(trimmed).is_file() {
+        return Some((trimmed.to_string(), vec![]));
+    }
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+    for c in trimmed.chars() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else {
+                current.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+            in_token = true;
+        } else if c.is_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut current));
+                in_token = false;
+            }
+        } else {
+            current.push(c);
+            in_token = true;
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    let mut iter = tokens.into_iter();
+    let program = iter.next()?;
+    if program.is_empty() {
+        return None;
+    }
+    Some((program, iter.collect()))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::app::{App, MatrixSource};
@@ -173,5 +263,77 @@ mod tests {
         assert_eq!(parse_value("yes", None), Ok(NtValue::Str("yes".into())));
         assert_eq!(parse_value("true", None), Ok(NtValue::Boolean(true)));
         assert_eq!(parse_value("false", None), Ok(NtValue::Boolean(false)));
+    }
+
+    #[test]
+    fn resolve_editor_priority_and_blanks() {
+        use super::{resolve_editor_from, EditorSource};
+
+        assert_eq!(EditorSource::Config.label(), "configured");
+        assert_eq!(EditorSource::EnvVisual.label(), "$VISUAL");
+        assert_eq!(EditorSource::EnvEditor.label(), "$EDITOR");
+
+        assert_eq!(
+            resolve_editor_from(Some("  nvim  "), Some("vim"), Some("nano")),
+            Some(("nvim".into(), EditorSource::Config))
+        );
+        assert_eq!(
+            resolve_editor_from(Some("   "), Some(" vim "), Some("nano")),
+            Some(("vim".into(), EditorSource::EnvVisual))
+        );
+        assert_eq!(
+            resolve_editor_from(None, Some(""), Some("  code --wait ")),
+            Some(("code --wait".into(), EditorSource::EnvEditor))
+        );
+        assert_eq!(resolve_editor_from(None, None, None), None);
+        assert_eq!(resolve_editor_from(Some(""), Some("  \t "), Some("")), None);
+    }
+
+    #[test]
+    fn parse_editor_command_cases() {
+        use super::parse_editor_command;
+
+        assert_eq!(parse_editor_command(""), None);
+        assert_eq!(parse_editor_command("   "), None);
+        assert_eq!(parse_editor_command(r#""""#), None);
+        assert_eq!(parse_editor_command("''"), None);
+        assert_eq!(parse_editor_command(r#""" --wait"#), None);
+        assert_eq!(parse_editor_command(r#"code "unclosed"#), None);
+        assert_eq!(parse_editor_command("'unclosed"), None);
+
+        assert_eq!(parse_editor_command("nvim"), Some(("nvim".into(), vec![])));
+        assert_eq!(
+            parse_editor_command("  code --wait "),
+            Some(("code".into(), vec!["--wait".into()]))
+        );
+        assert_eq!(
+            parse_editor_command(r#""C:\Program Files\VS Code\code.exe" --wait"#),
+            Some((
+                r"C:\Program Files\VS Code\code.exe".into(),
+                vec!["--wait".into()]
+            ))
+        );
+        assert_eq!(
+            parse_editor_command(r"'/Applications/My Editor/ed' --flag -n"),
+            Some((
+                "/Applications/My Editor/ed".into(),
+                vec!["--flag".into(), "-n".into()]
+            ))
+        );
+        assert_eq!(
+            parse_editor_command(r"C:\Tools\ed.exe --wait"),
+            Some((r"C:\Tools\ed.exe".into(), vec!["--wait".into()]))
+        );
+
+        let dir = std::env::temp_dir().join(format!("riont-editor-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spaced_dir = dir.join("dir with spaces");
+        std::fs::create_dir_all(&spaced_dir).expect("create spaced dir");
+        let file = spaced_dir.join("my editor.sh");
+        std::fs::write(&file, "#!/bin/sh\n").expect("write dummy editor");
+        let raw = file.to_string_lossy().into_owned();
+        let parsed = parse_editor_command(&raw);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(parsed, Some((raw, vec![])));
     }
 }
