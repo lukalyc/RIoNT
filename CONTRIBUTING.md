@@ -27,12 +27,31 @@ crates/riont-store/  Topic store: values, metadata, interval Hz estimation, pose
                      conservative pose classification + WPILib struct decoding.
 crates/riont-field/  Field geometry: built-in + PathPlanner JSON maps, wall
                      classification, braille-card math.
-src/main.rs          CLI (team/IP resolve), terminal setup, editor suspend/resume
-src/app.rs           App state, key handling, palette/toasts. Pure logic, no rendering.
-src/config.rs        ~/.config/riont/config.json: targets, presets, SSH settings.
-src/ops.rs           Product-side background ops (SSH robot-code restart).
-src/ui/mod.rs        Layout: HUD (with preset bar), tree, inspect dock, watchlist card matrix, overlays.
-src/ui/tree.rs       Collapsible topic tree model (rebuilt per frame).
+src/main.rs          CLI (team/IP resolve), terminal setup, event loop, editor suspend/resume
+src/app/             App state, input routing, palette, presets, search, watchlist (pure logic, no rendering):
+  mod.rs             App state, mode/focus definitions, NT update & housekeeping methods
+  helpers.rs         Stateless value parsing, clipboard, and target resolution helpers
+  input.rs           Keyboard and mouse routing for normal mode, panes, and overlays
+  palette.rs         Command palette action dispatch
+  presets.rs         Numbered workspace preset slots (1-9) and legacy .nt-views.json fallback
+  search.rs          Fuzzy topic search and command palette matching/input
+  text_input.rs      Reusable single-line text input (cursor nav, kill/word-delete, select-all)
+  watchlist.rs       Watchlist management, pin/unpin, overlay grouping, pose-card toggling
+src/config.rs        ~/.config/riont/config.json: targets, presets, field/UI/SSH settings.
+src/field.rs         Product-side facade over the riont-field engine crate.
+src/ops.rs           Product-side background ops (SSH robot-code restart, coalesced config saves).
+src/ui/              Ratatui rendering modules:
+  mod.rs             Root layout, pane splits, overlay dispatch
+  theme.rs           Color palette (default / colorblind / hex overrides) and Span helpers
+  hud.rs             One-line driver-station HUD with top-right [1]-[9] preset bar
+  tree.rs            Collapsible topic tree model
+  tree_view.rs       Topic tree pane rendering
+  inspector.rs       Passive INSPECT dock (metadata, schema leaves, hex view)
+  watchlist.rs       Watchlist card matrix layout and scalar/array card rendering
+  field.rs           Braille field-card canvas, robot glyphs, swerve vectors, enlarged view
+  overlays.rs        Bottom status bar and modal overlays (search, edit, connect, prompts, pickers, Settings, value view, palette)
+  toasts.rs          Bottom-right transient toast notifications
+  sanitize.rs        ANSI escape and control-character sanitization for rendered NT data
 scripts/             release.sh, package.py, install.ps1, install.sh, screenshot.py, fetch_field.py
 test/                E2E contract harness + fake-robot NT4 server
 ```
@@ -40,11 +59,17 @@ test/                E2E contract harness + fake-robot NT4 server
 The WebSocket client identifies itself as `riont` (connect path
 `/nt/riont`).
 
-Threading model: the UI thread only renders and handles keys. All socket
-IO lives in the `riont-nt4` client task and reaches the UI through
-unbounded MPSC channels (`NtUpdate` downstream, `ClientCommand` upstream),
-batched at 50 ms. The render loop ticks at ~120 Hz, but ratatui's diffing
-means only changed cells hit the terminal.
+Threading model: RIONT runs a 2-thread Tokio runtime plus a dedicated OS
+thread reading crossterm key/mouse/resize events into an unbounded channel.
+All socket IO lives in the `riont-nt4` client task and reaches the UI
+through unbounded MPSC channels (`NtUpdate` downstream, batched at 50 ms
+with overflow coalescing above 32 in-flight value batches; `ClientCommand`
+upstream). The event loop is dirty-driven: input and resize events redraw
+immediately, isolated network updates and toasts coalesce on a 16 ms frame
+interval (~60 fps), housekeeping runs every 200 ms (5 Hz) for toast
+pruning, stale-topic reconciliation, and liveness heartbeats, and terminal
+output writes through a 64 KiB `BufWriter`. Ratatui's diffing ensures only
+changed cells hit the terminal.
 
 Per-topic telemetry: continuous interval-based publish rate (Hz; 2 s active
 window, up to 10 s for slow topics down to 0.1 Hz, decaying to 0.0 Hz when
@@ -54,14 +79,20 @@ metric.
 
 ## NT4 protocol notes
 
-The client speaks NT4 over WebSocket (subprotocol
-`networktables.first.wpi.edu`, path `/nt/<client-name>`): JSON control
-messages as text frames, MessagePack value frames
-`[pubuid, timestamp_us, type, value]` as binary frames (validated against
-ntcore 2026.2.2 source and a real ntcore server). Subscribe-all with fast
-periodic, clock sync via `-1` timestamp echo, publish with automatic
-retransmission, auto-reconnect forever with a 1.5 s backoff, 5 s connect
-timeout.
+The client speaks NT4 over WebSocket (path `/nt/<client-name>`,
+`TCP_NODELAY` enabled), negotiating NT 4.1
+(`v4.1.networktables.first.wpi.edu`) with fallback to NT 4.0
+(`networktables.first.wpi.edu`): JSON control messages as text frames,
+MessagePack value frames `[pubuid, timestamp_us, type, value]` as binary
+frames (validated against ntcore 2026.2.2 source and a real ntcore server).
+Subscribe-all with fast periodic, clock sync via `-1` timestamp echo,
+active dead-link detection (WebSocket ping/pong every 500 ms with a 4 s
+inactivity timeout on NT 4.1; 4.5 s RTT echo timeout on NT 4.0), publish
+with automatic retransmission, auto-reconnect forever with a 1.5 s backoff,
+and a 5 s connect timeout. Disconnect causes are logged under
+`RIONT_DEBUG=1` and forwarded via `NtUpdate::LinkDiagnostic` to
+`SettingsView` for on-demand inspection rather than shown on the HUD or as
+disconnect toasts.
 
 ## Testing
 
@@ -87,12 +118,15 @@ first failure with a full-screen dump, and runs in ~15 s. Set
 `RIONT_HARNESS_CONTINUE=1` to collect all failures instead of stopping at
 the first.
 
-Environment setup for tier 2 (Python 3.11):
+Environment setup for tier 2 and screenshot generation (Python 3.11):
 
 ```
 conda create -n nt-tui-test python=3.11
-conda run -n nt-tui-test pip install pyntcore pyte
+conda run -n nt-tui-test pip install pyntcore pyte pillow
 ```
+
+(`test/harness.py` needs `pyntcore` and `pyte`; `scripts/screenshot.py`
+additionally uses `pillow`.)
 
 `test/probe_echo.py` and `test/probe_echo2.py` are standalone
 diagnostics (not part of the harness) that establish the publish
@@ -107,13 +141,22 @@ Rule of thumb: if a change only rewords UI copy or adjusts geometry,
 
 ### Regenerating the README screenshots
 
-`scripts/screenshot.py` boots the real binary against the fake robot with
-a pre-seeded watchlist and renders the captured screens to
-`docs/screenshot-*.png`:
+`scripts/screenshot.py` runs a compiled RIONT binary headless against
+`test/server.py` inside a hermetic temporary workspace with a pre-seeded
+showcase config, discovers monospace/braille fonts across Linux, macOS,
+and Windows, and validates and atomically stages the PNGs before replacing
+them in `--out-dir`:
 
 ```
-conda run -n nt-tui-test python scripts/screenshot.py
+conda run -n nt-tui-test python scripts/screenshot.py --binary target/debug/riont --out-dir docs
 ```
+
+Passing CI `e2e` runs automatically upload a `readme-screenshots-preview`
+artifact (7-day retention) so UI changes can be previewed on PRs. Releases
+also regenerate `docs/screenshot-*.png` automatically: best-effort locally
+in `scripts/release.sh` (when `pyntcore`, `pyte`, and Pillow are
+installed) and authoritatively in `.github/workflows/release.yml`'s
+`screenshots` job on `v*` tags.
 
 ## Reusing the engine
 
@@ -142,16 +185,23 @@ Versions identify releases, not commits:
 - Cut a release with `scripts/release.sh <patch|minor|major> "summary"` —
   it rotates `[Unreleased]` into the new version, bumps `Cargo.toml`, and
   tags `vX.Y.Z`.
-- `git push --follow-tags` makes CI build, package, and verify
-  Windows/Linux/macOS archives (`scripts/package.py`) plus `SHA256SUMS.txt`,
-  and attach them to the GitHub release. If the release workflow doesn't
-  appear within a minute, re-push the tag alone (`git push origin vX.Y.Z`)
-  — a combined branch+tag push can drop the tag event.
+- `git push --follow-tags` makes CI build, package, and verify five
+  platform archives — Windows x86_64 (static CRT), Linux x86_64 + ARM64
+  (`aarch64-linux-gnu`), and macOS Intel + Apple Silicon — via
+  `scripts/package.py`, generate `SHA256SUMS.txt`, and attach them to the
+  GitHub release. Its `screenshots` job then regenerates
+  `docs/screenshot-*.png` from the built Linux release binary and commits
+  them to `master` with `[skip ci]` (opening a `chore/screenshots-vX.Y.Z`
+  PR if pushing to `master` is rejected, and skipping older/backport tags).
+  If the release workflow doesn't appear within a minute, re-push the tag
+  alone (`git push origin vX.Y.Z`) — a combined branch+tag push can drop
+  the tag event.
 
 CI (`.github/workflows/ci.yml`) runs rustfmt + clippy (warnings denied),
 `cargo test --workspace` and archive verification on three OSes, and the
-E2E harness on every push/PR. Run `cargo fmt` and
-`cargo clippy --workspace --all-targets` before pushing.
+E2E harness (plus `readme-screenshots-preview` artifact upload) on every
+push/PR. Run `cargo fmt` and `cargo clippy --workspace --all-targets`
+before pushing.
 
 **Zero-warning rule: RIONT must not be committed if the build has
 warnings.** A `cargo build` that emits warnings (unused variables,

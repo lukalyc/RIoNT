@@ -46,39 +46,40 @@ season-tested reason:
 
 ### Connection
 
-4. **Connection quality detail in the HUD.** Improve what the link-state
-   readout communicates about link health beyond connected/reconnecting
-   — exact metrics to be decided during design. Two candidates, both
-   removed while the HUD was simplified: a **robot-code-alive signal**
-   (must be one heartbeat, not the two-freshness-window heuristic that
-   read STOPPED against a live robot) and an **in-app failure cause**
-   (the client still logs it; the UI no longer surfaces it at all — it
-   must not come back as unsized HUD trivia). Each only returns if it
-   names an action an operator takes at the pit.
+4. **Connection quality detail.** ✅ **Done** (pending release in
+   `[Unreleased]`) — NT 4.1 negotiation (with NT 4.0 fallback), active
+   dead-link detection (WebSocket ping on 4.1, RTT echo timeout on 4.0), and
+   timestamped latest disconnect diagnostics surfaced in `SettingsView`
+   while keeping the HUD minimal.
 
 ### UX / configuration (config-only by policy)
 
-5. **Tree/watchlist split sizing via config.** A `config.json` key for
-   the left-column width. Deliberately no UI for it — it must not
-   clutter the main interface.
-6. **Customizable color themes via config.** Hex values for the UI
-   colors (watchlist, borders, HUD, tree) so users can personalize the
-   look. Config-file only, same policy as the split sizing.
-7. **Colorblind-safe theme.** Far down the line — not urgent.
+5. **Tree/watchlist split sizing via config.** ✅ **Done** (pending release in
+   `[Unreleased]`) — `ui.tree_width_pct` (`20`–`60`, default `35`) and
+   `ui.tree_height_pct` (`30`–`85`, default `70`) in `config.json`,
+   live-reloaded from `$EDITOR`. Deliberately no in-app UI for it.
+6. **Customizable color themes via config.** ✅ **Done** (pending release in
+   `[Unreleased]`) — `ui.colors` semantic `"#RRGGBB"` hex overrides in
+   `config.json`, live-reloaded with a warning toast on invalid keys.
+   Config-file only, same policy as split sizing.
+7. **Colorblind-safe theme.** ✅ **Done** (pending release in `[Unreleased]`)
+   — built-in Okabe-Ito palette selectable via `ui.theme: "colorblind"`.
 
 ### Mouse tolerance
 
-8. **Mouse support.** Click-to-focus, scrolling. Keyboard remains the
-   primary interaction; this exists for users who want it, not for the
-   author.
+8. **Mouse support.** ✅ **Done** (pending release in `[Unreleased]`) —
+   additive click-to-focus, row/card/preset-pill clicks, wheel scrolling, and
+   click-outside modal dismiss, opt-out via `ui.mouse: false`. Keyboard
+   remains the primary interaction.
 
 ### Infrastructure
 
 9. **CI + release binaries.** ✅ **Done** — `.github/workflows/ci.yml`
    (fmt/clippy/tests on Windows/Linux/macOS + the contract harness on
-   Linux) and `.github/workflows/release.yml` (Windows/Linux/macOS
-   binaries attached to the GitHub release on `v*` tag push, via
-   `scripts/release.sh`).
+   Linux) and `.github/workflows/release.yml` (5 platform archives —
+   Windows, Linux x86_64 + ARM64, macOS Intel + Apple Silicon — attached to
+   the GitHub release on `v*` tag push, plus automatic README screenshot
+   regeneration via `release.yml` and `scripts/release.sh`).
 10. **Wide-viewport harness coverage.** ✅ **Done** — the harness runs
     wide (200x50) and short (90x20) scenarios alongside 120x36.
 
