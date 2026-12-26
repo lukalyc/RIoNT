@@ -342,13 +342,10 @@ def _snapshot_lines(screen, lock=None):
     return list(screen.display)
 
 
-def find_box_bounds(screen, title_substr, pad_x=2, pad_y=1, lock=None, lines=None):
+def _locate_box_bounds(lines, title_substr, pad_x=2, pad_y=1):
     """Locate the enclosing plain box-drawing rectangle containing `title_substr`
-    on its top border, and return clamped inclusive-exclusive cell bounds
-    `(x0, y0, x1, y1)`. Falls back to full screen with a warning if not found.
+    on its top border, returning clamped `(x0, y0, x1, y1)` or `None`.
     """
-    if lines is None:
-        lines = _snapshot_lines(screen, lock)
     stop_left = frozenset(("┐", "│", "┘", "└"))
     stop_right = frozenset(("┌", "│", "┘", "└"))
 
@@ -403,12 +400,34 @@ def find_box_bounds(screen, title_substr, pad_x=2, pad_y=1, lock=None, lines=Non
                         return (cx0, cy0, cx1, cy1)
                     break
 
+    return None
+
+
+def find_box_bounds(screen, title_substr, pad_x=2, pad_y=1, lock=None, lines=None):
+    """Locate the enclosing plain box-drawing rectangle containing `title_substr`
+    on its top border, and return clamped inclusive-exclusive cell bounds
+    `(x0, y0, x1, y1)`. Falls back to full screen with a warning if not found.
+    """
+    if lines is None:
+        lines = _snapshot_lines(screen, lock)
+    bounds = _locate_box_bounds(lines, title_substr, pad_x=pad_x, pad_y=pad_y)
+    if bounds is not None:
+        return bounds
     print(
         f"warning: box bounds not found for {title_substr!r}; using full screen",
         file=sys.stderr,
         flush=True,
     )
     return (0, 0, COLS, ROWS)
+
+
+def box_text(lines, title_substr):
+    """Return joined interior text of the box titled `title_substr`, or ''."""
+    bounds = _locate_box_bounds(lines, title_substr, pad_x=0, pad_y=0)
+    if bounds is None:
+        return ""
+    x0, y0, x1, y1 = bounds
+    return "\n".join(line[x0 + 1 : x1 - 1] for line in lines[y0 + 1 : y1 - 1])
 
 
 def render_png(screen, path, crop_cells=None, fonts=None, lock=None, cells=None):
@@ -583,11 +602,22 @@ def inspect_pane_text(lines):
     """Slice left INSPECT dock interior rows and return joined text."""
     header_idx = None
     right_col = None
+    stop_right = frozenset(("┌", "│", "┘", "└"))
     for idx, ln in enumerate(lines):
         if not ln.startswith("┌"):
             continue
-        end_col = ln.find("┐", 1)
-        pos = ln.find(" INSPECT ", 0, end_col if end_col > 1 else None)
+        end_col = -1
+        scan_limit = len(ln)
+        for col in range(1, len(ln)):
+            ch = ln[col]
+            if ch == "┐":
+                end_col = col
+                scan_limit = col
+                break
+            if ch in stop_right:
+                scan_limit = col
+                break
+        pos = ln.find(" INSPECT ", 0, scan_limit)
         if pos != -1:
             header_idx = idx
             if end_col > 1:
@@ -597,12 +627,14 @@ def inspect_pane_text(lines):
         return ""
     start = header_idx + 1
     if right_col is None:
+        default_right = max(20, (COLS * 35) // 100)
+        max_right = default_right + 4
         if start < len(lines):
             col = lines[start].find("│", 1)
-            if col > 1:
+            if 1 < col <= max_right:
                 right_col = col
         if right_col is None:
-            right_col = max(20, (COLS * 35) // 100)
+            right_col = default_right
     out = []
     for ln in lines[start:]:
         if ln.startswith("└"):
@@ -868,29 +900,45 @@ def run_capture(binary, out_dir):
                     timeout=5.0,
                 )
                 send("Battery")
+
+                def search_query_matched():
+                    rows = box_text(get_lines(), "search —").splitlines()
+                    return (
+                        bool(rows)
+                        and rows[0].rstrip() == "/Battery"
+                        and any(
+                            "SmartDashboard/Battery Voltage" in row
+                            for row in rows[1:]
+                        )
+                    )
+
                 require(
-                    lambda: (
-                        "/Battery" in get_text()
-                        and "no matches" not in get_text()
-                    ),
-                    "search query '/Battery' matched",
+                    search_query_matched,
+                    "search query '/Battery' matched SmartDashboard/Battery Voltage",
                     timeout=5.0,
                 )
                 send("RET")
-                require(
-                    lambda: (
-                        "search —" not in get_text()
+
+                def tree_jumped_to_battery():
+                    lines = get_lines()
+                    return (
+                        "search —" not in "\n".join(lines)
                         and any(
                             "> " in ln and "Battery Voltage" in ln
-                            for ln in tree_pane_lines(get_lines())
+                            for ln in tree_pane_lines(lines)
                         )
-                    ),
+                    )
+
+                require(
+                    tree_jumped_to_battery,
                     "tree cursor jumped to expanded SmartDashboard/Battery Voltage",
                     timeout=5.0,
                 )
-                require(
-                    lambda: all(
-                        label in inspect_pane_text(get_lines())
+
+                def inspect_has_battery():
+                    inspect_text = inspect_pane_text(get_lines())
+                    return all(
+                        label in inspect_text
                         for label in (
                             "SmartDashboard/Battery Voltage",
                             "Path:",
@@ -898,7 +946,10 @@ def run_capture(binary, out_dir):
                             "Rate:",
                             "Value:",
                         )
-                    ),
+                    )
+
+                require(
+                    inspect_has_battery,
                     "INSPECT dock populated with SmartDashboard/Battery Voltage metadata",
                     timeout=5.0,
                 )
@@ -979,15 +1030,19 @@ def run_capture(binary, out_dir):
                     timeout=5.0,
                 )
                 send("set")
+
+                def palette_filtered_to_set():
+                    text = get_text()
+                    return (
+                        "> set" in text
+                        and "Settings: Open Configuration" in text
+                    )
+
                 require(
-                    lambda: (
-                        "> set" in get_text()
-                        and "Settings: Open Configuration" in get_text()
-                    ),
+                    palette_filtered_to_set,
                     "command palette filtered to '> set' / Settings: Open Configuration",
                     timeout=5.0,
                 )
-                time.sleep(0.15)
                 palette_lines, palette_cells = get_snapshot()
                 palette_bounds = find_box_bounds(
                     screen, " commands ", pad_x=0, pad_y=0, lines=palette_lines
