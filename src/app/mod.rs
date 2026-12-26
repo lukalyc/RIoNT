@@ -471,7 +471,7 @@ impl App {
 
     pub fn save_config_async(&mut self) {
         if let Some(saver) = &self.config_saver {
-            saver.enqueue(self.config.clone());
+            saver.enqueue(self.config.clone(), ToastKind::Warn);
         } else if let Err(e) = self.config.save() {
             self.toast(ToastKind::Warn, format!("save config: {}", e));
         }
@@ -479,7 +479,7 @@ impl App {
 
     pub fn save_config_sync_warn(&mut self) {
         if let Some(saver) = &self.config_saver {
-            saver.save_and_flush(self.config.clone());
+            saver.save_and_flush(self.config.clone(), ToastKind::Warn);
         } else if let Err(e) = self.config.save() {
             self.toast(ToastKind::Warn, format!("save config: {}", e));
         }
@@ -487,7 +487,7 @@ impl App {
 
     pub fn save_config_sync_err(&mut self) {
         if let Some(saver) = &self.config_saver {
-            saver.save_and_flush(self.config.clone());
+            saver.save_and_flush(self.config.clone(), ToastKind::Error);
         } else if let Err(e) = self.config.save() {
             self.toast(ToastKind::Error, format!("save config: {}", e));
         }
@@ -540,6 +540,12 @@ impl App {
         }
     }
 
+    pub fn clear_fms_if_removed(&mut self, name: &str) {
+        if name == "FMSInfo/IsRedAlliance" {
+            self.fms_red = None;
+        }
+    }
+
     pub fn set_link_diagnostic(&mut self, category: String, detail: String) {
         self.last_link_diagnostic = Some((category, detail));
     }
@@ -580,6 +586,7 @@ impl App {
             .cloned()
             .collect();
         for name in stale {
+            self.clear_fms_if_removed(&name);
             self.store.remove_topic(&name);
         }
         if self.store.topics.len() != before {

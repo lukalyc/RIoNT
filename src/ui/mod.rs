@@ -33,8 +33,7 @@ mod watchlist;
 pub(crate) use field::{draw_robot_style, robot_style_for};
 #[cfg(test)]
 pub(crate) use watchlist::array_needs_two_lines;
-#[allow(unused_imports)]
-pub use watchlist::{watch_columns, WatchColumn};
+pub use watchlist::watch_columns;
 
 use field::draw_field_view;
 use hud::draw_hud;

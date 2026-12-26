@@ -20,18 +20,23 @@ it by `scripts/release.sh` when the batch is ready to ship.
   robot program, topics left over from the previous session are cleared once
   the new session finishes announcing — and disconnecting mid-window cancels
   the cleanup so live views are never wiped unexpectedly.
+- **Manual terminal repaint (`Ctrl+L`).** Press `Ctrl+L` in normal mode to
+  force a full terminal clear and redraw if output is ever corrupted, replacing
+  the old unconditional 500 ms reset.
 
 ### Changed
 
 - **Lower CPU usage and snappier rendering.** The event loop is now
   dirty-driven with buffered terminal writes, static field-map geometry is
   cached instead of redrawn from scratch every frame, topic tree/watchlist
-  layouts and struct schemas are cached, and very large arrays or strings
+  layouts and struct schemas are cached, and very large strings/JSON,
+  double[]/int[] summaries (capped at 8 elements), and watchlist array cards
   format only the visible prefix.
-- **Atomic, coalesced `config.json` saves.** Configuration writes now replace
-  the file via a temporary file rename so crashes or power loss cannot leave a
-  truncated config behind; routine pin/toggle saves coalesce on a background
-  thread and flush before suspending to `$EDITOR` or exiting.
+- **Atomic, coalesced `config.json` saves.** Configuration writes now flush a
+  temporary file (`sync_all`) and atomically rename it into place (with a
+  non-atomic fallback if the destination is transiently locked on Windows);
+  routine pin/toggle saves coalesce on a background thread and flush before
+  suspending to `$EDITOR` or exiting.
 - **Scroll-into-view topic tree.** Navigating the topic tree now shifts the
   viewport only when the cursor reaches the top or bottom edge instead of
   recentering on every step.

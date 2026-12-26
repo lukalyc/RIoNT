@@ -234,6 +234,7 @@ fn apply_nt_update(app: &mut App, update: NtUpdate, in_flight_values: &AtomicUsi
         }
         NtUpdate::TopicRemoved(name) => {
             app.store.remove_topic(&name);
+            app.clear_fms_if_removed(&name);
         }
         NtUpdate::PublishVerified {
             topic,
@@ -246,6 +247,18 @@ fn apply_nt_update(app: &mut App, update: NtUpdate, in_flight_values: &AtomicUsi
         // and never reaches the HUD.
         NtUpdate::ClockOffset(_) => {}
     }
+}
+
+const FRAME_COALESCE: Duration = Duration::from_millis(16);
+// Mirrors `ui::hud::DOT_STEP_MS` (private to `ui::hud`) so the offline
+// heartbeat wakes up once per dot-animation step without 400-on-200 aliasing.
+const DISCONNECTED_DOT_STEP_MS: u128 = 400;
+
+fn disconnected_dot_bucket() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() / DISCONNECTED_DOT_STEP_MS)
+        .unwrap_or(0)
 }
 
 async fn async_main(
@@ -391,6 +404,7 @@ async fn async_main(
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
     let mut force_immediate = true;
+    let mut last_dot_bucket: Option<u128> = None;
 
     let result = 'main: loop {
         tokio::select! {
@@ -444,6 +458,10 @@ async fn async_main(
                                                 );
                                             }
                                             Some(e) => {
+                                                // Mark corrupt so the next routine save/connect
+                                                // backs up the broken-but-fixable config.json to
+                                                // config.json.bak before overwriting it.
+                                                app.config.was_corrupt = true;
                                                 app.toast(
                                                     app::ToastKind::Error,
                                                     format!(
@@ -495,8 +513,11 @@ async fn async_main(
                 if app.maybe_reconcile_stale_topics(Instant::now()) {
                     dirty = true;
                 }
-                if !app.connected && last_draw.elapsed() >= Duration::from_millis(400) {
-                    dirty = true;
+                if !app.connected {
+                    let bucket = disconnected_dot_bucket();
+                    if last_dot_bucket != Some(bucket) {
+                        dirty = true;
+                    }
                 }
                 if (app.connected || !app.toasts.is_empty())
                     && last_draw.elapsed() >= Duration::from_millis(250)
@@ -504,16 +525,24 @@ async fn async_main(
                     dirty = true;
                 }
             }
+            // coalesce isolated updates/toasts to ~60 fps instead of waiting for housekeeping
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                last_draw + FRAME_COALESCE,
+            )), if dirty && !force_immediate => {}
         }
 
-        if dirty && (force_immediate || last_draw.elapsed() >= Duration::from_millis(16)) {
+        if dirty && (force_immediate || last_draw.elapsed() >= FRAME_COALESCE) {
             trace!("draw mode={:?} topics={}", app.mode, app.store.topics.len());
+            let draw_dot_bucket = (!app.connected).then(disconnected_dot_bucket);
             terminal.draw(|f| {
                 ui::draw(f, &mut app);
             })?;
             dirty = false;
             force_immediate = false;
             last_draw = Instant::now();
+            if let Some(bucket) = draw_dot_bucket {
+                last_dot_bucket = Some(bucket);
+            }
         }
     };
 

@@ -260,6 +260,8 @@ fn hex(b: &[u8]) -> String {
 /// A publish whose value frame may need retransmission (the server drops
 /// the first value frame for a freshly-published topic).
 struct Pending {
+    /// Normalized wire topic name (leading `/`).
+    topic: String,
     /// The `publish` control frame (declare), re-sent with every value
     /// retransmission: right after a retarget/reconnect, the declare can
     /// itself be lost — and a value from an undeclared publisher is
@@ -347,10 +349,14 @@ pub async fn run_client_with_budget(
             tokio::select! {
                 _ = &mut backoff => break,
                 maybe_cmd = commands.recv() => match maybe_cmd {
-                    Some(ClientCommand::Reconnect) => break,
+                    Some(ClientCommand::Reconnect) => {
+                        session_gen.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
                     Some(ClientCommand::Retarget(t)) => {
                         queued_publishes.clear();
                         *retarget_to.lock().unwrap() = Some(t);
+                        session_gen.fetch_add(1, Ordering::SeqCst);
                         break;
                     }
                     Some(pub_cmd @ ClientCommand::Publish { .. }) => {
@@ -438,6 +444,7 @@ fn negotiate_is_v41(resp_proto: Option<&HeaderValue>) -> bool {
         .is_some_and(|s| s.trim() == NT_SUBPROTOCOL_V41)
 }
 
+// Session owns the full NT4 state machine and borrows loop-scoped handles directly.
 #[allow(clippy::too_many_arguments)]
 async fn session(
     target: &str,
@@ -478,10 +485,14 @@ async fn session(
                 return Err("connect timeout".into());
             }
             Some(cmd) = commands.recv() => match cmd {
-                ClientCommand::Reconnect => return Err("reconnect requested".into()),
+                ClientCommand::Reconnect => {
+                    session_gen.fetch_add(1, Ordering::SeqCst);
+                    return Err("reconnect requested".into());
+                }
                 ClientCommand::Retarget(t) => {
                     queued_publishes.clear();
                     *retarget_to.lock().unwrap() = Some(t);
+                    session_gen.fetch_add(1, Ordering::SeqCst);
                     return Err("retarget".into());
                 }
                 pub_cmd @ ClientCommand::Publish { .. } => {
@@ -544,6 +555,7 @@ async fn session(
         .ok();
 
     let mut topic_by_id: HashMap<u64, String> = HashMap::new();
+    let mut topic_sig: HashMap<String, (String, Option<String>)> = HashMap::new();
     let mut published_topics: HashMap<String, (u64, &'static str)> = HashMap::new();
     let mut buf_values: Vec<(String, NtValue, u64)> = Vec::with_capacity(128);
     let mut overflow_latest: HashMap<String, (NtValue, u64)> = HashMap::new();
@@ -562,12 +574,11 @@ async fn session(
     let mut best_rtt_us: f64 = f64::INFINITY;
     let mut best_rtt_reset = Instant::now();
     let mut last_server_activity = Instant::now();
-    let mut last_ping_sent: Option<Instant> = None;
     let mut pending: Vec<Pending> = Vec::new();
 
     // Flush publishes buffered during connect/backoff, retaining unsent items on failure.
     let mut to_flush = std::mem::take(queued_publishes).into_iter();
-    let mut failed_cmd: Option<ClientCommand> = None;
+    let mut failed_cmd: Option<(ClientCommand, String)> = None;
     for cmd in to_flush.by_ref() {
         if let ClientCommand::Publish { topic, value } = cmd {
             if let Err(e) = send_publish(
@@ -588,16 +599,18 @@ async fn session(
             .await
             {
                 debug_msg!(debug_log, "queued publish failed: {}", e);
-                failed_cmd = Some(ClientCommand::Publish { topic, value });
+                failed_cmd = Some((ClientCommand::Publish { topic, value }, e));
                 break;
             }
         }
     }
-    if let Some(cmd) = failed_cmd {
+    if let Some((cmd, err)) = failed_cmd {
         queue_publish(queued_publishes, cmd);
         for rest in to_flush {
             queue_publish(queued_publishes, rest);
         }
+        debug_log.flush();
+        return Ok(err);
     }
 
     let reason = loop {
@@ -609,12 +622,18 @@ async fn session(
                     None => break "ws closed".into(),
                 };
                 last_server_activity = Instant::now();
-                // Any incoming server frame (including Pong) proves liveness and
-                // clears the unanswered ping anchor.
-                last_ping_sent = None;
+                // Any incoming server frame (including Pong) proves liveness.
                 match wsmsg {
                     WsMessage::Text(t) => {
-                        if let Err(e) = handle_text(&t, &mut topic_by_id, updates, debug_log) {
+                        if let Err(e) = handle_text(
+                            &t,
+                            &mut topic_by_id,
+                            &mut topic_sig,
+                            &mut overflow_latest,
+                            &mut buf_values,
+                            updates,
+                            debug_log,
+                        ) {
                             debug_msg!(debug_log, "text handle error: {}", e);
                         }
                         debug_log.flush();
@@ -646,19 +665,11 @@ async fn session(
                 }
             }
             _ = ws_ping.tick(), if is_v41 => {
-                if let Some(sent_at) = last_ping_sent {
-                    if last_server_activity < sent_at && sent_at.elapsed() >= Duration::from_secs(4) {
-                        break "aliveness timeout (4.1 ping)".into();
-                    }
-                }
                 if last_server_activity.elapsed() >= Duration::from_secs(4) {
                     break "aliveness timeout (4.1 ping)".into();
                 }
                 if sink.send(WsMessage::Ping(Vec::new())).await.is_err() {
                     break "write ping".into();
-                }
-                if last_ping_sent.is_none() {
-                    last_ping_sent = Some(Instant::now());
                 }
             }
             _ = rtt.tick() => {
@@ -726,10 +737,14 @@ async fn session(
             }
             Some(cmd) = commands.recv() => {
                 match cmd {
-                    ClientCommand::Reconnect => break "reconnect requested".into(),
+                    ClientCommand::Reconnect => {
+                        session_gen.fetch_add(1, Ordering::SeqCst);
+                        break "reconnect requested".into();
+                    }
                     ClientCommand::Retarget(t) => {
                         queued_publishes.clear();
                         *retarget_to.lock().unwrap() = Some(t);
+                        session_gen.fetch_add(1, Ordering::SeqCst);
                         break "retarget".into();
                     }
                     ClientCommand::Publish { topic, value } => {
@@ -769,6 +784,7 @@ async fn session(
     }
 }
 
+// Borrows session-local publisher/clock state directly to avoid a one-off wrapper struct.
 #[allow(clippy::too_many_arguments)]
 async fn send_publish<S>(
     sink: &mut S,
@@ -844,7 +860,9 @@ where
         sink.send(WsMessage::Binary(bin))
             .await
             .map_err(|_| "write publish".to_string())?;
+        pending.retain(|p| p.topic != wire_topic);
         pending.push(Pending {
+            topic: wire_topic,
             declare,
             value: value.clone(),
             pubuid,
@@ -866,7 +884,7 @@ where
             .map_err(|_| "write publish".to_string())?;
         // Keep any in-flight retransmission entry current so a rapid second edit
         // is never reverted by a stale retransmit.
-        if let Some(p) = pending.iter_mut().find(|p| p.pubuid == pubuid) {
+        if let Some(p) = pending.iter_mut().find(|p| p.topic == wire_topic) {
             p.value = value.clone();
             p.last_sent = Instant::now();
         }
@@ -1033,6 +1051,9 @@ fn value_frame_for(val: &Mv, topic_id: Option<u64>) -> Option<NtValue> {
 fn handle_text(
     t: &str,
     topic_by_id: &mut HashMap<u64, String>,
+    topic_sig: &mut HashMap<String, (String, Option<String>)>,
+    overflow_latest: &mut HashMap<String, (NtValue, u64)>,
+    buf_values: &mut Vec<(String, NtValue, u64)>,
     updates: &UnboundedSender<NtUpdate>,
     debug_log: &mut DebugLog,
 ) -> Result<(), String> {
@@ -1053,6 +1074,10 @@ fn handle_text(
                 let id = params.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                 let type_str = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 let props = params.get("properties");
+                let struct_schema = props
+                    .and_then(|p| p.get("structSchema"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
                 debug_msg!(
                     debug_log,
                     "announce id={} name={} type={}",
@@ -1060,6 +1085,15 @@ fn handle_text(
                     name,
                     type_str
                 );
+                let sig_changed = topic_sig
+                    .insert(name.clone(), (type_str.to_string(), struct_schema.clone()))
+                    .is_some_and(|(prev_type, prev_schema)| {
+                        prev_type != type_str || prev_schema != struct_schema
+                    });
+                if sig_changed {
+                    overflow_latest.remove(&name);
+                    buf_values.retain(|(n, _, _)| n != &name);
+                }
                 topic_by_id.insert(id, name.clone());
                 updates
                     .send(NtUpdate::TopicMeta {
@@ -1077,20 +1111,27 @@ fn handle_text(
                         } else {
                             Some(type_str.to_string())
                         },
-                        struct_schema: props
-                            .and_then(|p| p.get("structSchema"))
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
+                        struct_schema,
                     })
                     .ok();
             }
             "unannounce" => {
                 let raw = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let name = raw.strip_prefix('/').unwrap_or(raw).to_string();
-                let id = params.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                debug_msg!(debug_log, "unannounce id={} name={}", id, name);
-                topic_by_id.remove(&id);
-                updates.send(NtUpdate::TopicRemoved(name)).ok();
+                let id = params.get("id").and_then(|v| v.as_u64());
+                debug_msg!(debug_log, "unannounce id={:?} name={}", id, name);
+                let removed_name = id.and_then(|id| topic_by_id.remove(&id));
+                let purge_name = if name.is_empty() {
+                    removed_name.unwrap_or_default()
+                } else {
+                    name
+                };
+                if !purge_name.is_empty() {
+                    overflow_latest.remove(&purge_name);
+                    buf_values.retain(|(n, _, _)| n != &purge_name);
+                    topic_sig.remove(&purge_name);
+                }
+                updates.send(NtUpdate::TopicRemoved(purge_name)).ok();
             }
             "properties" => {
                 let raw = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -1128,6 +1169,7 @@ fn handle_text(
 // Zero-DOM streaming MessagePack value frames: [id, timestamp_us, type, value]
 // ---------------------------------------------------------------------------
 
+// Streaming hot-path decoder borrows session clock/buffer state directly without allocation.
 #[allow(clippy::too_many_arguments)]
 fn handle_mp_frame(
     data: &mut &[u8],
@@ -1169,13 +1211,18 @@ fn handle_mp_frame(
     let dt = dt_raw.max(0) as u64;
 
     if id == -1 {
-        let client_sent = read_f64_any(data).unwrap_or(0.0);
+        let client_sent = match read_f64_num(data) {
+            NumVal::Val(f) => f,
+            NumVal::Skipped => return true,
+            NumVal::Eof => return false,
+        };
         if client_sent > 0.0 {
             let now = local_us() as f64;
             let rtt_us = now - client_sent;
             if rtt_us >= 0.0 {
-                // Relax best RTT periodically so slow clock drift is tracked.
-                if best_rtt_reset.elapsed() >= Duration::from_secs(60) {
+                // Relax best RTT periodically so slow clock drift is tracked,
+                // unless the sample itself looks like a Wi-Fi stall (>= 250 ms).
+                if best_rtt_reset.elapsed() >= Duration::from_secs(60) && rtt_us < 250_000.0 {
                     *best_rtt_us = f64::INFINITY;
                     *best_rtt_reset = Instant::now();
                 }
@@ -1236,45 +1283,83 @@ fn peek_marker(data: &[u8]) -> Option<Marker> {
     data.first().copied().map(Marker::from_u8)
 }
 
-fn read_i64_any(data: &mut &[u8]) -> Option<i64> {
-    match peek_marker(data)? {
-        Marker::U64 => decode::read_u64(data)
-            .ok()
-            .and_then(|u| i64::try_from(u).ok()),
-        Marker::FixPos(_)
-        | Marker::U8
-        | Marker::U16
-        | Marker::U32
-        | Marker::FixNeg(_)
-        | Marker::I8
-        | Marker::I16
-        | Marker::I32
-        | Marker::I64 => decode::read_int(data).ok(),
-        _ => {
-            let _ = rmpv::decode::read_value(data).ok()?;
-            None
-        }
+enum NumVal<T> {
+    Val(T),
+    Skipped,
+    Eof,
+}
+
+fn read_i64_num(data: &mut &[u8]) -> NumVal<i64> {
+    match peek_marker(data) {
+        Some(Marker::U64) => match decode::read_u64(data) {
+            Ok(u) => match i64::try_from(u) {
+                Ok(i) => NumVal::Val(i),
+                Err(_) => NumVal::Skipped,
+            },
+            Err(_) => NumVal::Eof,
+        },
+        Some(
+            Marker::FixPos(_)
+            | Marker::U8
+            | Marker::U16
+            | Marker::U32
+            | Marker::FixNeg(_)
+            | Marker::I8
+            | Marker::I16
+            | Marker::I32
+            | Marker::I64,
+        ) => match decode::read_int(data) {
+            Ok(i) => NumVal::Val(i),
+            Err(_) => NumVal::Eof,
+        },
+        Some(_) => match rmpv::decode::read_value(data) {
+            Ok(_) => NumVal::Skipped,
+            Err(_) => NumVal::Eof,
+        },
+        None => NumVal::Eof,
     }
 }
 
-fn read_f64_any(data: &mut &[u8]) -> Option<f64> {
-    match peek_marker(data)? {
-        Marker::F64 => decode::read_f64(data).ok(),
-        Marker::F32 => decode::read_f32(data).ok().map(|f| f as f64),
-        Marker::U64 => decode::read_u64(data).ok().map(|u| u as f64),
-        Marker::FixPos(_)
-        | Marker::U8
-        | Marker::U16
-        | Marker::U32
-        | Marker::FixNeg(_)
-        | Marker::I8
-        | Marker::I16
-        | Marker::I32
-        | Marker::I64 => decode::read_int::<i64, _>(data).ok().map(|i| i as f64),
-        _ => {
-            let _ = rmpv::decode::read_value(data).ok()?;
-            None
-        }
+fn read_i64_any(data: &mut &[u8]) -> Option<i64> {
+    match read_i64_num(data) {
+        NumVal::Val(i) => Some(i),
+        NumVal::Skipped | NumVal::Eof => None,
+    }
+}
+
+fn read_f64_num(data: &mut &[u8]) -> NumVal<f64> {
+    match peek_marker(data) {
+        Some(Marker::F64) => match decode::read_f64(data) {
+            Ok(f) => NumVal::Val(f),
+            Err(_) => NumVal::Eof,
+        },
+        Some(Marker::F32) => match decode::read_f32(data) {
+            Ok(f) => NumVal::Val(f as f64),
+            Err(_) => NumVal::Eof,
+        },
+        Some(Marker::U64) => match decode::read_u64(data) {
+            Ok(u) => NumVal::Val(u as f64),
+            Err(_) => NumVal::Eof,
+        },
+        Some(
+            Marker::FixPos(_)
+            | Marker::U8
+            | Marker::U16
+            | Marker::U32
+            | Marker::FixNeg(_)
+            | Marker::I8
+            | Marker::I16
+            | Marker::I32
+            | Marker::I64,
+        ) => match decode::read_int::<i64, _>(data) {
+            Ok(i) => NumVal::Val(i as f64),
+            Err(_) => NumVal::Eof,
+        },
+        Some(_) => match rmpv::decode::read_value(data) {
+            Ok(_) => NumVal::Skipped,
+            Err(_) => NumVal::Eof,
+        },
+        None => NumVal::Eof,
     }
 }
 
@@ -1308,51 +1393,15 @@ fn read_nt_value(dt: u64, data: &mut &[u8]) -> DecodeVal {
             Some(_) => skip_value(data),
             None => DecodeVal::Eof,
         },
-        DT_DOUBLE | DT_FLOAT => match peek_marker(data) {
-            Some(
-                Marker::F64
-                | Marker::F32
-                | Marker::FixPos(_)
-                | Marker::U8
-                | Marker::U16
-                | Marker::U32
-                | Marker::U64
-                | Marker::FixNeg(_)
-                | Marker::I8
-                | Marker::I16
-                | Marker::I32
-                | Marker::I64,
-            ) => match read_f64_any(data) {
-                Some(f) => DecodeVal::Value(NtValue::Double(f)),
-                None => DecodeVal::Eof,
-            },
-            Some(_) => skip_value(data),
-            None => DecodeVal::Eof,
+        DT_DOUBLE | DT_FLOAT => match read_f64_num(data) {
+            NumVal::Val(f) => DecodeVal::Value(NtValue::Double(f)),
+            NumVal::Skipped => DecodeVal::Skipped,
+            NumVal::Eof => DecodeVal::Eof,
         },
-        DT_INT => match peek_marker(data) {
-            Some(Marker::U64) => match decode::read_u64(data) {
-                Ok(u) => match i64::try_from(u) {
-                    Ok(i) => DecodeVal::Value(NtValue::Int(i)),
-                    Err(_) => DecodeVal::Skipped,
-                },
-                Err(_) => DecodeVal::Eof,
-            },
-            Some(
-                Marker::FixPos(_)
-                | Marker::U8
-                | Marker::U16
-                | Marker::U32
-                | Marker::FixNeg(_)
-                | Marker::I8
-                | Marker::I16
-                | Marker::I32
-                | Marker::I64,
-            ) => match decode::read_int(data) {
-                Ok(i) => DecodeVal::Value(NtValue::Int(i)),
-                Err(_) => DecodeVal::Eof,
-            },
-            Some(_) => skip_value(data),
-            None => DecodeVal::Eof,
+        DT_INT => match read_i64_num(data) {
+            NumVal::Val(i) => DecodeVal::Value(NtValue::Int(i)),
+            NumVal::Skipped => DecodeVal::Skipped,
+            NumVal::Eof => DecodeVal::Eof,
         },
         DT_STRING => match peek_marker(data) {
             Some(Marker::FixStr(_) | Marker::Str8 | Marker::Str16 | Marker::Str32) => {
@@ -1386,83 +1435,101 @@ fn read_nt_value(dt: u64, data: &mut &[u8]) -> DecodeVal {
             Some(_) => skip_value(data),
             None => DecodeVal::Eof,
         },
-        DT_BOOLEAN_ARRAY => {
-            let Ok(n) = decode::read_array_len(data) else {
-                return DecodeVal::Eof;
-            };
-            let n = n as usize;
-            let mut out = Vec::with_capacity(n.min(4096));
-            for _ in 0..n {
-                match peek_marker(data) {
-                    Some(Marker::True | Marker::False) => match decode::read_bool(data) {
-                        Ok(b) => out.push(b),
-                        Err(_) => return DecodeVal::Eof,
-                    },
-                    Some(_) => {
-                        if rmpv::decode::read_value(data).is_err() {
-                            return DecodeVal::Eof;
-                        }
-                    }
-                    None => return DecodeVal::Eof,
-                }
-            }
-            DecodeVal::Value(NtValue::BooleanArray(out))
-        }
-        DT_DOUBLE_ARRAY | DT_FLOAT_ARRAY => {
-            let Ok(n) = decode::read_array_len(data) else {
-                return DecodeVal::Eof;
-            };
-            let n = n as usize;
-            let mut out = Vec::with_capacity(n.min(4096));
-            for _ in 0..n {
-                let Some(f) = read_f64_any(data) else {
+        DT_BOOLEAN_ARRAY => match peek_marker(data) {
+            Some(Marker::FixArray(_) | Marker::Array16 | Marker::Array32) => {
+                let Ok(n) = decode::read_array_len(data) else {
                     return DecodeVal::Eof;
                 };
-                out.push(f);
+                let n = n as usize;
+                let mut out = Vec::with_capacity(n.min(4096));
+                for _ in 0..n {
+                    match peek_marker(data) {
+                        Some(Marker::True | Marker::False) => match decode::read_bool(data) {
+                            Ok(b) => out.push(b),
+                            Err(_) => return DecodeVal::Eof,
+                        },
+                        Some(_) => {
+                            if rmpv::decode::read_value(data).is_err() {
+                                return DecodeVal::Eof;
+                            }
+                        }
+                        None => return DecodeVal::Eof,
+                    }
+                }
+                DecodeVal::Value(NtValue::BooleanArray(out))
             }
-            DecodeVal::Value(NtValue::DoubleArray(out))
-        }
-        DT_INT_ARRAY => {
-            let Ok(n) = decode::read_array_len(data) else {
-                return DecodeVal::Eof;
-            };
-            let n = n as usize;
-            let mut out = Vec::with_capacity(n.min(4096));
-            for _ in 0..n {
-                let Some(i) = read_i64_any(data) else {
+            Some(_) => skip_value(data),
+            None => DecodeVal::Eof,
+        },
+        DT_DOUBLE_ARRAY | DT_FLOAT_ARRAY => match peek_marker(data) {
+            Some(Marker::FixArray(_) | Marker::Array16 | Marker::Array32) => {
+                let Ok(n) = decode::read_array_len(data) else {
                     return DecodeVal::Eof;
                 };
-                out.push(i);
-            }
-            DecodeVal::Value(NtValue::IntArray(out))
-        }
-        DT_STRING_ARRAY => {
-            let Ok(n) = decode::read_array_len(data) else {
-                return DecodeVal::Eof;
-            };
-            let n = n as usize;
-            let mut out = Vec::with_capacity(n.min(1024));
-            for _ in 0..n {
-                match peek_marker(data) {
-                    Some(Marker::FixStr(_) | Marker::Str8 | Marker::Str16 | Marker::Str32) => {
-                        let Some(bytes) = read_str_bytes(data) else {
-                            return DecodeVal::Eof;
-                        };
-                        let s = String::from_utf8(bytes).unwrap_or_else(|e| {
-                            String::from_utf8_lossy(&e.into_bytes()).into_owned()
-                        });
-                        out.push(s);
+                let n = n as usize;
+                let mut out = Vec::with_capacity(n.min(4096));
+                for _ in 0..n {
+                    match read_f64_num(data) {
+                        NumVal::Val(f) => out.push(f),
+                        NumVal::Skipped => {}
+                        NumVal::Eof => return DecodeVal::Eof,
                     }
-                    Some(_) => {
-                        if rmpv::decode::read_value(data).is_err() {
-                            return DecodeVal::Eof;
-                        }
-                    }
-                    None => return DecodeVal::Eof,
                 }
+                DecodeVal::Value(NtValue::DoubleArray(out))
             }
-            DecodeVal::Value(NtValue::StringArray(out))
-        }
+            Some(_) => skip_value(data),
+            None => DecodeVal::Eof,
+        },
+        DT_INT_ARRAY => match peek_marker(data) {
+            Some(Marker::FixArray(_) | Marker::Array16 | Marker::Array32) => {
+                let Ok(n) = decode::read_array_len(data) else {
+                    return DecodeVal::Eof;
+                };
+                let n = n as usize;
+                let mut out = Vec::with_capacity(n.min(4096));
+                for _ in 0..n {
+                    match read_i64_num(data) {
+                        NumVal::Val(i) => out.push(i),
+                        NumVal::Skipped => {}
+                        NumVal::Eof => return DecodeVal::Eof,
+                    }
+                }
+                DecodeVal::Value(NtValue::IntArray(out))
+            }
+            Some(_) => skip_value(data),
+            None => DecodeVal::Eof,
+        },
+        DT_STRING_ARRAY => match peek_marker(data) {
+            Some(Marker::FixArray(_) | Marker::Array16 | Marker::Array32) => {
+                let Ok(n) = decode::read_array_len(data) else {
+                    return DecodeVal::Eof;
+                };
+                let n = n as usize;
+                let mut out = Vec::with_capacity(n.min(1024));
+                for _ in 0..n {
+                    match peek_marker(data) {
+                        Some(Marker::FixStr(_) | Marker::Str8 | Marker::Str16 | Marker::Str32) => {
+                            let Some(bytes) = read_str_bytes(data) else {
+                                return DecodeVal::Eof;
+                            };
+                            let s = String::from_utf8(bytes).unwrap_or_else(|e| {
+                                String::from_utf8_lossy(&e.into_bytes()).into_owned()
+                            });
+                            out.push(s);
+                        }
+                        Some(_) => {
+                            if rmpv::decode::read_value(data).is_err() {
+                                return DecodeVal::Eof;
+                            }
+                        }
+                        None => return DecodeVal::Eof,
+                    }
+                }
+                DecodeVal::Value(NtValue::StringArray(out))
+            }
+            Some(_) => skip_value(data),
+            None => DecodeVal::Eof,
+        },
         _ => match rmpv::decode::read_value(data) {
             Ok(Mv::Binary(b)) => DecodeVal::Value(NtValue::Raw(b)),
             Ok(_) => DecodeVal::Skipped,
@@ -2078,6 +2145,7 @@ mod tests {
         let (pub_tx, mut pub_rx) = unbounded_channel::<String>();
         let server2 = tokio::spawn(async move {
             let (stream, _) = listener2.accept().await.unwrap();
+            // tungstenite's accept_hdr_async callback requires returning its Response error type.
             #[allow(clippy::result_large_err)]
             let ws = tokio_tungstenite::accept_hdr_async(
                 stream,
@@ -2182,6 +2250,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
+            // tungstenite's accept_hdr_async callback requires returning its Response error type.
             #[allow(clippy::result_large_err)]
             let ws = tokio_tungstenite::accept_hdr_async(
                 stream,
@@ -2249,5 +2318,310 @@ mod tests {
         server.abort();
         assert!(saw_v41, "expected NT 4.1 negotiation");
         assert!(saw_val, "expected streamed double value");
+    }
+
+    #[test]
+    fn array_mismatches_and_bad_elements_preserve_subsequent_tuples() {
+        let (tx, _rx) = channel();
+        let mut topics = HashMap::new();
+        topics.insert(1, "ba".to_string());
+        topics.insert(2, "da_null".to_string());
+        topics.insert(3, "ia_null".to_string());
+        topics.insert(4, "sa".to_string());
+        topics.insert(5, "da".to_string());
+        topics.insert(6, "ia".to_string());
+        topics.insert(99, "valid".to_string());
+
+        let mut frame = Vec::new();
+        for msg in [
+            Mv::Array(vec![
+                Mv::Integer(1.into()),
+                Mv::Integer(10.into()),
+                Mv::Integer(DT_BOOLEAN_ARRAY.into()),
+                Mv::Nil,
+            ]),
+            Mv::Array(vec![
+                Mv::Integer(2.into()),
+                Mv::Integer(20.into()),
+                Mv::Integer(DT_DOUBLE_ARRAY.into()),
+                Mv::Nil,
+            ]),
+            Mv::Array(vec![
+                Mv::Integer(3.into()),
+                Mv::Integer(30.into()),
+                Mv::Integer(DT_INT_ARRAY.into()),
+                Mv::Nil,
+            ]),
+            Mv::Array(vec![
+                Mv::Integer(4.into()),
+                Mv::Integer(40.into()),
+                Mv::Integer(DT_STRING_ARRAY.into()),
+                Mv::Nil,
+            ]),
+            Mv::Array(vec![
+                Mv::Integer(5.into()),
+                Mv::Integer(50.into()),
+                Mv::Integer(DT_DOUBLE_ARRAY.into()),
+                Mv::Array(vec![
+                    Mv::F64(1.5),
+                    Mv::Nil,
+                    Mv::Boolean(true),
+                    Mv::String("bad".into()),
+                    Mv::Integer(2.into()),
+                ]),
+            ]),
+            Mv::Array(vec![
+                Mv::Integer(6.into()),
+                Mv::Integer(60.into()),
+                Mv::Integer(DT_INT_ARRAY.into()),
+                Mv::Array(vec![
+                    Mv::Integer(7.into()),
+                    Mv::Nil,
+                    Mv::Boolean(true),
+                    Mv::String("bad".into()),
+                    Mv::Integer(u64::MAX.into()),
+                    Mv::Integer((-3).into()),
+                ]),
+            ]),
+            Mv::Array(vec![
+                Mv::Integer(99.into()),
+                Mv::Integer(777.into()),
+                Mv::Integer(DT_DOUBLE.into()),
+                Mv::F64(42.25),
+            ]),
+        ] {
+            write_value(&mut frame, &msg).expect("encode");
+        }
+
+        let mut slice = frame.as_slice();
+        let mut out = Vec::new();
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+        let mut offset = 0.0;
+        let mut synced = false;
+        let mut best_rtt = f64::INFINITY;
+        let mut best_reset = Instant::now();
+        while !slice.is_empty() {
+            assert!(handle_mp_frame(
+                &mut slice,
+                &topics,
+                &mut out,
+                &tx,
+                &mut log,
+                &mut offset,
+                &mut synced,
+                &mut best_rtt,
+                &mut best_reset,
+            ));
+        }
+        assert_eq!(
+            out,
+            vec![
+                ("da".to_string(), NtValue::DoubleArray(vec![1.5, 2.0]), 50),
+                ("ia".to_string(), NtValue::IntArray(vec![7, -3]), 60),
+                ("valid".to_string(), NtValue::Double(42.25), 777),
+            ]
+        );
+    }
+
+    #[test]
+    fn unannounce_and_reannounce_purge_buffered_values() {
+        let (tx, _rx) = channel();
+        let mut topic_by_id = HashMap::new();
+        let mut topic_sig = HashMap::new();
+        let mut overflow_latest = HashMap::new();
+        let mut buf_values = Vec::new();
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+
+        // Initial announce and buffered values for Foo + unrelated Keep.
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/SmartDashboard/Foo","id":1,"type":"double","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        overflow_latest.insert("SmartDashboard/Foo".into(), (NtValue::Double(1.0), 10));
+        overflow_latest.insert("SmartDashboard/Keep".into(), (NtValue::Boolean(true), 10));
+        buf_values.push(("SmartDashboard/Foo".into(), NtValue::Double(2.0), 20));
+        buf_values.push(("SmartDashboard/Keep".into(), NtValue::Boolean(true), 20));
+
+        // unannounce purges Foo from both buffers while leaving Keep intact.
+        handle_text(
+            r#"[{"method":"unannounce","params":{"name":"/SmartDashboard/Foo","id":1}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(!overflow_latest.contains_key("SmartDashboard/Foo"));
+        assert!(overflow_latest.contains_key("SmartDashboard/Keep"));
+        assert!(buf_values.iter().all(|(n, _, _)| n != "SmartDashboard/Foo"));
+        assert!(buf_values
+            .iter()
+            .any(|(n, _, _)| n == "SmartDashboard/Keep"));
+
+        // Re-announce with identical type keeps buffered values; changing type purges them.
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/SmartDashboard/Foo","id":2,"type":"double","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        overflow_latest.insert("SmartDashboard/Foo".into(), (NtValue::Double(3.0), 30));
+        buf_values.push(("SmartDashboard/Foo".into(), NtValue::Double(4.0), 40));
+
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/SmartDashboard/Foo","id":2,"type":"double","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(overflow_latest.contains_key("SmartDashboard/Foo"));
+        assert!(buf_values.iter().any(|(n, _, _)| n == "SmartDashboard/Foo"));
+
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/SmartDashboard/Foo","id":3,"type":"string","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(!overflow_latest.contains_key("SmartDashboard/Foo"));
+        assert!(buf_values.iter().all(|(n, _, _)| n != "SmartDashboard/Foo"));
+        assert!(overflow_latest.contains_key("SmartDashboard/Keep"));
+        assert!(buf_values
+            .iter()
+            .any(|(n, _, _)| n == "SmartDashboard/Keep"));
+
+        // Changing structSchema on re-announce also purges stale buffered values.
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/SmartDashboard/Pose","id":4,"type":"struct:Pose2d","properties":{"structSchema":"double x;"}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        overflow_latest.insert("SmartDashboard/Pose".into(), (NtValue::Raw(vec![1]), 50));
+        buf_values.push(("SmartDashboard/Pose".into(), NtValue::Raw(vec![2]), 60));
+
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/SmartDashboard/Pose","id":4,"type":"struct:Pose2d","properties":{"structSchema":"float x;"}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(!overflow_latest.contains_key("SmartDashboard/Pose"));
+        assert!(buf_values
+            .iter()
+            .all(|(n, _, _)| n != "SmartDashboard/Pose"));
+        assert!(overflow_latest.contains_key("SmartDashboard/Keep"));
+    }
+
+    #[tokio::test]
+    async fn republish_with_different_type_removes_stale_pending() {
+        let mut sink = futures_util::sink::drain::<WsMessage>();
+        let mut published = HashMap::new();
+        let mut pending = Vec::new();
+        let mut next_uid = 1u64;
+        let (tx, _rx) = channel();
+        let gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "SmartDashboard/Other".into(),
+            NtValue::Boolean(true),
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "SmartDashboard/Mode".into(),
+            NtValue::Double(1.0),
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "/SmartDashboard/Mode".into(),
+            NtValue::Str("auto".into()),
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(next_uid, 4);
+        assert_eq!(pending.len(), 2);
+        assert!(pending
+            .iter()
+            .any(|p| p.topic == "/SmartDashboard/Other" && p.pubuid == 1));
+        assert!(pending.iter().any(|p| {
+            p.topic == "/SmartDashboard/Mode"
+                && p.pubuid == 3
+                && p.value == NtValue::Str("auto".into())
+        }));
+        assert!(!pending.iter().any(|p| p.pubuid == 2));
     }
 }
