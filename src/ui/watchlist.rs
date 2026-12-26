@@ -450,6 +450,7 @@ pub(super) fn draw_watchlist(f: &mut Frame, app: &mut App, area: Rect, now: std:
     let (inner, new_scroll, new_vscroll, card_rects) = app.with_watchlist_grouped(|grouped| {
         let block = Block::default()
             .borders(Borders::ALL)
+            .style(th.canvas_style())
             .border_style(border)
             .title(Span::styled(
                 format!(" WATCHLIST ({}) ", grouped.len()),
@@ -471,7 +472,7 @@ pub(super) fn draw_watchlist(f: &mut Frame, app: &mut App, area: Rect, now: std:
                     th,
                 )),
             ];
-            f.render_widget(Paragraph::new(lines), inner);
+            f.render_widget(Paragraph::new(lines).style(th.canvas_style()), inner);
             return (
                 inner,
                 app.watchlist_scroll,
@@ -576,7 +577,7 @@ pub(super) fn draw_watchlist(f: &mut Frame, app: &mut App, area: Rect, now: std:
                     }
                 }
                 f.render_widget(
-                    Paragraph::new(Line::from(muted(line, th))),
+                    Paragraph::new(Line::from(muted(line, th))).style(th.canvas_style()),
                     Rect {
                         x,
                         y,
@@ -660,6 +661,7 @@ fn render_card(
     let title = short_name(topic, rect.width.saturating_sub(2) as usize);
     let block = Block::default()
         .borders(Borders::ALL)
+        .style(th.surface_style())
         .border_style(border_style)
         .title(Span::styled(format!(" {} ", title), title_style));
     let inner = block.inner(rect);
@@ -687,5 +689,5 @@ fn render_card(
         muted(format!("  \u{394} {}", age), th),
     ]));
 
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines).style(th.surface_style()), inner);
 }

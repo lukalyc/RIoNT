@@ -4833,16 +4833,23 @@ fn theme_picker_live_previews_reverts_on_cancel_and_commits_on_enter() {
         assert_eq!(t.app.mode, Mode::ThemePicker);
     };
 
-    assert_eq!(THEME_PRESETS.len(), 9);
+    assert_eq!(THEME_PRESETS.len(), 16);
     for id in [
         "default",
         "colorblind",
+        "gruvbox",
         "nord",
         "dracula",
         "catppuccin",
+        "catppuccin-latte",
         "tokyo-night",
         "monokai",
         "solarized",
+        "solarized-light",
+        "rose-pine",
+        "cyberpunk",
+        "matrix",
+        "amber-crt",
         "high-contrast",
     ] {
         assert!(Theme::by_id(id).is_some(), "missing preset {id}");
@@ -4865,7 +4872,7 @@ fn theme_picker_live_previews_reverts_on_cancel_and_commits_on_enter() {
         .find(|l| l.contains("Default"))
         .expect("Default row rendered");
     assert!(default_row.contains("* "), "{default_row}");
-    assert_eq!(t.app.theme_matches.len(), 9);
+    assert_eq!(t.app.theme_matches.len(), THEME_PRESETS.len());
     assert!(t.app.toasts.is_empty());
 
     // Down/Up, Tab/BackTab, Ctrl+N/Ctrl+P, and mouse wheel live-preview without saving or toasting.
@@ -4982,10 +4989,12 @@ fn theme_picker_live_previews_reverts_on_cancel_and_commits_on_enter() {
             (cell.symbol() == "●").then_some(cell)
         })
         .collect();
-    let expected_swatches = Theme::by_id("dracula").unwrap().swatches();
+    let dracula_theme = Theme::by_id("dracula").unwrap();
+    let expected_swatches = dracula_theme.swatches();
     assert_eq!(dots.len(), 4, "expected 4 swatch dots on Dracula row");
     for (idx, cell) in dots.iter().enumerate() {
         assert_eq!(cell.fg, expected_swatches[idx], "swatch {idx} fg mismatch");
+        assert_eq!(cell.bg, dracula_theme.bg, "swatch {idx} bg mismatch");
         assert!(
             !cell.modifier.contains(Modifier::REVERSED),
             "swatch {idx} must not be reversed on cursor row"
@@ -4994,7 +5003,7 @@ fn theme_picker_live_previews_reverts_on_cancel_and_commits_on_enter() {
 
     // Typing 'tokyo' (includes 'k') and 'j' acts as filter text rather than vim navigation.
     t.app.handle_key(ctrl('u'));
-    assert_eq!(t.app.theme_matches.len(), 9);
+    assert_eq!(t.app.theme_matches.len(), THEME_PRESETS.len());
     t.type_str("tokyo");
     assert_eq!(t.app.theme_query.as_str(), "tokyo");
     assert_eq!(t.app.theme.name, "tokyo-night");
@@ -5015,9 +5024,9 @@ fn theme_picker_live_previews_reverts_on_cancel_and_commits_on_enter() {
     assert_eq!(t.key(KeyCode::Enter), UiAction::None);
     assert_eq!(t.app.mode, Mode::ThemePicker);
 
-    // Clearing restores all 9 presets; Enter commits selected preset to disk with Success toast.
+    // Clearing restores all 16 presets; Enter commits selected preset to disk with Success toast.
     t.app.handle_key(ctrl('u'));
-    assert_eq!(t.app.theme_matches.len(), 9);
+    assert_eq!(t.app.theme_matches.len(), THEME_PRESETS.len());
     t.type_str("drac");
     assert_eq!(t.app.theme.name, "dracula");
     assert_eq!(t.key(KeyCode::Enter), UiAction::None);
@@ -5085,8 +5094,8 @@ fn theme_picker_wrap_clamp_overrides_and_responsive_sizes() {
     let mut t = Tui::with_size(90, 20);
     open_picker(&mut t);
 
-    // At 90x20, Dracula and Monokai descriptions fit completely without ellipsis,
-    // and the selected saved '* ' marker carries REVERSED (no dark notch).
+    // At 90x20, borders stay intact and the selected saved '* ' marker
+    // carries REVERSED on Default (which uses terminal-default selection).
     let lines = t.render();
     let ov = t.app.layout.overlay_rect.expect("theme overlay rect");
     assert_overlay_borders_intact(&lines, ov, 90);
@@ -5104,11 +5113,18 @@ fn theme_picker_wrap_clamp_overrides_and_responsive_sizes() {
         star_cell.modifier.contains(Modifier::REVERSED),
         "saved '*' marker on selected row should be REVERSED"
     );
-    let dracula_line = lines
+
+    // At 120x36, all 16 presets fit simultaneously and Dracula / Monokai fit without ellipsis.
+    let mut wide = Tui::with_size(120, 36);
+    open_picker(&mut wide);
+    let wlines = wide.render();
+    let wov = wide.app.layout.overlay_rect.expect("wide overlay rect");
+    assert_overlay_borders_intact(&wlines, wov, 120);
+    let dracula_line = wlines
         .iter()
         .find(|l| l.contains("Dracula"))
         .expect("Dracula row");
-    let monokai_line = lines
+    let monokai_line = wlines
         .iter()
         .find(|l| l.contains("Monokai"))
         .expect("Monokai row");
@@ -5125,20 +5141,25 @@ fn theme_picker_wrap_clamp_overrides_and_responsive_sizes() {
     assert_eq!(t.app.theme_cursor, 0);
     assert_eq!(t.app.theme_gen, gen0);
 
-    // BackTab wraps 0 -> 8; Tab wraps 8 -> 0.
+    // BackTab wraps 0 -> last (15); Tab wraps last -> 0.
+    let last_idx = THEME_PRESETS.len() - 1;
+    assert_eq!(last_idx, 15);
     t.key(KeyCode::BackTab);
-    assert_eq!(t.app.theme_cursor, 8);
-    assert_eq!(t.app.theme.name, THEME_PRESETS[t.app.theme_matches[8]].id);
+    assert_eq!(t.app.theme_cursor, last_idx);
+    assert_eq!(
+        t.app.theme.name,
+        THEME_PRESETS[t.app.theme_matches[last_idx]].id
+    );
 
-    // Down and wheel-down clamp at 8 without bumping theme_gen.
-    let gen8 = t.app.theme_gen;
+    // Down and wheel-down clamp at last_idx without bumping theme_gen.
+    let gen_last = t.app.theme_gen;
     t.key(KeyCode::Down);
-    assert_eq!(t.app.theme_cursor, 8);
-    assert_eq!(t.app.theme_gen, gen8);
+    assert_eq!(t.app.theme_cursor, last_idx);
+    assert_eq!(t.app.theme_gen, gen_last);
     t.app
         .handle_mouse(mouse(MouseEventKind::ScrollDown, ov.x + 2, ov.y + 3));
-    assert_eq!(t.app.theme_cursor, 8);
-    assert_eq!(t.app.theme_gen, gen8);
+    assert_eq!(t.app.theme_cursor, last_idx);
+    assert_eq!(t.app.theme_gen, gen_last);
 
     t.key(KeyCode::Tab);
     assert_eq!(t.app.theme_cursor, 0);
@@ -5208,23 +5229,392 @@ fn theme_picker_wrap_clamp_overrides_and_responsive_sizes() {
         assert_overlay_borders_intact(&nlines, nov, w as usize);
     }
 
-    // Short scrolled height (90x10) shows (1/9).
+    // Short scrolled height (90x10) shows (1/16).
     let mut short = Tui::with_size(90, 10);
     open_picker(&mut short);
     let slines = short.render();
     let sov = short.app.layout.overlay_rect.expect("short overlay rect");
     assert_overlay_borders_intact(&slines, sov, 90);
     let sfull = slines.join("\n");
-    assert!(sfull.contains("(1/9)"), "{sfull}");
+    assert!(sfull.contains("(1/16)"), "{sfull}");
 
-    // Ultra-short height (90x4) renders zero list rows and must NOT show (1/9).
+    // Ultra-short height (90x4) renders zero list rows and must NOT show (1/16).
     let mut ultra = Tui::with_size(90, 4);
     open_picker(&mut ultra);
     let ulines = ultra.render();
     let uov = ultra.app.layout.overlay_rect.expect("ultra overlay rect");
     assert_overlay_borders_intact(&ulines, uov, 90);
     let ufull = ulines.join("\n");
-    assert!(!ufull.contains("(1/9)"), "{ufull}");
+    assert!(!ufull.contains("(1/16)"), "{ufull}");
+}
+
+#[test]
+fn full_surface_themes_paint_bg_surface_hud_field_and_light_modes() {
+    use crate::app::ToastKind;
+    use crate::ui::theme::Theme;
+    use ratatui::style::{Color, Modifier};
+
+    let mut t = Tui::with_size(120, 36);
+    t.connect();
+    t.feed(vec![("SmartDashboard/Battery", NtValue::Double(12.6))]);
+    feed_pose2d(&mut t, "Drive/Pose2d", 2.0, 4.1, 0.0);
+    t.pin_via_search("SmartDashboard/Battery");
+    t.pin_via_search("Drive/Pose2d");
+    t.jump("SmartDashboard/Battery");
+    assert_eq!(t.app.focus, Focus::Tree);
+
+    let open_picker = |t: &mut Tui| {
+        t.key(KeyCode::Char(':'));
+        t.type_str("theme");
+        assert_eq!(t.key(KeyCode::Enter), UiAction::None);
+        assert_eq!(t.app.mode, Mode::ThemePicker);
+    };
+
+    for id in [
+        "nord",
+        "dracula",
+        "cyberpunk",
+        "matrix",
+        "amber-crt",
+        "catppuccin-latte",
+        "solarized-light",
+    ] {
+        t.app.config.ui.theme = id.into();
+        assert!(!t.app.reload_ui_settings(), "unexpected warning for {id}");
+        let th = t.app.theme.clone();
+        assert_ne!(th.bg, Color::Reset, "{id} bg");
+        assert_ne!(th.surface, Color::Reset, "{id} surface");
+        assert_ne!(th.hud_bg, Color::Reset, "{id} hud_bg");
+        assert_ne!(th.fg, Color::Reset, "{id} fg");
+        assert_ne!(th.selection_bg, Color::Reset, "{id} selection_bg");
+        assert_ne!(th.selection_fg, Color::Reset, "{id} selection_fg");
+
+        t.app.toasts.clear();
+        t.app.toast(ToastKind::Info, "hello");
+
+        // Normal dashboard: canvas bg, HUD/status bars, scalar card, Braille field, selection, toast.
+        let _ = t.render();
+        let buf = t.term.backend().buffer();
+        let bw = buf.area.width as usize;
+
+        let ti = t.app.layout.tree_inner;
+        let canvas_x = ti.x + ti.width - 1;
+        let canvas_y = ti.y + ti.height - 1;
+        assert_eq!(
+            buf.content[canvas_y as usize * bw + canvas_x as usize].bg,
+            th.bg,
+            "{id} empty canvas bg"
+        );
+
+        for x in 0..bw {
+            assert_eq!(buf.content[x].bg, th.hud_bg, "{id} HUD row x={x}");
+            assert_eq!(
+                buf.content[35 * bw + x].bg,
+                th.hud_bg,
+                "{id} status row x={x}"
+            );
+        }
+
+        let wi = t.app.layout.watchlist_inner;
+        let scalar_cell = (wi.y..wi.y + wi.height)
+            .find_map(|y| {
+                let row = &buf.content
+                    [y as usize * bw + wi.x as usize..y as usize * bw + (wi.x + wi.width) as usize];
+                row.windows(4)
+                    .find(|w| {
+                        w[0].symbol() == "1"
+                            && w[1].symbol() == "2"
+                            && w[2].symbol() == "."
+                            && w[3].symbol() == "6"
+                    })
+                    .map(|w| &w[0])
+            })
+            .expect("scalar card value '12.6'");
+        assert_eq!(scalar_cell.bg, th.surface, "{id} scalar card interior bg");
+
+        let mut braille_count = 0usize;
+        for y in wi.y..wi.y + wi.height {
+            for x in wi.x..wi.x + wi.width {
+                let cell = &buf.content[y as usize * bw + x as usize];
+                if cell
+                    .symbol()
+                    .chars()
+                    .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c))
+                {
+                    braille_count += 1;
+                    assert_eq!(cell.bg, th.surface, "{id} braille canvas cell ({x},{y}) bg");
+                }
+            }
+        }
+        assert!(braille_count > 20, "{id} expected visible field card");
+
+        let tree_sel_cell = (ti.y..ti.y + ti.height)
+            .find_map(|y| {
+                let row = &buf.content
+                    [y as usize * bw + ti.x as usize..y as usize * bw + (ti.x + ti.width) as usize];
+                row.windows(7)
+                    .find(|w| {
+                        w.iter()
+                            .map(|c| c.symbol())
+                            .eq(["B", "a", "t", "t", "e", "r", "y"])
+                    })
+                    .map(|w| &w[0])
+            })
+            .expect("selected tree row 'Battery'");
+        assert_eq!(
+            tree_sel_cell.bg, th.selection_bg,
+            "{id} selected tree row bg"
+        );
+
+        let toast_cell = (0..buf.area.height as usize)
+            .find_map(|y| {
+                let row = &buf.content[y * bw..(y + 1) * bw];
+                row.windows(5)
+                    .find(|w| w.iter().map(|c| c.symbol()).eq(["h", "e", "l", "l", "o"]))
+                    .map(|w| &w[0])
+            })
+            .expect("toast 'hello' cell");
+        assert_eq!(toast_cell.bg, th.surface, "{id} toast interior bg");
+
+        // Palette modal: zero Color::Reset holes; interior uses surface or selection_bg.
+        t.key(KeyCode::Char(':'));
+        assert_eq!(t.app.mode, Mode::Palette);
+        let _ = t.render();
+        let pov = t.app.layout.overlay_rect.expect("palette overlay rect");
+        let pbuf = t.term.backend().buffer();
+        let mut palette_surface_cells = 0usize;
+        for y in (pov.y + 1)..(pov.y + pov.height - 1) {
+            for x in (pov.x + 1)..(pov.x + pov.width - 1) {
+                let cell = &pbuf.content[y as usize * bw + x as usize];
+                assert_ne!(
+                    cell.bg,
+                    Color::Reset,
+                    "{id} palette Reset hole at ({x},{y})"
+                );
+                assert!(
+                    cell.bg == th.surface || cell.bg == th.selection_bg,
+                    "{id} palette unexpected bg {:?} at ({x},{y})",
+                    cell.bg
+                );
+                if cell.bg == th.surface {
+                    palette_surface_cells += 1;
+                }
+            }
+        }
+        assert!(palette_surface_cells > 0, "{id} palette surface cells");
+        t.key(KeyCode::Esc);
+
+        // ThemePicker modal: zero Reset holes outside Default/Colorblind swatch pills,
+        // selected row uses selection_bg, and Catppuccin Latte / Cyberpunk pills preview true bg.
+        open_picker(&mut t);
+        let tlines = t.render();
+        let tov = t
+            .app
+            .layout
+            .overlay_rect
+            .expect("theme picker overlay rect");
+        let tbuf = t.term.backend().buffer();
+        for y in (tov.y + 1)..(tov.y + tov.height - 1) {
+            for x in (tov.x + 1)..(tov.x + tov.width - 10) {
+                let cell = &tbuf.content[y as usize * bw + x as usize];
+                assert_ne!(cell.bg, Color::Reset, "{id} picker Reset hole at ({x},{y})");
+                assert!(
+                    cell.bg == th.surface || cell.bg == th.selection_bg,
+                    "{id} picker unexpected bg {:?} at ({x},{y})",
+                    cell.bg
+                );
+            }
+        }
+        let picker_sel = (tov.y + 3..tov.y + tov.height - 2)
+            .find_map(|y| {
+                let cell = &tbuf.content[y as usize * bw + (tov.x + 1) as usize];
+                (cell.symbol() == ">").then_some(cell)
+            })
+            .expect("selected '>' cell in ThemePicker");
+        assert_eq!(
+            picker_sel.bg, th.selection_bg,
+            "{id} ThemePicker selected row bg"
+        );
+        for (label, preset_id) in [
+            ("Catppuccin Latte", "catppuccin-latte"),
+            ("Cyberpunk", "cyberpunk"),
+        ] {
+            let row_y = tlines
+                .iter()
+                .position(|l| l.contains(label))
+                .unwrap_or_else(|| panic!("{label} row missing for {id}"));
+            let preset = Theme::by_id(preset_id).unwrap();
+            let dots: Vec<_> = (tov.x as usize..(tov.x + tov.width) as usize)
+                .filter_map(|x| {
+                    let cell = &tbuf.content[row_y * bw + x];
+                    (cell.symbol() == "●").then_some(cell)
+                })
+                .collect();
+            assert_eq!(dots.len(), 4, "{label} swatch dot count");
+            for (di, cell) in dots.iter().enumerate() {
+                assert_eq!(cell.fg, preset.swatches()[di], "{label} dot {di} fg");
+                assert_eq!(cell.bg, preset.bg, "{label} dot {di} bg");
+                assert!(
+                    !cell.modifier.contains(Modifier::REVERSED),
+                    "{label} dot {di} must not be reversed"
+                );
+            }
+        }
+        t.key(KeyCode::Esc);
+
+        // SettingsTable modal: zero Color::Reset holes; selected row uses selection_bg.
+        t.key(KeyCode::Char(','));
+        assert_eq!(t.app.mode, Mode::SettingsTable);
+        let _ = t.render();
+        let sov = t
+            .app
+            .layout
+            .overlay_rect
+            .expect("settings table overlay rect");
+        let sbuf = t.term.backend().buffer();
+        for y in (sov.y + 1)..(sov.y + sov.height - 1) {
+            for x in (sov.x + 1)..(sov.x + sov.width - 1) {
+                let cell = &sbuf.content[y as usize * bw + x as usize];
+                assert_ne!(
+                    cell.bg,
+                    Color::Reset,
+                    "{id} settings table Reset hole at ({x},{y})"
+                );
+            }
+        }
+        let first_row = t.app.layout.settings_table_row_rects[0].1;
+        assert_eq!(
+            sbuf.content[first_row.y as usize * bw + first_row.x as usize].bg,
+            th.selection_bg,
+            "{id} settings table selected row bg"
+        );
+        t.key(KeyCode::Esc);
+    }
+
+    // Default keeps terminal-default Color::Reset backgrounds and REVERSED selection.
+    t.app.config.ui.theme = "default".into();
+    assert!(!t.app.reload_ui_settings());
+    let _ = t.render();
+    let dbuf = t.term.backend().buffer();
+    let bw = dbuf.area.width as usize;
+    let ti = t.app.layout.tree_inner;
+    assert_eq!(
+        dbuf.content[(ti.y + ti.height - 1) as usize * bw + (ti.x + ti.width - 1) as usize].bg,
+        Color::Reset
+    );
+    assert_eq!(dbuf.content[0].bg, Color::Reset);
+    assert_eq!(dbuf.content[35 * bw].bg, Color::Reset);
+    let wi = t.app.layout.watchlist_inner;
+    let def_scalar_cell = (wi.y..wi.y + wi.height)
+        .find_map(|y| {
+            let row = &dbuf.content
+                [y as usize * bw + wi.x as usize..y as usize * bw + (wi.x + wi.width) as usize];
+            row.windows(4)
+                .find(|w| {
+                    w[0].symbol() == "1"
+                        && w[1].symbol() == "2"
+                        && w[2].symbol() == "."
+                        && w[3].symbol() == "6"
+                })
+                .map(|w| &w[0])
+        })
+        .expect("default scalar cell");
+    assert_eq!(def_scalar_cell.bg, Color::Reset);
+    let def_sel_cell = (ti.y..ti.y + ti.height)
+        .find_map(|y| {
+            let row = &dbuf.content
+                [y as usize * bw + ti.x as usize..y as usize * bw + (ti.x + ti.width) as usize];
+            row.windows(7)
+                .find(|w| {
+                    w.iter()
+                        .map(|c| c.symbol())
+                        .eq(["B", "a", "t", "t", "e", "r", "y"])
+                })
+                .map(|w| &w[0])
+        })
+        .expect("default selected tree row");
+    assert!(def_sel_cell.modifier.contains(Modifier::REVERSED));
+
+    // Live-previewing catppuccin-latte paints light bg (#EFF1F5); Esc reverts to Color::Reset.
+    open_picker(&mut t);
+    t.type_str("catppuccin latte");
+    assert_eq!(t.app.theme.name, "catppuccin-latte");
+    let latte_bg = Color::Rgb(0xEF, 0xF1, 0xF5);
+    assert_eq!(t.app.theme.bg, latte_bg);
+    let _ = t.render();
+    let lbuf = t.term.backend().buffer();
+    assert_eq!(
+        lbuf.content[(ti.y + ti.height - 1) as usize * bw + ti.x as usize].bg,
+        latte_bg
+    );
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.theme.name, "default");
+    let _ = t.render();
+    let rbuf = t.term.backend().buffer();
+    assert_eq!(
+        rbuf.content[(ti.y + ti.height - 1) as usize * bw + ti.x as usize].bg,
+        Color::Reset
+    );
+
+    // All 6 new config.ui.colors slots override cleanly and take effect on render.
+    let overrides = [
+        ("bg", "#112233", Color::Rgb(0x11, 0x22, 0x33)),
+        ("surface", "#223344", Color::Rgb(0x22, 0x33, 0x44)),
+        ("hud_bg", "#334455", Color::Rgb(0x33, 0x44, 0x55)),
+        ("fg", "#DDEEFF", Color::Rgb(0xDD, 0xEE, 0xFF)),
+        ("selection_bg", "#445566", Color::Rgb(0x44, 0x55, 0x66)),
+        ("selection_fg", "#FFEEDD", Color::Rgb(0xFF, 0xEE, 0xDD)),
+    ];
+    for (slot, hex, _) in overrides {
+        t.app.config.ui.colors.insert(slot.into(), hex.into());
+    }
+    assert!(!t.app.reload_ui_settings());
+    assert_eq!(t.app.theme.overrides_applied, 6);
+    assert_eq!(t.app.theme.bg, overrides[0].2);
+    assert_eq!(t.app.theme.surface, overrides[1].2);
+    assert_eq!(t.app.theme.hud_bg, overrides[2].2);
+    assert_eq!(t.app.theme.fg, overrides[3].2);
+    assert_eq!(t.app.theme.selection_bg, overrides[4].2);
+    assert_eq!(t.app.theme.selection_fg, overrides[5].2);
+    let _ = t.render();
+    let obuf = t.term.backend().buffer();
+    let ti = t.app.layout.tree_inner;
+    assert_eq!(
+        obuf.content[(ti.y + ti.height - 1) as usize * bw + (ti.x + ti.width - 1) as usize].bg,
+        overrides[0].2
+    );
+    assert_eq!(obuf.content[0].bg, overrides[2].2);
+    let wi = t.app.layout.watchlist_inner;
+    let ov_scalar = (wi.y..wi.y + wi.height)
+        .find_map(|y| {
+            let row = &obuf.content
+                [y as usize * bw + wi.x as usize..y as usize * bw + (wi.x + wi.width) as usize];
+            row.windows(4)
+                .find(|w| {
+                    w[0].symbol() == "1"
+                        && w[1].symbol() == "2"
+                        && w[2].symbol() == "."
+                        && w[3].symbol() == "6"
+                })
+                .map(|w| &w[0])
+        })
+        .expect("overridden scalar cell");
+    assert_eq!(ov_scalar.bg, overrides[1].2);
+    let ov_sel = (ti.y..ti.y + ti.height)
+        .find_map(|y| {
+            let row = &obuf.content
+                [y as usize * bw + ti.x as usize..y as usize * bw + (ti.x + ti.width) as usize];
+            row.windows(7)
+                .find(|w| {
+                    w.iter()
+                        .map(|c| c.symbol())
+                        .eq(["B", "a", "t", "t", "e", "r", "y"])
+                })
+                .map(|w| &w[0])
+        })
+        .expect("overridden selected tree row");
+    assert_eq!(ov_sel.bg, overrides[4].2);
+    assert_eq!(ov_sel.fg, overrides[5].2);
 }
 
 // ---------------------------------------------------------------------------

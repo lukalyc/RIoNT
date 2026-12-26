@@ -4,7 +4,7 @@ use super::centered_rect;
 use super::hud::fmt_delta;
 use super::inspector::{ellipsize_left, ellipsize_right, format_hex_dump};
 use super::sanitize::{sanitize_inline, sanitize_multiline};
-use super::theme::{bold, dim, err, muted, plain, rev};
+use super::theme::{bold, dim, err, muted, plain, rev_themed};
 use crate::app::text_input::TextInput;
 use crate::app::{App, Focus};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -126,8 +126,11 @@ pub(super) fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         ],
     };
     let hints = fit_status_tokens(tokens, area.width as usize);
+    let th = &app.theme;
+    let hud_style = th.hud_style();
+    f.buffer_mut().set_style(area, hud_style);
     f.render_widget(
-        Paragraph::new(Line::from(vec![dim(hints, &app.theme)])),
+        Paragraph::new(Line::from(vec![dim(hints, th)])).style(hud_style),
         area,
     );
 }
@@ -283,6 +286,7 @@ pub(super) fn draw_search(f: &mut Frame, app: &mut App) {
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
 
     // Glob-aware pinned count: is_pinned honors subtree pins, so the old
     // Topic-only count under-counted — the title said "0 pinned" while
@@ -343,17 +347,25 @@ pub(super) fn draw_search(f: &mut Frame, app: &mut App) {
         };
         if row == app.search_cursor {
             let mut mark_rev = mark;
-            mark_rev.style = mark_rev.style.add_modifier(Modifier::REVERSED);
+            if th.has_custom_selection() {
+                mark_rev.style = mark_rev.style.bg(th.selection_bg);
+            } else {
+                mark_rev.style = mark_rev.style.add_modifier(Modifier::REVERSED);
+            }
             lines.push(Line::from(vec![
-                rev(" "),
+                rev_themed(" ", th),
                 mark_rev,
-                rev(format!("{} ", clean_name)),
+                rev_themed(format!("{} ", clean_name), th),
             ]));
         } else {
             lines.push(Line::from(vec![plain(" "), mark, plain(clean_name)]));
         }
     }
-    let block = Block::default().borders(Borders::ALL).title(title);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.border_grey))
+        .style(th.surface_style())
+        .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(lines), inner);
@@ -379,6 +391,7 @@ pub(super) fn draw_edit(f: &mut Frame, app: &mut App) {
     app.layout.overlay_rect = Some(rect);
     let th = &app.theme;
     f.render_widget(Clear, rect);
+    f.buffer_mut().set_style(rect, th.surface_style());
 
     let inner_w = w.saturating_sub(2) as usize;
     let topic = app.edit_topic.clone().unwrap_or_default();
@@ -464,6 +477,8 @@ pub(super) fn draw_edit(f: &mut Frame, app: &mut App) {
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.border_grey))
+        .style(th.surface_style())
         .title(Span::styled(" set value ", Style::default().fg(th.amber)));
     let inner = block.inner(rect);
     f.render_widget(block, rect);
@@ -483,6 +498,7 @@ pub(super) fn draw_connect(f: &mut Frame, app: &mut App) {
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
 
     let inner_w = area.width.saturating_sub(2) as usize;
     let mut input_spans = vec![dim("connect to: ", th)];
@@ -515,10 +531,14 @@ pub(super) fn draw_connect(f: &mut Frame, app: &mut App) {
         th,
     )));
 
-    let block = Block::default().borders(Borders::ALL).title(Span::styled(
-        " [CONNECT TARGET] ",
-        Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
-    ));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.border_grey))
+        .style(th.surface_style())
+        .title(Span::styled(
+            " [CONNECT TARGET] ",
+            Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+        ));
     let inner = block.inner(area);
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(lines), inner);
@@ -532,6 +552,7 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
             app.layout.overlay_rect = Some(area);
             let th = &app.theme;
             f.render_widget(Clear, area);
+            f.buffer_mut().set_style(area, th.surface_style());
             let inner_w = area.width.saturating_sub(2) as usize;
             let mut input_spans = vec![plain("[ ")];
             input_spans.extend(text_input_spans(
@@ -556,10 +577,14 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
                 err_line,
                 Line::from(dim("enter=save  esc=cancel", th)),
             ];
-            let block = Block::default().borders(Borders::ALL).title(Span::styled(
-                " [ADD ROBOT TARGET] ",
-                Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
-            ));
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(th.border_grey))
+                .style(th.surface_style())
+                .title(Span::styled(
+                    " [ADD ROBOT TARGET] ",
+                    Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+                ));
             let inner = block.inner(area);
             f.render_widget(block, area);
             f.render_widget(Paragraph::new(lines), inner);
@@ -572,6 +597,7 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
             let max_len = app.preset_name_max_len();
             let th = &app.theme;
             f.render_widget(Clear, area);
+            f.buffer_mut().set_style(area, th.surface_style());
 
             let title = if is_rename {
                 format!(" [RENAME PRESET — SLOT {}] ", slot + 1)
@@ -648,10 +674,14 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
             };
             lines.push(Line::from(dim(footer, th)));
 
-            let block = Block::default().borders(Borders::ALL).title(Span::styled(
-                title,
-                Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
-            ));
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(th.border_grey))
+                .style(th.surface_style())
+                .title(Span::styled(
+                    title,
+                    Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+                ));
             let inner = block.inner(area);
             f.render_widget(block, area);
             f.render_widget(Paragraph::new(lines), inner);
@@ -661,6 +691,7 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
             app.layout.overlay_rect = Some(area);
             let th = &app.theme;
             f.render_widget(Clear, area);
+            f.buffer_mut().set_style(area, th.surface_style());
             let inner_w = area.width.saturating_sub(2) as usize;
             let mut input_spans = vec![plain("[ ")];
             input_spans.extend(text_input_spans(
@@ -688,10 +719,14 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
                 err_line,
                 Line::from(dim(ellipsize_right("enter=save  esc=cancel", inner_w), th)),
             ];
-            let block = Block::default().borders(Borders::ALL).title(Span::styled(
-                " [SET EXTERNAL EDITOR] ",
-                Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
-            ));
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(th.border_grey))
+                .style(th.surface_style())
+                .title(Span::styled(
+                    " [SET EXTERNAL EDITOR] ",
+                    Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+                ));
             let inner = block.inner(area);
             f.render_widget(block, area);
             f.render_widget(Paragraph::new(lines), inner);
@@ -723,6 +758,7 @@ pub(super) fn draw_confirm_clear_preset(f: &mut Frame, app: &mut App) {
     };
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
 
     let lines = vec![
         Line::from(Span::styled(
@@ -732,10 +768,14 @@ pub(super) fn draw_confirm_clear_preset(f: &mut Frame, app: &mut App) {
         Line::from(""),
         Line::from(dim("y/enter=clear  esc/n=cancel", th)),
     ];
-    let block = Block::default().borders(Borders::ALL).title(Span::styled(
-        " [CLEAR PRESET] ",
-        Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
-    ));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.border_grey))
+        .style(th.surface_style())
+        .title(Span::styled(
+            " [CLEAR PRESET] ",
+            Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+        ));
     let inner = block.inner(area);
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(lines), inner);
@@ -750,10 +790,12 @@ pub(super) fn draw_confirm_open_editor(f: &mut Frame, app: &mut App) {
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(th.warn).add_modifier(Modifier::BOLD))
+        .style(th.surface_style())
         .title(Span::styled(
             " [WARNING — LEAVING RIONT] ",
             Style::default().fg(th.warn).add_modifier(Modifier::BOLD),
@@ -833,6 +875,7 @@ pub(super) fn draw_pick_target(f: &mut Frame, app: &mut App) {
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
 
     let mut lines = vec![Line::from(dim("select a target to remove", th))];
     for (i, t) in targets.iter().enumerate() {
@@ -855,6 +898,8 @@ pub(super) fn draw_pick_target(f: &mut Frame, app: &mut App) {
     lines.push(Line::from(dim("[Enter] Remove   [j/k] Select   [Esc]", th)));
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.border_grey))
+        .style(th.surface_style())
         .title(" [REMOVE ROBOT TARGET] ");
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -870,6 +915,7 @@ pub(super) fn draw_pick_preset(f: &mut Frame, app: &mut App) {
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
 
     let mut lines = Vec::new();
     for (row, (slot_idx, ps)) in presets.iter().enumerate() {
@@ -896,6 +942,8 @@ pub(super) fn draw_pick_preset(f: &mut Frame, app: &mut App) {
     )));
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.border_grey))
+        .style(th.surface_style())
         .title(" [LOAD PRESET] ");
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -915,6 +963,7 @@ pub(super) fn draw_pick_option(f: &mut Frame, app: &mut App) {
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
 
     let list_h = area.height.saturating_sub(3) as usize;
     let scroll_ind = if opts.len() > list_h {
@@ -931,10 +980,14 @@ pub(super) fn draw_pick_option(f: &mut Frame, app: &mut App) {
         area.width.saturating_sub(22 + scroll_ind.len() as u16) as usize,
     );
     let title = format!(" [SELECT OPTION — {}]{} ", title_dir, scroll_ind);
-    let block = Block::default().borders(Borders::ALL).title(Span::styled(
-        title,
-        Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
-    ));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.border_grey))
+        .style(th.surface_style())
+        .title(Span::styled(
+            title,
+            Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+        ));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -968,21 +1021,19 @@ pub(super) fn draw_pick_option(f: &mut Frame, app: &mut App) {
                 let disp = ellipsize_right(&sanitize_inline(opt), opt_budget);
                 if i == cursor {
                     let mut spans = vec![
-                        rev("> "),
+                        rev_themed("> ", th),
                         Span::styled(
                             marker,
                             if is_active {
-                                Style::default()
-                                    .fg(th.amber)
-                                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                                th.selected_accent_style(th.amber)
                             } else {
-                                Style::default().add_modifier(Modifier::REVERSED)
+                                th.selection_style()
                             },
                         ),
-                        rev(disp),
+                        rev_themed(disp, th),
                     ];
                     if is_active {
-                        spans.push(rev(suffix));
+                        spans.push(rev_themed(suffix, th));
                     }
                     lines.push(Line::from(spans));
                 } else {
@@ -1038,6 +1089,7 @@ pub(super) fn draw_value_view(f: &mut Frame, app: &mut App) {
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
 
     let title_topic = ellipsize_left(
         &sanitize_inline(&topic),
@@ -1047,6 +1099,7 @@ pub(super) fn draw_value_view(f: &mut Frame, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(th.cyan).add_modifier(Modifier::BOLD))
+        .style(th.surface_style())
         .title(Span::styled(
             title,
             Style::default().fg(th.cyan).add_modifier(Modifier::BOLD),
@@ -1430,8 +1483,13 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
     let area = centered_rect(root, w, h);
     app.layout.overlay_rect = Some(area);
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, app.theme.surface_style());
 
-    let block = Block::default().borders(Borders::ALL).title(" SETTINGS ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(app.theme.border_grey))
+        .style(app.theme.surface_style())
+        .title(" SETTINGS ");
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -1470,6 +1528,7 @@ pub(super) fn draw_palette(f: &mut Frame, app: &mut App) {
     let matches = &app.palette_matches;
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
 
     let inner_w = area.width.saturating_sub(2) as usize;
     let mut query_spans = vec![plain("> ")];
@@ -1490,7 +1549,7 @@ pub(super) fn draw_palette(f: &mut Frame, app: &mut App) {
         let name = crate::app::COMMANDS[ci].1;
         let row = start + i;
         if row == app.palette_cursor {
-            lines.push(Line::from(vec![rev(format!(" > {} ", name))]));
+            lines.push(Line::from(vec![rev_themed(format!(" > {} ", name), th)]));
         } else {
             lines.push(Line::from(vec![plain("   "), plain(name)]));
         }
@@ -1498,7 +1557,11 @@ pub(super) fn draw_palette(f: &mut Frame, app: &mut App) {
     if matches.is_empty() {
         lines.push(Line::from(dim("   no matching commands", th)));
     }
-    let block = Block::default().borders(Borders::ALL).title(" commands ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.border_grey))
+        .style(th.surface_style())
+        .title(" commands ");
     let inner = block.inner(area);
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(lines), inner);
@@ -1511,13 +1574,15 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
         app.layout.overlay_rect = None;
         return;
     }
-    let w = root.width.saturating_sub(4).clamp(48, 70).min(root.width);
+    let w = root.width.saturating_sub(4).clamp(50, 74).min(root.width);
     let desired_h = (crate::ui::theme::THEME_PRESETS.len() as u16).saturating_add(5);
-    let h = desired_h.min(root.height.saturating_sub(2).max(8).min(root.height));
+    let max_h = root.height.saturating_sub(4).max(8).min(root.height);
+    let h = desired_h.min(max_h).max(8).min(root.height);
     let area = centered_rect(root, w, h);
     app.layout.overlay_rect = Some(area);
     let th = &app.theme;
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, th.surface_style());
 
     let list_h = area.height.saturating_sub(5) as usize;
     let total_matches = app.theme_matches.len();
@@ -1531,6 +1596,7 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(th.cyan).add_modifier(Modifier::BOLD))
+        .style(th.surface_style())
         .title(Span::styled(
             title,
             Style::default().fg(th.cyan).add_modifier(Modifier::BOLD),
@@ -1619,17 +1685,27 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
                 if list_w < 4 {
                     let marker = if is_selected { ">" } else { " " };
                     let text = ellipsize_right(&format!("{}{}", marker, clean_label), list_w);
-                    let span = if is_selected { rev(text) } else { plain(text) };
+                    let span = if is_selected {
+                        rev_themed(text, th)
+                    } else {
+                        plain(text)
+                    };
                     lines.push(Line::from(vec![span]));
                     continue;
                 }
-                let swatches = crate::ui::theme::Theme::by_id(preset.id)
-                    .unwrap_or_else(crate::ui::theme::Theme::default_palette)
-                    .swatches();
+                let preset_theme = crate::ui::theme::Theme::by_id(preset.id)
+                    .unwrap_or_else(crate::ui::theme::Theme::default_palette);
+                let swatches = preset_theme.swatches();
                 let clean_desc = sanitize_inline(preset.description);
-                let swatch_block_w = if list_w >= 16 { 8 } else { 0 };
+                let swatch_block_w = if list_w >= 20 {
+                    9
+                } else if list_w >= 16 {
+                    7
+                } else {
+                    0
+                };
                 let avail = list_w.saturating_sub(4 + swatch_block_w);
-                let label_col_w = 14.min(avail);
+                let label_col_w = 17.min(avail);
                 let label_text = ellipsize_right(&clean_label, label_col_w);
                 let label_len = label_text.chars().count();
                 let label_pad = " ".repeat(label_col_w.saturating_sub(label_len));
@@ -1645,22 +1721,17 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
 
                 let mut spans = Vec::new();
                 if is_selected {
-                    spans.push(rev("> "));
+                    spans.push(rev_themed("> ", th));
                     if is_saved {
-                        spans.push(Span::styled(
-                            "* ",
-                            Style::default()
-                                .fg(th.ok)
-                                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
-                        ));
+                        spans.push(Span::styled("* ", th.selected_accent_style(th.ok)));
                     } else {
-                        spans.push(rev("  "));
+                        spans.push(rev_themed("  ", th));
                     }
                     spans.push(Span::styled(
                         format!("{}{}", label_text, label_pad),
-                        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                        th.selection_bold_style(),
                     ));
-                    spans.push(rev(format!("{}{}", desc_text, desc_pad)));
+                    spans.push(rev_themed(format!("{}{}", desc_text, desc_pad), th));
                 } else {
                     spans.push(plain("  "));
                     if is_saved {
@@ -1680,12 +1751,21 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
                     }
                 }
                 if swatch_block_w > 0 {
-                    spans.push(plain(" "));
+                    let pill_bg = Style::default().bg(preset_theme.bg);
+                    if swatch_block_w == 9 {
+                        spans.push(Span::styled(" ", pill_bg));
+                    }
                     for (di, color) in swatches.into_iter().enumerate() {
                         if di > 0 {
-                            spans.push(plain(" "));
+                            spans.push(Span::styled(" ", pill_bg));
                         }
-                        spans.push(Span::styled("●", Style::default().fg(color)));
+                        spans.push(Span::styled(
+                            "●",
+                            Style::default().fg(color).bg(preset_theme.bg),
+                        ));
+                    }
+                    if swatch_block_w == 9 {
+                        spans.push(Span::styled(" ", pill_bg));
                     }
                 }
                 lines.push(Line::from(spans));
@@ -1732,6 +1812,7 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
     let area = centered_rect(root, w, h);
     app.layout.overlay_rect = Some(area);
     f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, app.theme.surface_style());
 
     let mut display_items: Vec<Option<usize>> = Vec::with_capacity(SETTINGS_ROWS.len() + 4);
     let mut prev_section: Option<&'static str> = None;
@@ -1768,6 +1849,7 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style)
+        .style(app.theme.surface_style())
         .title(Span::styled(title, border_style));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -1904,15 +1986,12 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
             let label_col = pad_right(&ellipsize_right(row.label(), label_budget), label_budget);
             let mut spans: Vec<Span<'static>> = Vec::new();
             if is_selected {
-                spans.push(rev("> "));
-                spans.push(Span::styled(
-                    label_col,
-                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED),
-                ));
+                spans.push(Span::styled("> ", th.selection_bold_style()));
+                spans.push(Span::styled(label_col, th.selection_bold_style()));
                 if is_editing {
                     spans.push(plain("  "));
                 } else {
-                    spans.push(rev("  "));
+                    spans.push(Span::styled("  ", th.selection_style()));
                 }
             } else {
                 spans.push(plain("  "));
@@ -1924,7 +2003,7 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
                 if value_w >= 4 {
                     let input_spans = text_input_spans(
                         &app.settings_table_input,
-                        Style::default().add_modifier(Modifier::BOLD),
+                        th.surface_style().add_modifier(Modifier::BOLD),
                         None,
                         None,
                         value_w - 4,
@@ -1939,7 +2018,7 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
                 } else {
                     let input_spans = text_input_spans(
                         &app.settings_table_input,
-                        Style::default().add_modifier(Modifier::BOLD),
+                        th.surface_style().add_modifier(Modifier::BOLD),
                         None,
                         None,
                         value_w,
@@ -1965,7 +2044,13 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
                 } else {
                     String::new()
                 };
-                let swatch_block_w = if value_w >= 16 { 8 } else { 0 };
+                let swatch_block_w = if value_w >= 20 {
+                    9
+                } else if value_w >= 16 {
+                    8
+                } else {
+                    0
+                };
                 let text_budget = value_w.saturating_sub(swatch_block_w);
                 let label_with_ov = if !ov_suffix.is_empty()
                     && preset_label.chars().count() + ov_suffix.chars().count() <= text_budget
@@ -1976,19 +2061,27 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
                 };
                 let label_padded = pad_right(&label_with_ov, text_budget);
                 let label_style = if is_selected {
-                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                    th.selection_bold_style()
                 } else {
                     Style::default()
                 };
                 spans.push(Span::styled(label_padded, label_style));
                 if swatch_block_w > 0 {
-                    spans.push(plain(" "));
+                    let pill_bg = Style::default().bg(th.bg);
+                    if swatch_block_w >= 9 {
+                        spans.push(Span::styled(" ", pill_bg));
+                    } else {
+                        spans.push(plain(" "));
+                    }
                     for (di, color) in swatches.into_iter().enumerate() {
                         if di > 0 {
-                            spans.push(plain(" "));
+                            spans.push(Span::styled(" ", pill_bg));
                         }
                         // Keep swatch dots non-reversed so true palette colors remain visible.
-                        spans.push(Span::styled("●", Style::default().fg(color)));
+                        spans.push(Span::styled("●", Style::default().fg(color).bg(th.bg)));
+                    }
+                    if swatch_block_w >= 9 {
+                        spans.push(Span::styled(" ", pill_bg));
                     }
                 }
             } else {
@@ -2091,7 +2184,7 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
                     ellipsize_right(&val_text, value_w)
                 };
                 let val_style = if is_selected {
-                    base_style.add_modifier(Modifier::REVERSED)
+                    th.selection_style().patch(base_style)
                 } else {
                     base_style
                 };

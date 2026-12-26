@@ -58,6 +58,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.layout.overlay_rect = None;
     app.layout.settings_table_row_rects.clear();
 
+    let canvas = app.theme.canvas_style();
+    if canvas != ratatui::style::Style::default() {
+        f.buffer_mut().set_style(root, canvas);
+    }
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([

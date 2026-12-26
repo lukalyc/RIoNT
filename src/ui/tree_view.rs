@@ -25,6 +25,7 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time
     };
     let block = Block::default()
         .borders(Borders::ALL)
+        .style(th.canvas_style())
         .border_style(border)
         .title(Span::styled(
             title,
@@ -127,14 +128,33 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time
                     spans
                 };
                 if selected {
-                    // Cursor marker takes the place of the first indent spaces;
-                    // REVERSED on every span inverts the entire row uniformly.
-                    spans[0] = bold("> ");
-                    for s in spans.iter_mut() {
-                        s.style = s.style.add_modifier(Modifier::REVERSED);
+                    if th.has_custom_selection() {
+                        // Cursor marker takes the place of the first indent spaces;
+                        // apply the theme's selection background uniformly across the row.
+                        spans[0] = Span::styled(
+                            "> ",
+                            Style::default()
+                                .fg(th.amber)
+                                .bg(th.selection_bg)
+                                .add_modifier(Modifier::BOLD),
+                        );
+                        for s in spans.iter_mut() {
+                            s.style = s.style.bg(th.selection_bg);
+                            if s.style.fg.is_none() {
+                                s.style = s.style.fg(th.selection_fg);
+                            }
+                        }
+                        ListItem::new(Line::from(spans)).style(th.selection_style())
+                    } else {
+                        // Cursor marker takes the place of the first indent spaces;
+                        // REVERSED on every span inverts the entire row uniformly.
+                        spans[0] = bold("> ");
+                        for s in spans.iter_mut() {
+                            s.style = s.style.add_modifier(Modifier::REVERSED);
+                        }
+                        ListItem::new(Line::from(spans))
+                            .style(Style::default().add_modifier(Modifier::REVERSED))
                     }
-                    ListItem::new(Line::from(spans))
-                        .style(Style::default().add_modifier(Modifier::REVERSED))
                 } else {
                     ListItem::new(Line::from(spans))
                 }

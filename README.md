@@ -13,7 +13,7 @@ A keyboard-first NetworkTables (NT4) dashboard for FRC (with optional additive m
 - **Inline editing & `SendableChooser` picker** — full-precision pre-fill (untouched `Enter` is a no-op), boolean shorthands (`t`/`f`, `1`/`0`, `on`/`off`, `yes`/`no`), cursor editing in every modal, and a scrollable option picker for WPILib `String Chooser` topics/folders.
 - **Command palette & presets** — fuzzy action runner (`:` / `Ctrl-P`) and numbered preset slots (`1`–`9`) with undo (`u`).
 - **Resilient NT4 networking & cross-platform builds** — NT 4.1 negotiation with NT 4.0 fallback, active dead-link detection, reconnect stale-topic reconciliation, ANSI/control-character sanitization, and prebuilt binaries for Windows, macOS (Intel & Apple Silicon), and Linux (x86_64 & ARM64).
-- **Configurable UI & additive mouse** — in-app Settings Table (`,`) for pane splits, theme, mouse, field, navigation, and system settings; 9 built-in themes with live-preview picker (`Theme: Select Theme`); `#RRGGBB` color overrides in `config.json`; and opt-out mouse support (`ui.mouse: false`).
+- **Configurable UI & additive mouse** — in-app Settings Table (`,`) for pane splits, theme, mouse, field, navigation, and system settings; 16 built-in themes (dark, colorblind-safe, retro/neon, and light) with full-surface backgrounds/cards/HUD/selection and live-preview picker (`Theme: Select Theme`); `#RRGGBB` color overrides in `config.json`; and opt-out mouse support (`ui.mouse: false`).
 
 ## Installation
 
@@ -231,8 +231,9 @@ range):
 
 - `tree_width_pct` (`20`–`60`, default `35`) and `tree_height_pct` (`30`–`85`,
   default `70`): topic-tree split percentages (editable in-app via `,` or in `config.json`).
-- `theme`: built-in preset — `"default"`, `"colorblind"` (Okabe-Ito colorblind-safe), `"nord"`, `"dracula"`, `"catppuccin"`, `"tokyo-night"`, `"monokai"`, `"solarized"`, or `"high-contrast"`. Selectable in-app with live preview via `Theme: Select Theme`.
+- `theme`: built-in preset — `"default"`, `"colorblind"` (Okabe-Ito colorblind-safe), `"gruvbox"`, `"nord"`, `"dracula"`, `"catppuccin"`, `"catppuccin-latte"` (light), `"tokyo-night"`, `"monokai"`, `"solarized"`, `"solarized-light"` (light), `"rose-pine"`, `"cyberpunk"`, `"matrix"`, `"amber-crt"`, or `"high-contrast"`. Every preset except `"default"` and `"colorblind"` applies full-surface theming (canvas background, card/modal surfaces, HUD/status ribbon, and selection highlights). Selectable in-app with live preview via `Theme: Select Theme`.
 - `colors`: optional per-slot `"#RRGGBB"` hex overrides (for example
+  `bg`, `surface`, `hud_bg`, `fg`, `selection_bg`, `selection_fg`,
   `muted`, `border_grey`, `mark_grey`, `field_perimeter`, `field_blue`,
   `field_red`, `robot_blue`, `robot_red`, `amber`, `cyan`, `ok`, `err`,
   `warn`, `bool_false`).
@@ -249,7 +250,7 @@ Recent command palette (`:` / `Ctrl-P`) additions include:
 - `Copy Active Topic Value` — copies the active topic's raw value to your clipboard.
 - `Tree: Collapse All` / `Tree: Expand All` — folds or expands every folder in the topic tree.
 - `Tree: Toggle Internal Topics` — hides or shows internal metadata topics (`/.schema/*`, `.type`, etc.) in the tree, search, and glob expansion while still ingesting them for struct decoding and choosers (session-only, off by default); when enabled, the tree header reads `TOPIC TREE (internal hidden)`.
-- `Theme: Select Theme` — opens a live-preview theme picker with color swatches across all 9 built-in presets (`default`, `colorblind`, `nord`, `dracula`, `catppuccin`, `tokyo-night`, `monokai`, `solarized`, `high-contrast`); arrow keys, `Tab`/`Shift+Tab`, `Ctrl+N`/`Ctrl+P`, or the mouse wheel preview changes immediately over the dashboard, `Enter` saves to `config.json`, and `Esc`, `Ctrl+C`, or clicking outside reverts cleanly.
+- `Theme: Select Theme` — opens a live-preview theme picker with background-tinted color swatch pills across all 16 built-in presets (`default`, `colorblind`, `gruvbox`, `nord`, `dracula`, `catppuccin`, `catppuccin-latte`, `tokyo-night`, `monokai`, `solarized`, `solarized-light`, `rose-pine`, `cyberpunk`, `matrix`, `amber-crt`, `high-contrast`); arrow keys, `Tab`/`Shift+Tab`, `Ctrl+N`/`Ctrl+P`, or the mouse wheel preview full-surface changes (background, card/modal surfaces, HUD/status ribbon, and selection highlights) immediately over the dashboard, `Enter` saves to `config.json`, and `Esc`, `Ctrl+C`, or clicking outside reverts cleanly.
 - `Settings: Open Settings Table` (`,`) — opens an interactive, grouped table for editing theme (cycles live or `Enter` for the Theme Picker), pane splits (`tree_width_pct`, `tree_height_pct`), mouse capture, field alliance, built-in field map, robot footprint, pose trail and internal-topic visibility (session-only), external editor, SSH user, restart command, and opening `config.json` (`j`/`k` move, `h`/`l` adjust, `Enter` edit/toggle, `r` reset to default, `Esc` close; mouse clicks and wheel supported).
 - `Settings: Set External Editor` — sets `system.editor` in `config.json` (accepts a path or command with arguments; leave blank to reset to the system default `$VISUAL`, then `$EDITOR`).
 - `Settings: Open Configuration` — opens `config.json` with `system.editor` (or `$VISUAL` / `$EDITOR` when unset). Before launching, RIONT shows a warning confirmation modal explaining that opening the editor will suspend RIONT until it closes (`y`/`Enter` opens, `e` changes the editor, `n`/`Esc` cancels). If no editor is configured and neither `$VISUAL` nor `$EDITOR` is set, RIONT stays open and reports an error toast.

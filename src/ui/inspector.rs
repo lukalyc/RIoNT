@@ -14,6 +14,7 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
     let th = &app.theme;
     let block = Block::default()
         .borders(Borders::ALL)
+        .style(th.canvas_style())
         .border_style(Style::default().fg(th.border_grey))
         .title(Span::styled(" INSPECT ", Style::default().fg(th.muted)));
     let inner = block.inner(area);
@@ -197,7 +198,7 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
         }
     }
 
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines).style(th.canvas_style()), inner);
 }
 
 /// Right-ellipsize to fit within `width` display chars (`""` at 0, `"…"` at 1).
