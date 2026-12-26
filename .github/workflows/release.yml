@@ -131,6 +131,9 @@ jobs:
   screenshots:
     needs: [binaries, release]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-screenshots
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
@@ -141,11 +144,49 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: check tag ancestry against master
+      - name: check tag ancestry and version against master
         id: check
+        env:
+          TAG_SHA: ${{ github.sha }}
+          TAG_NAME: ${{ github.ref_name }}
         run: |
-          if ! git merge-base --is-ancestor "${{ github.sha }}" HEAD; then
-            echo "Tag ${{ github.ref_name }} is not an ancestor of master; skipping README screenshot update."
+          set +e
+          git merge-base --is-ancestor "$TAG_SHA" HEAD
+          rc=$?
+          set -e
+          if [ "$rc" -eq 1 ]; then
+            echo "Tag $TAG_NAME is not an ancestor of master; skipping README screenshot update."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            echo "ERROR: git merge-base failed (exit $rc) checking $TAG_SHA against master." >&2
+            exit "$rc"
+          fi
+
+          VERSION="${TAG_NAME#v}"
+          IS_OLDER=$(python3 - "$VERSION" <<'PYEOF'
+          import pathlib, re, sys
+
+          tag_ver_str = sys.argv[1]
+          tag_m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", tag_ver_str)
+          if not tag_m:
+              sys.exit(f"ERROR: cannot parse release tag version {tag_ver_str!r}")
+          tag_ver = tuple(int(p) for p in tag_m.groups())
+
+          cargo_text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          cargo_m = re.search(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', cargo_text, re.MULTILINE)
+          if not cargo_m:
+              sys.exit("ERROR: cannot parse version from master Cargo.toml")
+          master_ver = tuple(int(p) for p in cargo_m.groups())
+
+          if tag_ver < master_ver:
+              print(f"Tag v{tag_ver_str} is older than master Cargo.toml v{'.'.join(map(str, master_ver))}; skipping README screenshot update.", file=sys.stderr)
+              print("older", end="")
+          else:
+              print("current", end="")
+          PYEOF
+          )
+          if [ "$IS_OLDER" = "older" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -168,23 +209,27 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: riont-x86_64-unknown-linux-gnu
-          path: dist-bin
+          path: ${{ runner.temp }}/dist-bin
 
       - name: regenerate README screenshots
         if: steps.check.outputs.skip != 'true'
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          DIST_BIN: ${{ runner.temp }}/dist-bin
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          tar -xzf "dist-bin/riont-$VERSION-x86_64-linux-gnu.tar.gz" -C dist-bin
-          BIN=$(find dist-bin -type f -name riont -print -quit)
-          [ -n "$BIN" ] && [ -x "$BIN" ] || { echo "ERROR: extracted executable riont binary not found in dist-bin" >&2; exit 1; }
+          VERSION="${TAG_NAME#v}"
+          tar -xzf "$DIST_BIN/riont-$VERSION-x86_64-linux-gnu.tar.gz" -C "$DIST_BIN"
+          BIN=$(find "$DIST_BIN" -type f -name riont -print -quit)
+          [ -n "$BIN" ] && [ -x "$BIN" ] || { echo "ERROR: extracted executable riont binary not found in $DIST_BIN" >&2; exit 1; }
           python scripts/screenshot.py --binary "$BIN" --out-dir docs
 
       - name: commit and push updated screenshots
         if: steps.check.outputs.skip != 'true'
         env:
+          TAG_NAME: ${{ github.ref_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${TAG_NAME#v}"
           if git diff --quiet docs/screenshot-main.png docs/screenshot-field.png docs/screenshot-palette.png; then
             echo "No README screenshot changes detected."
             exit 0
@@ -199,8 +244,10 @@ jobs:
           fi
           echo "Direct push to master failed; falling back to pull request."
           git rebase --abort 2>/dev/null || true
+          git commit --amend -m "docs(screenshots): regenerate README screenshots for v$VERSION"
           BRANCH="chore/screenshots-v$VERSION"
           git checkout -B "$BRANCH"
+          git fetch origin "$BRANCH" 2>/dev/null || true
           git push --force-with-lease -u origin "$BRANCH"
           EXISTING_PR=$(gh pr list --base master --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
           if [ -n "$EXISTING_PR" ]; then

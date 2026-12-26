@@ -89,9 +89,14 @@ jobs:
       - name: run contract harness
         run: python test/harness.py
       - name: generate README screenshot previews
-        run: python scripts/screenshot.py --out-dir /tmp/riont-screenshots-ci
+        env:
+          OUT_DIR: ${{ runner.temp }}/riont-screenshots-ci
+        run: python scripts/screenshot.py --out-dir "$OUT_DIR"
       - uses: actions/upload-artifact@v4
         with:
           name: readme-screenshots-preview
-          path: /tmp/riont-screenshots-ci/*.png
+          path: ${{ runner.temp }}/riont-screenshots-ci/*.png
           retention-days: 7
+      - name: summarize screenshot preview artifact
+        run: |
+          echo "Uploaded artifact \`readme-screenshots-preview\` containing \`screenshot-main.png\`, \`screenshot-field.png\`, and \`screenshot-palette.png\`." >> "$GITHUB_STEP_SUMMARY"

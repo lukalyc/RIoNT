@@ -38,6 +38,8 @@ PORT = 5814
 TARGET = f"{HOST}:{PORT}"
 COLS, ROWS = 128, 36
 
+TOAST_TAGS = ("[SUCCESS]", "[INFO]", "[WARN]", "[ERROR]")
+
 # --- terminal palette (gruvbox-dark, matches the app's own constants) -----
 BG = (0x1D, 0x20, 0x21)
 FG = (0xEB, 0xDB, 0xB2)
@@ -89,17 +91,24 @@ MONO_CANDIDATES = (
     "DejaVuSansMono.ttf",
     "LiberationMono-Regular.ttf",
     "FreeMono.ttf",
+    "Menlo.ttc",
+    "Monaco.ttf",
+    "consola.ttf",
 )
 BOLD_CANDIDATES = (
     "DejaVuSansMono-Bold.ttf",
     "LiberationMono-Bold.ttf",
     "FreeMonoBold.ttf",
+    "Menlo.ttc",
+    "consolab.ttf",
 )
 BRAILLE_CANDIDATES = (
     "NotoSansSymbols2-Regular.ttf",
     "DejaVuSans.ttf",
     "FreeMono.ttf",
     "unifont.otf",
+    "Apple Braille.ttf",
+    "seguisym.ttf",
 )
 FONT_SEARCH_DIRS = (
     "/usr/share/fonts",
@@ -113,22 +122,31 @@ FONT_SEARCH_DIRS = (
 )
 
 MONO_HINT = (
-    "Install fonts-dejavu-core (Debian/Ubuntu) or dejavu-sans-mono-fonts "
-    "(Fedora/RHEL)."
+    "Linux: install fonts-dejavu-core (Debian/Ubuntu) or dejavu-sans-mono-fonts "
+    "(Fedora/RHEL). macOS: Menlo/Monaco should be preinstalled. "
+    "Windows: Consolas should be preinstalled."
 )
 BRAILLE_HINT = (
-    "Install fonts-noto-core or fonts-dejavu-core (Debian/Ubuntu)."
+    "Linux: install fonts-noto-core or fonts-dejavu-core (Debian/Ubuntu). "
+    "macOS: Apple Braille should be preinstalled. "
+    "Windows: Segoe UI Symbol should be preinstalled."
 )
+
+# Keep botpose_wpiblue LAST so TAB + G + f always lands on the field pose card.
+SHOWCASE_TOPICS = [
+    "SmartDashboard/Battery Voltage",
+    "SmartDashboard/Shooter RPM",
+    "SmartDashboard/kP",
+    "SmartDashboard/Compressor Enabled",
+    "SmartDashboard/Autonomous Routine",
+    "Swerve/Module Velocities",
+    "Swerve/Wheel Faults",
+    "SmartDashboard/botpose_wpiblue",
+]
 
 SHOWCASE_CONFIG = {
     "last_target": TARGET,
-    "last_view": [
-        "SmartDashboard/Battery Voltage",
-        "SmartDashboard/Shooter RPM",
-        "SmartDashboard/kP",
-        "SmartDashboard/Compressor Enabled",
-        "SmartDashboard/botpose_wpiblue",
-    ],
+    "last_view": list(SHOWCASE_TOPICS),
     "saved_targets": [
         {"name": "Simulation", "ip": "127.0.0.1:5810"},
         {"name": "USB Tether", "ip": "172.22.11.2"},
@@ -136,13 +154,7 @@ SHOWCASE_CONFIG = {
     "preset_slots": {
         "1": {
             "name": "Match",
-            "topics": [
-                "SmartDashboard/Battery Voltage",
-                "SmartDashboard/Shooter RPM",
-                "SmartDashboard/kP",
-                "SmartDashboard/Compressor Enabled",
-                "SmartDashboard/botpose_wpiblue",
-            ],
+            "topics": list(SHOWCASE_TOPICS),
         },
         "2": {
             "name": "Swerve",
@@ -165,7 +177,7 @@ SHOWCASE_CONFIG = {
 
 
 class CaptureError(RuntimeError):
-    """Raised when a deterministic capture assertion fails."""
+    """Raised when validation, environment setup, or a capture assertion fails."""
 
 
 def _index_fonts():
@@ -183,18 +195,24 @@ def _index_fonts():
     return found, found_ci
 
 
-def find_font(candidates, label, install_hint, index=None):
-    """Resolve the highest-priority font file from `candidates`."""
+def iter_fonts(candidates, index=None):
+    """Yield unique matching font paths in `candidates` priority order."""
     if index is None:
         index = _index_fonts()
     found, found_ci = index
+    seen = set()
     for name in candidates:
-        if name in found:
-            return found[name]
-        lower = name.lower()
-        if lower in found_ci:
-            return found_ci[lower]
-    raise RuntimeError(
+        path = found.get(name) or found_ci.get(name.lower())
+        if path is not None and path not in seen:
+            seen.add(path)
+            yield path
+
+
+def find_font(candidates, label, install_hint, index=None):
+    """Resolve the highest-priority font file from `candidates`."""
+    for path in iter_fonts(candidates, index=index):
+        return path
+    raise CaptureError(
         f"missing {label} font (tried: {', '.join(candidates)}). {install_hint}"
     )
 
@@ -216,25 +234,46 @@ def _measure_braille_offset(font, cell_w, cell_h):
     return dx, dy, bw, bh
 
 
+def _load_braille_font(candidates, cell_w, cell_h, index):
+    """Pick the first candidate font that loads and renders non-empty \u28ff."""
+    tried = []
+    for path in iter_fonts(candidates, index=index):
+        tried.append(path)
+        try:
+            size = FONT_SIZE * SCALE
+            font = ImageFont.truetype(path, size)
+            dx, dy, bw, bh = _measure_braille_offset(font, cell_w, cell_h)
+            if bw <= 0 or bh <= 0:
+                continue
+            if bw > cell_w or bh > cell_h:
+                fit = min((cell_w - 2) / max(1, bw), (cell_h - 2) / max(1, bh))
+                size = max(8, int(size * fit))
+                font = ImageFont.truetype(path, size)
+                dx, dy, bw, bh = _measure_braille_offset(font, cell_w, cell_h)
+                if bw <= 0 or bh <= 0:
+                    continue
+            return font, dx, dy
+        except OSError:
+            continue
+    raise CaptureError(
+        f"missing usable braille font rendering \\u28ff "
+        f"(candidates: {', '.join(candidates)}; tried: {', '.join(tried) or 'none'}). "
+        f"{BRAILLE_HINT}"
+    )
+
+
 def load_fonts():
     """Discover and load regular mono, bold mono, and braille fonts."""
     index = _index_fonts()
     mono_path = find_font(MONO_CANDIDATES, "regular monospace", MONO_HINT, index)
     bold_path = find_font(BOLD_CANDIDATES, "bold monospace", MONO_HINT, index)
-    braille_path = find_font(BRAILLE_CANDIDATES, "braille", BRAILLE_HINT, index)
 
     cell_w, cell_h = CELL_W * SCALE, CELL_H * SCALE
     regular = ImageFont.truetype(mono_path, FONT_SIZE * SCALE)
     bold = ImageFont.truetype(bold_path, FONT_SIZE * SCALE)
-
-    braille_size = FONT_SIZE * SCALE
-    braille = ImageFont.truetype(braille_path, braille_size)
-    braille_dx, braille_dy, bw, bh = _measure_braille_offset(braille, cell_w, cell_h)
-    if bw > cell_w or bh > cell_h:
-        fit = min((cell_w - 2) / max(1, bw), (cell_h - 2) / max(1, bh))
-        braille_size = max(8, int(braille_size * fit))
-        braille = ImageFont.truetype(braille_path, braille_size)
-        braille_dx, braille_dy, _, _ = _measure_braille_offset(braille, cell_w, cell_h)
+    braille, braille_dx, braille_dy = _load_braille_font(
+        BRAILLE_CANDIDATES, cell_w, cell_h, index
+    )
 
     return {
         "regular": regular,
@@ -268,12 +307,14 @@ def color(spec, is_bg=False):
     return BG if is_bg else FG
 
 
-def _snapshot_cells(screen, lock=None):
+def _snapshot_frame(screen, lock=None):
+    """Capture `(display_lines, cells)` atomically under `lock`."""
     def read():
-        rows = []
+        lines = list(screen.display)
+        cells = []
         for y in range(ROWS):
             row_buf = screen.buffer[y]
-            rows.append(
+            cells.append(
                 [
                     (
                         cell.data,
@@ -286,7 +327,7 @@ def _snapshot_cells(screen, lock=None):
                     for cell in (row_buf[x] for x in range(COLS))
                 ]
             )
-        return rows
+        return lines, cells
 
     if lock is not None:
         with lock:
@@ -301,12 +342,13 @@ def _snapshot_lines(screen, lock=None):
     return list(screen.display)
 
 
-def find_box_bounds(screen, title_substr, pad_x=2, pad_y=1, lock=None):
+def find_box_bounds(screen, title_substr, pad_x=2, pad_y=1, lock=None, lines=None):
     """Locate the enclosing plain box-drawing rectangle containing `title_substr`
     on its top border, and return clamped inclusive-exclusive cell bounds
     `(x0, y0, x1, y1)`. Falls back to full screen with a warning if not found.
     """
-    lines = _snapshot_lines(screen, lock)
+    if lines is None:
+        lines = _snapshot_lines(screen, lock)
     stop_left = frozenset(("┐", "│", "┘", "└"))
     stop_right = frozenset(("┌", "│", "┘", "└"))
 
@@ -369,11 +411,12 @@ def find_box_bounds(screen, title_substr, pad_x=2, pad_y=1, lock=None):
     return (0, 0, COLS, ROWS)
 
 
-def render_png(screen, path, crop_cells=None, fonts=None, lock=None):
-    """Render `screen` (optionally cropped to cell bounds) to a PNG file."""
+def render_png(screen, path, crop_cells=None, fonts=None, lock=None, cells=None):
+    """Render `screen` (or pre-snapshotted `cells`) optionally cropped to a PNG."""
     if fonts is None:
         fonts = load_fonts()
-    cells = _snapshot_cells(screen, lock)
+    if cells is None:
+        _lines, cells = _snapshot_frame(screen, lock)
 
     cell_w, cell_h = CELL_W * SCALE, CELL_H * SCALE
     w, h = COLS * cell_w, ROWS * cell_h
@@ -456,11 +499,27 @@ def parse_args(argv=None):
 
 def validate_binary(binary_path):
     if not os.path.exists(binary_path):
-        raise SystemExit(f"error: binary does not exist: {binary_path}")
+        raise CaptureError(f"binary does not exist: {binary_path}")
     if not os.path.isfile(binary_path):
-        raise SystemExit(f"error: binary path is not a file: {binary_path}")
+        raise CaptureError(f"binary path is not a file: {binary_path}")
     if os.name != "nt" and not os.access(binary_path, os.X_OK):
-        raise SystemExit(f"error: binary is not executable: {binary_path}")
+        raise CaptureError(f"binary is not executable: {binary_path}")
+
+
+def validate_out_dir(out_dir):
+    if os.path.exists(out_dir) and not os.path.isdir(out_dir):
+        raise CaptureError(f"output path exists and is not a directory: {out_dir}")
+
+
+def ensure_port_free(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=0.2):
+            pass
+    except OSError:
+        return
+    raise CaptureError(
+        f"port {host}:{port} is already in use; stop the existing NT4 server and retry"
+    )
 
 
 def wait_for_server(server, host, port, timeout=10.0):
@@ -508,6 +567,11 @@ def tree_cursor_row(lines):
     return None
 
 
+def has_toast(lines):
+    """Return True if any transient toast box tag is currently rendered."""
+    return any(tag in ln for ln in lines for tag in TOAST_TAGS)
+
+
 def verify_outputs(paths):
     for path in paths:
         if not os.path.isfile(path):
@@ -518,8 +582,19 @@ def verify_outputs(paths):
                 f"screenshot unexpectedly small ({size} bytes): {path}"
             )
         with Image.open(path) as img:
+            if img.format != "PNG":
+                raise CaptureError(
+                    f"unexpected image format {img.format!r} (expected PNG): {path}"
+                )
             dims = img.size
             img.verify()
+        # Re-open after verify() to force a full pixel decode.
+        with Image.open(path) as img:
+            if img.format != "PNG":
+                raise CaptureError(
+                    f"unexpected image format {img.format!r} (expected PNG): {path}"
+                )
+            img.load()
         print(
             f"verified {path}: {dims[0]}x{dims[1]}, {size} bytes",
             flush=True,
@@ -551,19 +626,34 @@ def _stop_process(proc, label, graceful_wait=2.0):
 
 def run_capture(binary, out_dir):
     if not os.path.isfile(SERVER):
-        raise SystemExit(f"error: test server script not found: {SERVER}")
+        raise CaptureError(f"test server script not found: {SERVER}")
 
+    validate_out_dir(out_dir)
+    ensure_port_free(HOST, PORT)
     fonts = load_fonts()
-    os.makedirs(out_dir, exist_ok=True)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        raise CaptureError(f"failed to create output directory {out_dir}: {exc}") from exc
 
-    main_png = os.path.join(out_dir, "screenshot-main.png")
-    field_png = os.path.join(out_dir, "screenshot-field.png")
-    palette_png = os.path.join(out_dir, "screenshot-palette.png")
+    names = (
+        "screenshot-main.png",
+        "screenshot-field.png",
+        "screenshot-palette.png",
+    )
 
-    with tempfile.TemporaryDirectory(prefix="riont-screenshot-") as tmpdir:
+    with tempfile.TemporaryDirectory(
+        prefix="riont-screenshot-"
+    ) as tmpdir, tempfile.TemporaryDirectory(
+        prefix=".riont-screenshot-stage-", dir=out_dir
+    ) as stage_dir:
         cfg_path = os.path.join(tmpdir, "config.json")
         server_log_path = os.path.join(tmpdir, "server.log")
         riont_log_path = os.path.join(tmpdir, "riont.log")
+
+        staged_main, staged_field, staged_palette = (
+            os.path.join(stage_dir, name) for name in names
+        )
 
         with open(cfg_path, "w", encoding="utf-8") as fh:
             json.dump(SHOWCASE_CONFIG, fh, indent=2)
@@ -571,15 +661,19 @@ def run_capture(binary, out_dir):
         server = None
         proc = None
         reader_thread = None
+        reader_error = [None]
         recent_keys = []
         screen = pyte.Screen(COLS, ROWS)
         stream = pyte.Stream()
         stream.attach(screen)
         lock = threading.Lock()
-        decoder = codecs.getincrementaldecoder("utf-8")()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
         def get_lines():
             return _snapshot_lines(screen, lock)
+
+        def get_snapshot():
+            return _snapshot_frame(screen, lock)
 
         def get_text():
             return "\n".join(get_lines())
@@ -588,6 +682,10 @@ def run_capture(binary, out_dir):
             print("\n" + "=" * 78, file=sys.stderr)
             print(f"SCREENSHOT CAPTURE FAILED: {desc}", file=sys.stderr)
             print(f"recent keys: {recent_keys[-20:]}", file=sys.stderr)
+            if reader_error[0] is not None:
+                print(
+                    f"reader thread error: {reader_error[0]!r}", file=sys.stderr
+                )
             print("---- screen buffer ----", file=sys.stderr)
             for ln in get_lines():
                 print(f"|{ln}|", file=sys.stderr)
@@ -607,6 +705,8 @@ def run_capture(binary, out_dir):
             while True:
                 if pred():
                     return True
+                if reader_error[0] is not None:
+                    return False
                 if proc is not None and proc.poll() is not None:
                     return pred()
                 if time.time() >= end:
@@ -617,7 +717,9 @@ def run_capture(binary, out_dir):
             if wait(pred, timeout=timeout):
                 return
             suffix = ""
-            if proc is not None and proc.poll() is not None:
+            if reader_error[0] is not None:
+                suffix = f" (reader error: {reader_error[0]})"
+            elif proc is not None and proc.poll() is not None:
                 suffix = f" (riont exited with code {proc.returncode})"
             dump_failure(f"{desc}{suffix}")
             raise CaptureError(f"{desc}{suffix}")
@@ -630,6 +732,26 @@ def run_capture(binary, out_dir):
             except OSError as exc:
                 dump_failure(f"failed sending key {keys!r}: {exc}")
                 raise CaptureError(f"failed sending key {keys!r}: {exc}") from exc
+
+        def step_tree_until(target_label, desc):
+            def on_target():
+                return any(
+                    "> " in ln and target_label in ln
+                    for ln in tree_pane_lines(get_lines())
+                )
+
+            for _ in range(10):
+                if on_target():
+                    break
+                prev_row = tree_cursor_row(get_lines())
+                send("j")
+                wait(
+                    lambda r=prev_row: (
+                        on_target() or tree_cursor_row(get_lines()) != r
+                    ),
+                    timeout=0.5,
+                )
+            require(on_target, desc, timeout=3.0)
 
         try:
             with open(server_log_path, "w", encoding="utf-8") as server_log, open(
@@ -663,64 +785,57 @@ def run_capture(binary, out_dir):
                 )
 
                 def reader():
-                    while True:
-                        chunk = proc.stdout.read1(65536)
-                        if not chunk:
-                            break
-                        decoded = decoder.decode(chunk)
-                        if decoded:
-                            with lock:
-                                stream.feed(decoded)
+                    try:
+                        while True:
+                            chunk = proc.stdout.read1(65536)
+                            if not chunk:
+                                break
+                            decoded = decoder.decode(chunk)
+                            if decoded:
+                                with lock:
+                                    stream.feed(decoded)
+                    except Exception as exc:
+                        reader_error[0] = exc
 
                 reader_thread = threading.Thread(target=reader, daemon=True)
                 reader_thread.start()
 
-                # 1. Connected with live telemetry and Hz samples.
+                # 1. Connected with live telemetry and Hz samples (single snapshot).
+                def connected_ready():
+                    lines = get_lines()
+                    text = "\n".join(lines)
+                    return (
+                        "[CONNECTED (" in lines[0]
+                        and "SmartDashboard" in text
+                        and "Hz" in text
+                    )
+
                 require(
-                    lambda: (
-                        "[CONNECTED (" in get_lines()[0]
-                        and "SmartDashboard" in get_text()
-                        and "Hz" in get_text()
-                    ),
+                    connected_ready,
                     "connected with SmartDashboard telemetry and Hz",
                     timeout=20.0,
                 )
 
-                # 2. Activate preset slot 1 ([1:Match]).
+                # 2. Activate preset slot 1 ([1:Match]) and return focus to Tree.
+                # load_preset_slot moves focus to Watchlist, so send TAB back.
                 send("1")
                 require(
-                    lambda: (
-                        "[1:Match]" in get_lines()[0] or "Match" in get_lines()[0]
-                    ),
+                    lambda: "[1:Match]" in get_lines()[0],
                     "preset slot 1 ([1:Match]) active in HUD",
                     timeout=5.0,
                 )
-
-                # 3. Position tree cursor on SmartDashboard, expand, and select a topic.
-                def on_smart_dashboard():
-                    return any(
-                        "> " in ln and "SmartDashboard" in ln
-                        for ln in tree_pane_lines(get_lines())
-                    )
-
-                for _ in range(10):
-                    if on_smart_dashboard():
-                        break
-                    prev_row = tree_cursor_row(get_lines())
-                    send("j")
-                    wait(
-                        lambda r=prev_row: (
-                            on_smart_dashboard()
-                            or tree_cursor_row(get_lines()) != r
-                        ),
-                        timeout=0.5,
-                    )
+                send("TAB")
                 require(
-                    on_smart_dashboard,
-                    "tree cursor positioned on SmartDashboard",
-                    timeout=3.0,
+                    lambda: tree_cursor_row(get_lines()) is not None,
+                    "focus returned to TOPIC TREE with visible cursor row",
+                    timeout=5.0,
                 )
 
+                # 3. Expand SmartDashboard and select live Battery Voltage topic.
+                step_tree_until(
+                    "SmartDashboard",
+                    "tree cursor positioned on SmartDashboard",
+                )
                 send("l")
                 require(
                     lambda: any(
@@ -730,12 +845,9 @@ def run_capture(binary, out_dir):
                     "Battery Voltage visible in expanded SmartDashboard subtree",
                     timeout=5.0,
                 )
-
-                prev_row = tree_cursor_row(get_lines())
-                send("j")
-                wait(
-                    lambda r=prev_row: tree_cursor_row(get_lines()) != r,
-                    timeout=1.0,
+                step_tree_until(
+                    "Battery Voltage",
+                    "tree cursor positioned on live Battery Voltage topic",
                 )
                 require(
                     lambda: all(
@@ -746,17 +858,24 @@ def run_capture(binary, out_dir):
                     timeout=5.0,
                 )
 
-                # Let Hz rates and pose trail dots stabilize.
+                # Let Hz rates and pose trail dots stabilize, and wait for toast to clear.
                 time.sleep(2.5)
                 require(
-                    lambda: all(
-                        tok in get_text()
-                        for tok in ("SmartDashboard", "INSPECT", "WATCHLIST")
-                    ),
-                    "main dashboard panes visible",
-                    timeout=5.0,
+                    lambda: not has_toast(get_lines()),
+                    "transient toast cleared before main screenshot",
+                    timeout=8.0,
                 )
-                render_png(screen, main_png, fonts=fonts, lock=lock)
+                main_lines, main_cells = get_snapshot()
+                main_text = "\n".join(main_lines)
+                if not all(
+                    tok in main_text
+                    for tok in ("SmartDashboard", "INSPECT", "WATCHLIST")
+                ) or has_toast(main_lines):
+                    dump_failure("main dashboard panes visible without toast")
+                    raise CaptureError("main dashboard panes visible without toast")
+                render_png(
+                    screen, staged_main, fonts=fonts, cells=main_cells
+                )
 
                 # 4. Enlarged field view: focus Watchlist, jump to pose card, press f.
                 send("TAB")
@@ -770,15 +889,21 @@ def run_capture(binary, out_dir):
                     timeout=8.0,
                 )
                 time.sleep(0.6)
+                require(
+                    lambda: not has_toast(get_lines()),
+                    "transient toast cleared before field screenshot",
+                    timeout=8.0,
+                )
+                field_lines, field_cells = get_snapshot()
                 field_bounds = find_box_bounds(
-                    screen, "FIELD VIEW", pad_x=1, pad_y=1, lock=lock
+                    screen, "FIELD VIEW", pad_x=1, pad_y=1, lines=field_lines
                 )
                 render_png(
                     screen,
-                    field_png,
+                    staged_field,
                     crop_cells=field_bounds,
                     fonts=fonts,
-                    lock=lock,
+                    cells=field_cells,
                 )
 
                 # 5. Command palette filtered to "set".
@@ -806,31 +931,34 @@ def run_capture(binary, out_dir):
                     timeout=5.0,
                 )
                 time.sleep(0.15)
+                palette_lines, palette_cells = get_snapshot()
                 palette_bounds = find_box_bounds(
-                    screen, "commands", pad_x=2, pad_y=1, lock=lock
+                    screen, " commands ", pad_x=2, pad_y=1, lines=palette_lines
                 )
                 render_png(
                     screen,
-                    palette_png,
+                    staged_palette,
                     crop_cells=palette_bounds,
                     fonts=fonts,
-                    lock=lock,
+                    cells=palette_cells,
                 )
         finally:
-            if proc is not None and proc.poll() is None and proc.stdin is not None:
-                try:
-                    proc.stdin.write(b"ESC\nESC\nq\n")
-                    proc.stdin.flush()
-                except OSError:
-                    pass
+            if proc is not None and proc.stdin is not None:
+                if proc.poll() is None:
+                    try:
+                        proc.stdin.write(b"ESC\nESC\nq\n")
+                        proc.stdin.flush()
+                    except OSError:
+                        pass
                 try:
                     proc.stdin.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
-                try:
-                    proc.wait(timeout=2.0)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=2.0)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
             _stop_process(proc, "riont", graceful_wait=3.0)
             _stop_process(server, "test server", graceful_wait=5.0)
             if reader_thread is not None:
@@ -843,20 +971,24 @@ def run_capture(binary, out_dir):
                 except (OSError, ValueError):
                     pass
 
-    verify_outputs((main_png, field_png, palette_png))
+        # Validate all staged PNGs completely before promoting any into out_dir.
+        verify_outputs((staged_main, staged_field, staged_palette))
+        for name in names:
+            src = os.path.join(stage_dir, name)
+            dst = os.path.join(out_dir, name)
+            os.replace(src, dst)
+            print(f"promoted {dst}", flush=True)
 
 
 def main(argv=None):
     args = parse_args(argv)
     binary = os.path.abspath(args.binary)
     out_dir = os.path.abspath(args.out_dir)
-    validate_binary(binary)
     try:
+        validate_binary(binary)
+        validate_out_dir(out_dir)
         run_capture(binary, out_dir)
     except CaptureError as exc:
-        print(f"error: {exc}", file=sys.stderr, flush=True)
-        sys.exit(1)
-    except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         sys.exit(1)
 

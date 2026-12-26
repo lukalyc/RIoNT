@@ -181,12 +181,20 @@ fi
 
 if "$PYTHON" -c 'import ntcore, pyte, PIL' >/dev/null 2>&1; then
   echo "--- regenerating README screenshots ($PYTHON) ---"
-  "$PYTHON" scripts/screenshot.py --binary "$DEBUG_BIN" --out-dir docs
-  SCREENSHOT_FILES=(docs/screenshot-main.png docs/screenshot-field.png docs/screenshot-palette.png)
+  if "$PYTHON" scripts/screenshot.py --binary "$DEBUG_BIN" --out-dir docs; then
+    SCREENSHOT_FILES=(docs/screenshot-main.png docs/screenshot-field.png docs/screenshot-palette.png)
+  else
+    echo "warning: local README screenshot regeneration failed — release.yml will auto-regenerate on tag push" >&2
+    SCREENSHOT_FILES=()
+  fi
 elif command -v conda >/dev/null 2>&1 && conda run -n nt-tui-test python -c 'import ntcore, pyte, PIL' >/dev/null 2>&1; then
   echo "--- regenerating README screenshots (conda nt-tui-test) ---"
-  conda run -n nt-tui-test python scripts/screenshot.py --binary "$DEBUG_BIN" --out-dir docs
-  SCREENSHOT_FILES=(docs/screenshot-main.png docs/screenshot-field.png docs/screenshot-palette.png)
+  if conda run -n nt-tui-test python scripts/screenshot.py --binary "$DEBUG_BIN" --out-dir docs; then
+    SCREENSHOT_FILES=(docs/screenshot-main.png docs/screenshot-field.png docs/screenshot-palette.png)
+  else
+    echo "warning: local README screenshot regeneration failed — release.yml will auto-regenerate on tag push" >&2
+    SCREENSHOT_FILES=()
+  fi
 else
   echo "note: pyntcore/pyte/Pillow not found locally — release.yml will auto-regenerate README screenshots on tag push"
 fi
