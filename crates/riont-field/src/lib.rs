@@ -37,6 +37,10 @@ pub struct FieldMap {
     pub walls: Vec<Vec<(f64, f64)>>,
     /// Game-line/tape marks — same geometry, drawn dimmer than walls.
     pub marks: Vec<Vec<(f64, f64)>>,
+    /// Precomputed padded union bbox `(x0, y0, x1, y1)` across walls and marks.
+    pub union_bounds: (f64, f64, f64, f64),
+    /// Precomputed classification parallel to `walls`.
+    pub wall_kinds: Vec<WallKind>,
 }
 
 /// Built-in maps, in cycle order (palette `Field: Cycle Map`).
@@ -106,6 +110,42 @@ impl FieldMap {
         {
             return Err("field json: non-finite wall coordinates".into());
         }
+        let mut ux0 = f64::MAX;
+        let mut uy0 = f64::MAX;
+        let mut ux1 = f64::MIN;
+        let mut uy1 = f64::MIN;
+        for poly in walls.iter().chain(marks.iter()) {
+            for (x, y) in poly {
+                ux0 = ux0.min(*x);
+                uy0 = uy0.min(*y);
+                ux1 = ux1.max(*x);
+                uy1 = uy1.max(*y);
+            }
+        }
+        if ux0 > ux1 || uy0 > uy1 {
+            ux0 = 0.0;
+            uy0 = 0.0;
+            ux1 = f.fieldLength;
+            uy1 = f.fieldWidth;
+        }
+        let pad_x = (ux1 - ux0).max(1.0) * 0.02;
+        let pad_y = (uy1 - uy0).max(1.0) * 0.02;
+        let union_bounds = (ux0 - pad_x, uy0 - pad_y, ux1 + pad_x, uy1 + pad_y);
+
+        let wall_kinds = walls
+            .iter()
+            .map(|wall| {
+                let mut b = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                for (x, y) in wall {
+                    b.0 = b.0.min(*x);
+                    b.1 = b.1.min(*y);
+                    b.2 = b.2.max(*x);
+                    b.3 = b.3.max(*y);
+                }
+                wall_kind(b, f.fieldLength, f.fieldWidth)
+            })
+            .collect();
+
         Ok(FieldMap {
             name: name.to_string(),
             game: f.game.unwrap_or_else(|| name.to_string()),
@@ -113,6 +153,8 @@ impl FieldMap {
             width_m: f.fieldWidth,
             walls,
             marks,
+            union_bounds,
+            wall_kinds,
         })
     }
 }
@@ -349,5 +391,70 @@ mod tests {
         assert_eq!(wall_kind((11.0, 2.0, 14.0, 6.0), l, w), WallKind::RedHalf);
         // A shape crossing the center line is classified by its centroid.
         assert_eq!(wall_kind((7.0, 2.0, 10.0, 6.0), l, w), WallKind::RedHalf);
+    }
+
+    #[test]
+    fn union_bounds_and_wall_kinds_match_computed_geometry() {
+        let compute = |m: &FieldMap| {
+            let mut ux0 = f64::MAX;
+            let mut uy0 = f64::MAX;
+            let mut ux1 = f64::MIN;
+            let mut uy1 = f64::MIN;
+            for poly in m.walls.iter().chain(m.marks.iter()) {
+                for &(x, y) in poly {
+                    ux0 = ux0.min(x);
+                    uy0 = uy0.min(y);
+                    ux1 = ux1.max(x);
+                    uy1 = uy1.max(y);
+                }
+            }
+            let pad_x = (ux1 - ux0).max(1.0) * 0.02;
+            let pad_y = (uy1 - uy0).max(1.0) * 0.02;
+            let bounds = (ux0 - pad_x, uy0 - pad_y, ux1 + pad_x, uy1 + pad_y);
+            let kinds: Vec<WallKind> = m
+                .walls
+                .iter()
+                .map(|wall| {
+                    let mut b = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                    for &(x, y) in wall {
+                        b.0 = b.0.min(x);
+                        b.1 = b.1.min(y);
+                        b.2 = b.2.max(x);
+                        b.3 = b.3.max(y);
+                    }
+                    wall_kind(b, m.length_m, m.width_m)
+                })
+                .collect();
+            (bounds, kinds)
+        };
+
+        let text = r#"{
+            "game": "BoundsTest",
+            "fieldLength": 16.0,
+            "fieldWidth": 8.0,
+            "walls": [
+                [[0,0],[16,0],[16,8],[0,8],[0,0]],
+                [[2,2],[4,2],[4,6],[2,6],[2,2]],
+                [[12,2],[14,2],[14,6],[12,6],[12,2]]
+            ],
+            "marks": [
+                [[-0.5, 1.0], [16.5, 7.0]]
+            ]
+        }"#;
+        let custom = FieldMap::from_json(text, "bounds-test").unwrap();
+        let (want_bounds, want_kinds) = compute(&custom);
+        assert_eq!(custom.union_bounds, want_bounds);
+        assert_eq!(
+            custom.wall_kinds,
+            vec![WallKind::Perimeter, WallKind::BlueHalf, WallKind::RedHalf]
+        );
+        assert_eq!(custom.wall_kinds, want_kinds);
+
+        for name in BUILTIN_MAPS {
+            let m = FieldMap::builtin(name).unwrap();
+            let (want_bounds, want_kinds) = compute(&m);
+            assert_eq!(m.union_bounds, want_bounds, "{name} union_bounds");
+            assert_eq!(m.wall_kinds, want_kinds, "{name} wall_kinds");
+        }
     }
 }

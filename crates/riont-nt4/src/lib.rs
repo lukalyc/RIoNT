@@ -1,13 +1,15 @@
 //! Async NT4 client task: the wire protocol engine.
 //!
-//! NT4 over WebSocket (port 5810, subprotocol "networktables.first.wpi.edu"):
+//! NT4 over WebSocket (port 5810, subprotocol "v4.1.networktables.first.wpi.edu"
+//! with fallback to "networktables.first.wpi.edu"):
 //! - Text frames: JSON control messages `{"method":..,"params":..}`
 //! - Binary frames: MessagePack 4-tuples `[topicId|pubuid, timestamp_us, type, value]`
 //!
 //! A reconnect-forever session loop: subscribe-all with fast periodic,
-//! clock sync via the `-1` timestamp echo, publishes with automatic
-//! retransmission of the first value frame, connect-phase command
-//! servicing (a Retarget typed while connecting must never queue).
+//! clock sync via the `-1` timestamp echo (Cristian min-RTT estimate),
+//! active dead-link detection (WS PING on 4.1, RTT timeout on 4.0),
+//! publisher reuse per session, publishes with automatic retransmission
+//! of the first value frame, and connect-phase command servicing.
 //!
 //! Consumers talk to this task exclusively through the `NtUpdate` /
 //! `ClientCommand` channels, so their UI never blocks on the network.
@@ -16,11 +18,15 @@
 
 use futures_util::{SinkExt, StreamExt};
 use riont_store::store::{NtType, NtValue};
+use rmp::decode;
+use rmp::Marker;
 use rmpv::encode::write_value;
 use rmpv::Value as Mv;
 use serde_json::json;
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -29,7 +35,14 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 pub const NT_PORT: u16 = 5810;
-const NT_SUBPROTOCOL: &str = "networktables.first.wpi.edu";
+const NT_SUBPROTOCOL_V41: &str = "v4.1.networktables.first.wpi.edu";
+const NT_SUBPROTOCOLS: &str = "v4.1.networktables.first.wpi.edu, networktables.first.wpi.edu";
+
+/// Maximum unconsumed `NtUpdate::Values` batches allowed in flight before
+/// coalescing latest values per topic into an overflow map (protects against
+/// OOM while the UI thread is suspended in `$EDITOR` without dropping
+/// static/schema/FMS values). Control updates are never dropped.
+const MAX_IN_FLIGHT_VALUE_BATCHES: usize = 32;
 
 /// NT4 data type codes (see networktables4.adoc "Supported Data Types").
 const DT_BOOLEAN: u64 = 0;
@@ -53,9 +66,14 @@ pub enum NtUpdate {
         server_info: String,
     },
     /// The session died; the link is down. The cause is logged by the
-    /// client (debug log), not reported here: nothing in the UI displays
-    /// it, and RIONT retries forever.
+    /// client (debug log) and surfaced separately via `LinkDiagnostic` for
+    /// on-demand inspection rather than noisy HUD churn.
     Disconnected,
+    /// Actionable diagnosis from the latest failed/dropped connection attempt.
+    LinkDiagnostic {
+        category: String,
+        detail: String,
+    },
     /// (topic, value, server_timestamp_us) batch.
     Values(Vec<(String, NtValue, u64)>),
     /// Topic metadata arrived/changed. `None` fields mean "unchanged".
@@ -121,40 +139,118 @@ fn local_us() -> u64 {
         .as_micros() as u64
 }
 
-// ---------------------------------------------------------------------------
-// debug logging (RIONT_DEBUG=1)
-// ---------------------------------------------------------------------------
-
-type DebugLog = Option<std::io::BufWriter<std::fs::File>>;
-
-fn open_debug_log() -> DebugLog {
-    if std::env::var("RIONT_DEBUG")
-        .map(|v| v == "1")
-        .unwrap_or(false)
+/// Classify a low-level connect/session failure into a concise operator action.
+pub fn classify_disconnect_reason(reason: &str) -> (&'static str, String) {
+    let low = reason.to_ascii_lowercase();
+    if low.contains("connection refused") || low.contains("econnrefused") || low.contains("10061") {
+        (
+            "refused",
+            "connection refused — robot code may be stopped or wrong port".into(),
+        )
+    } else if low.contains("connect timeout") || low.contains("timed out") {
+        (
+            "timeout",
+            "connect timed out — check IP, radio, or USB tether".into(),
+        )
+    } else if low.contains("aliveness timeout") {
+        (
+            "heartbeat",
+            "link heartbeat lost — cable or Wi-Fi dropped".into(),
+        )
+    } else if low.contains("failed to lookup")
+        || low.contains("no such host")
+        || low.contains("network is unreachable")
+        || low.contains("no route to host")
+        || low.contains("enetunreach")
+        || low.contains("ehostunreach")
     {
-        // Append: sessions reconnect (retarget, backoff) and truncating
-        // here wipes the previous session's history mid-investigation.
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("riont-debug.log")
-            .ok()
-            .map(std::io::BufWriter::new)
+        (
+            "unreachable",
+            format!("host unreachable — check adapter/network ({})", reason),
+        )
     } else {
-        None
+        ("disconnected", reason.to_string())
     }
 }
 
-fn debug_msg(log: &mut DebugLog, line: &str) {
-    if let Some(f) = log {
-        use std::io::Write;
-        let _ = writeln!(f, "{}", line);
-        let _ = f.flush();
+// ---------------------------------------------------------------------------
+// debug logging (RIONT_DEBUG=1 / RIONT_DEBUG=verbose)
+// ---------------------------------------------------------------------------
+
+struct DebugLog {
+    writer: Option<std::io::BufWriter<std::fs::File>>,
+    verbose: bool,
+}
+
+impl DebugLog {
+    fn open_from_env() -> Self {
+        let mode = std::env::var("RIONT_DEBUG").unwrap_or_default();
+        let enabled = mode == "1" || mode.eq_ignore_ascii_case("verbose");
+        let verbose = mode.eq_ignore_ascii_case("verbose");
+        if !enabled {
+            return DebugLog {
+                writer: None,
+                verbose: false,
+            };
+        }
+        // Try cwd first (existing convention), then fall back to ~/.config/riont.
+        let writer = open_append_log("riont-debug.log")
+            .or_else(|| config_dir_log_path().and_then(open_append_log))
+            .map(std::io::BufWriter::new);
+        DebugLog { writer, verbose }
     }
+
+    fn flush(&mut self) {
+        if let Some(ref mut w) = self.writer {
+            let _ = w.flush();
+        }
+    }
+}
+
+fn open_append_log(path: impl AsRef<std::path::Path>) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
+fn config_dir_log_path() -> Option<PathBuf> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    let dir = PathBuf::from(home).join(".config").join("riont");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join("riont-debug.log"))
+}
+
+/// Zero-cost formatted debug log macro: does NOT allocate or evaluate format
+/// arguments when logging is disabled.
+macro_rules! debug_msg {
+    ($log:expr, $($arg:tt)*) => {{
+        if let Some(ref mut w) = $log.writer {
+            let _ = writeln!(w, $($arg)*);
+        }
+    }};
+}
+
+macro_rules! debug_verbose {
+    ($log:expr, $($arg:tt)*) => {{
+        if $log.verbose {
+            if let Some(ref mut w) = $log.writer {
+                let _ = writeln!(w, $($arg)*);
+            }
+        }
+    }};
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{:02x}", x)).collect()
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        let _ = write!(s, "{:02x}", x);
+    }
+    s
 }
 
 // ---------------------------------------------------------------------------
@@ -177,35 +273,33 @@ struct Pending {
 
 /// Reconnects forever until the process exits.
 pub async fn run_client(
-    mut target: String,
+    target: String,
     updates: UnboundedSender<NtUpdate>,
     commands_tx: UnboundedSender<ClientCommand>,
+    commands: UnboundedReceiver<ClientCommand>,
+) {
+    run_client_with_budget(target, updates, commands_tx, commands, None).await;
+}
+
+/// Same as [`run_client`], optionally sharing an in-flight `NtUpdate::Values`
+/// batch counter with the UI consumer for backpressure when the UI is blocked.
+pub async fn run_client_with_budget(
+    mut target: String,
+    updates: UnboundedSender<NtUpdate>,
+    _commands_tx: UnboundedSender<ClientCommand>,
     mut commands: UnboundedReceiver<ClientCommand>,
+    in_flight_values: Option<Arc<AtomicUsize>>,
 ) {
     if !target.contains(':') {
         target = format!("{}:{}", target, NT_PORT);
     }
-    // Set by Retarget commands (from the in-app connect overlay); applied at
-    // the top of the next loop iteration.
     let retarget_to: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    // Suppress duplicate-failure updates: an unreachable target retries with
-    // the SAME reason every ~6.5s forever, which would only churn the UI. A
-    // Disconnected update fires only when the reason changes (or after a
-    // session that had actually connected — a fresh drop after a live link
-    // is new information). The consuming app's offline surface is a live
-    // animation plus the address, so a suppressed repeat loses nothing an
-    // operator acts on; the cause itself stays in the debug log. (This is
-    // an optimization now that consumers treat the update idempotently.)
     let mut last_reason: Option<String> = None;
-    // Pubuids NEVER reset across sessions: the server remembers
-    // (client name, pubuid) publishers across reconnects, and a
-    // re-publish with a stale pubuid is ignored as a duplicate.
     let mut next_pubuid: u64 = 1;
-    // Session generation: bumped after every session dies. In-flight
-    // publish verifications capture the generation they were spawned
-    // under and report NOTHING if it changed — a retarget/reconnect during
-    // the 3 s verification window exits silently.
     let session_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut queued_publishes: Vec<ClientCommand> = Vec::new();
+    let mut debug_log = DebugLog::open_from_env();
+
     loop {
         updates.send(NtUpdate::Connecting).ok();
         let outcome = session(
@@ -215,40 +309,56 @@ pub async fn run_client(
             &retarget_to,
             &mut next_pubuid,
             &session_gen,
+            &mut queued_publishes,
+            &mut debug_log,
+            in_flight_values.as_ref(),
         )
         .await;
-        let mut backoff_log = open_debug_log();
-        debug_msg(&mut backoff_log, &format!("session ended: {:?}", outcome));
-        // Ok = the session got connected before dying; Err = it never did
-        // (connect-phase failure). The reason string is the same either way.
+        debug_msg!(debug_log, "session ended: {:?}", outcome);
+        debug_log.flush();
+
         let (reason, had_connected) = match outcome {
             Ok(reason) => (reason, true),
-            Err(e) => (e.to_string(), false),
+            Err(e) => (e, false),
         };
-        // A deliberate retarget, manual reconnect, or restart-during-connect
-        // is not a disconnect; don't report them as one so the UI's HUD
-        // state stays up.
-        if reason != "retarget"
-            && reason != "reconnect requested"
-            && last_reason.as_deref() != Some(reason.as_str())
-        {
-            updates.send(NtUpdate::Disconnected).ok();
+        if reason != "retarget" && reason != "reconnect requested" {
+            let (cat, detail) = classify_disconnect_reason(&reason);
+            updates
+                .send(NtUpdate::LinkDiagnostic {
+                    category: cat.to_string(),
+                    detail,
+                })
+                .ok();
+            if last_reason.as_deref() != Some(reason.as_str()) {
+                updates.send(NtUpdate::Disconnected).ok();
+            }
         }
         last_reason = Some(reason);
         if had_connected {
             last_reason = None;
         }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
-            Some(cmd) = commands.recv() => match cmd {
-                ClientCommand::Reconnect => {}
-                ClientCommand::Retarget(t) => *retarget_to.lock().unwrap() = Some(t),
-                // A publish that lands in the backoff window must not be
-                // lost: re-queue it for the next session.
-                pub_cmd @ ClientCommand::Publish { .. } => {
-                    commands_tx.send(pub_cmd).ok();
-                }
-            },
+
+        // Wait out the full 1.5 s backoff even if offline publishes arrive,
+        // buffering them into `queued_publishes` without cancelling the sleep
+        // (avoids 100% CPU busy-spin and silent publish drops).
+        let backoff = tokio::time::sleep(Duration::from_millis(1500));
+        tokio::pin!(backoff);
+        loop {
+            tokio::select! {
+                _ = &mut backoff => break,
+                maybe_cmd = commands.recv() => match maybe_cmd {
+                    Some(ClientCommand::Reconnect) => break,
+                    Some(ClientCommand::Retarget(t)) => {
+                        queued_publishes.clear();
+                        *retarget_to.lock().unwrap() = Some(t);
+                        break;
+                    }
+                    Some(pub_cmd @ ClientCommand::Publish { .. }) => {
+                        queue_publish(&mut queued_publishes, pub_cmd);
+                    }
+                    None => return,
+                },
+            }
         }
         if let Some(t) = retarget_to.lock().unwrap().take() {
             target = if t.contains(':') {
@@ -257,13 +367,78 @@ pub async fn run_client(
                 format!("{}:{}", t, NT_PORT)
             };
         }
-        session_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        session_gen.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-/// One full session over WebSocket. Returns Ok(reason) if the session had
-/// been connected when it died, Err(reason) if it never got past the
-/// connect phase — the reason string is the death cause either way.
+/// Buffer an offline publish, deduplicating by normalized topic (last write wins).
+fn queue_publish(queued: &mut Vec<ClientCommand>, cmd: ClientCommand) {
+    if let ClientCommand::Publish { ref topic, .. } = cmd {
+        let norm = topic.strip_prefix('/').unwrap_or(topic);
+        if let Some(existing) = queued.iter_mut().find(|c| {
+            matches!(
+                c,
+                ClientCommand::Publish { topic: t, .. }
+                    if t.strip_prefix('/').unwrap_or(t) == norm
+            )
+        }) {
+            *existing = cmd;
+            return;
+        }
+    }
+    queued.push(cmd);
+}
+
+/// Emit a batched `NtUpdate::Values` update if the consumer is keeping up,
+/// otherwise coalesce the latest value per topic into `overflow_latest` so
+/// memory stays bounded to `O(topics)` and no topic's latest state is lost.
+fn send_values_batch(
+    updates: &UnboundedSender<NtUpdate>,
+    batch: Vec<(String, NtValue, u64)>,
+    in_flight_values: Option<&Arc<AtomicUsize>>,
+    overflow_latest: &mut HashMap<String, (NtValue, u64)>,
+) {
+    let under_budget =
+        in_flight_values.is_none_or(|c| c.load(Ordering::Relaxed) < MAX_IN_FLIGHT_VALUE_BATCHES);
+    if !under_budget {
+        for (name, val, ts) in batch {
+            overflow_latest.insert(name, (val, ts));
+        }
+        return;
+    }
+
+    let out = if overflow_latest.is_empty() {
+        batch
+    } else {
+        for (name, val, ts) in batch {
+            overflow_latest.insert(name, (val, ts));
+        }
+        overflow_latest
+            .drain()
+            .map(|(name, (val, ts))| (name, val, ts))
+            .collect()
+    };
+
+    if out.is_empty() {
+        return;
+    }
+    if let Some(counter) = in_flight_values {
+        counter.fetch_add(1, Ordering::Relaxed);
+        if updates.send(NtUpdate::Values(out)).is_err() {
+            counter.fetch_sub(1, Ordering::Relaxed);
+        }
+    } else {
+        updates.send(NtUpdate::Values(out)).ok();
+    }
+}
+
+fn negotiate_is_v41(resp_proto: Option<&HeaderValue>) -> bool {
+    resp_proto
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|s| s.trim() == NT_SUBPROTOCOL_V41)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn session(
     target: &str,
     updates: &UnboundedSender<NtUpdate>,
@@ -271,59 +446,77 @@ async fn session(
     retarget_to: &Arc<Mutex<Option<String>>>,
     next_pubuid: &mut u64,
     session_gen: &Arc<std::sync::atomic::AtomicU64>,
+    queued_publishes: &mut Vec<ClientCommand>,
+    debug_log: &mut DebugLog,
+    in_flight_values: Option<&Arc<AtomicUsize>>,
 ) -> Result<String, String> {
-    let my_gen = session_gen.load(std::sync::atomic::Ordering::SeqCst);
-    let mut debug_log = open_debug_log();
-    debug_msg(&mut debug_log, &format!("session start: {}", target));
+    let my_gen = session_gen.load(Ordering::SeqCst);
+    debug_msg!(debug_log, "session start: {}", target);
+    debug_log.flush();
 
-    // NOTE: the NT4 WebSocket is served at /nt/<client-name>.
     let url = format!("ws://{}/nt/riont", target);
     let mut request = url
         .into_client_request()
         .map_err(|e| format!("bad request: {}", e))?;
     request.headers_mut().insert(
         "Sec-WebSocket-Protocol",
-        HeaderValue::from_static(NT_SUBPROTOCOL),
+        HeaderValue::from_static(NT_SUBPROTOCOLS),
     );
 
-    // Connect with a hard timeout, and keep servicing commands while
-    // connecting: an unreachable target otherwise hangs for the full TCP
-    // timeout (~20s on Windows) and a Retarget typed meanwhile sits queued,
-    // making the UI look permanently stuck.
-    let connect_fut = tokio_tungstenite::connect_async(request);
+    // Enable TCP_NODELAY so small control/RTT/publish frames don't stall on Nagle.
+    let connect_fut = tokio_tungstenite::connect_async_with_config(request, None, true);
     tokio::pin!(connect_fut);
-    // Publishes arriving during the handshake are BUFFERED and flushed
-    // once the session is up. Aborting the handshake on a Publish
-    // livelocked the client: the re-queued publish was the first command
-    // the next connect-phase saw, interrupting it again, forever.
-    let mut queued_publishes: Vec<ClientCommand> = Vec::new();
-    let (ws, _resp) = loop {
+    let connect_timeout = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(connect_timeout);
+
+    let (ws, resp) = loop {
         tokio::select! {
             res = &mut connect_fut => {
                 break res.map_err(|e| format!("connect: {}", e))?;
             }
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+            _ = &mut connect_timeout => {
                 return Err("connect timeout".into());
             }
             Some(cmd) = commands.recv() => match cmd {
                 ClientCommand::Reconnect => return Err("reconnect requested".into()),
                 ClientCommand::Retarget(t) => {
+                    queued_publishes.clear();
                     *retarget_to.lock().unwrap() = Some(t);
                     return Err("retarget".into());
                 }
                 pub_cmd @ ClientCommand::Publish { .. } => {
-                    queued_publishes.push(pub_cmd);
+                    queue_publish(queued_publishes, pub_cmd);
                 }
             },
         }
     };
+    let is_v41 = negotiate_is_v41(resp.headers().get("Sec-WebSocket-Protocol"));
     let (mut sink, mut stream) = ws.split();
-    debug_msg(&mut debug_log, "ws connected");
-    // Ok/Err contract with run_client: Ok means "this session had been
-    // connected when it died", so the caller can reset its dedupe state.
-    // Deferred init: every path that reads it passes the assignment below.
+    debug_msg!(
+        debug_log,
+        "ws connected (proto={})",
+        if is_v41 { "4.1" } else { "4.0" }
+    );
+    debug_log.flush();
 
-    // ---- subscribe to everything, all values, fast periodic.
+    // Send RTT clock-sync echo immediately before subscribe (NT 4.1 recommendation).
+    {
+        let now = local_us();
+        let rtt_msg = vec![
+            Mv::Integer((-1i64).into()),
+            Mv::Integer(0.into()),
+            Mv::Integer(2.into()),
+            Mv::Integer((now as i64).into()),
+        ];
+        let mut buf = Vec::with_capacity(16);
+        if write_value(&mut buf, &Mv::Array(rtt_msg)).is_ok() {
+            sink.send(WsMessage::Binary(buf))
+                .await
+                .map_err(|e| format!("send rtt: {e}"))?;
+        }
+    }
+
+    // Subscribe to everything, all values, fast periodic.
     let subscribe = json!([{
         "method": "subscribe",
         "params": {
@@ -339,103 +532,71 @@ async fn session(
     sink.send(WsMessage::Text(subscribe.to_string()))
         .await
         .map_err(|e| format!("send subscribe: {}", e))?;
-    debug_msg(&mut debug_log, "subscribe sent");
-    // Every path from here on had a live link; early returns above never
-    // reach the Ok/Err tail that reads this.
+    debug_msg!(debug_log, "subscribe sent");
+    debug_log.flush();
+
     let was_connected = true;
+    let server_info = if is_v41 { "NT4.1 server" } else { "NT4 server" };
     updates
         .send(NtUpdate::Connected {
-            server_info: "NT4 server".into(),
+            server_info: server_info.into(),
         })
         .ok();
-    // topic id -> name (assigned by announce messages)
+
     let mut topic_by_id: HashMap<u64, String> = HashMap::new();
-    let mut buf_values: Vec<(String, NtValue, u64)> = Vec::new();
-    // Timers MUST be created once and ticked inside the select: recreating a
-    // sleep future per loop iteration means a busy socket (one frame per
-    // value, several hundred/s on a real robot) never lets the 50 ms sleep
-    // finish and the flush/RTT arms starve forever.
+    let mut published_topics: HashMap<String, (u64, &'static str)> = HashMap::new();
+    let mut buf_values: Vec<(String, NtValue, u64)> = Vec::with_capacity(128);
+    let mut overflow_latest: HashMap<String, (NtValue, u64)> = HashMap::new();
     let mut flush = tokio::time::interval(Duration::from_millis(50));
-    let mut rtt = tokio::time::interval(Duration::from_millis(1000));
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let rtt_period = Duration::from_millis(1000);
+    let mut rtt = tokio::time::interval_at(tokio::time::Instant::now() + rtt_period, rtt_period);
     rtt.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Clock-sync IMMEDIATELY, not at the first 1 s tick: a client publish
-    // before sync uses timestamp 0, which ntcore servers drop — the write
-    // silently never round-trips (observed live: a tunable written seconds
-    // after connect reported "no round-trip"). The interval's first tick
-    // also fires immediately, but only after the select loop starts; any
-    // publish queued in the meantime would still be ts=0, so the echo is
-    // sent here, inline.
-    {
-        let now = local_us();
-        let rtt_msg = vec![
-            Mv::Integer((-1i64).into()),
-            Mv::Integer(0.into()),
-            Mv::Integer(2.into()),
-            Mv::Integer((now as i64).into()),
-        ];
-        let mut buf = Vec::new();
-        if write_value(&mut buf, &Mv::Array(rtt_msg)).is_ok() {
-            sink.send(WsMessage::Binary(buf))
-                .await
-                .map_err(|e| format!("send rtt: {e}"))?;
-        }
-    }
-    // server_time ≈ local_time + offset (from RTT echo).
+    let ping_period = Duration::from_millis(500);
+    let mut ws_ping =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
+    ws_ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     let mut clock_offset_us: f64 = 0.0;
     let mut clock_synced = false;
-    // Pending publishes: the server drops the first value frame for a
-    // freshly-published topic, so retransmit the value frame a few times.
-    // Confirmed when the server's `announce` for our publish arrives (it
-    // echoes our pubuid, proving the publisher binding is live).
+    let mut best_rtt_us: f64 = f64::INFINITY;
+    let mut best_rtt_reset = Instant::now();
+    let mut last_server_activity = Instant::now();
+    let mut last_ping_sent: Option<Instant> = None;
     let mut pending: Vec<Pending> = Vec::new();
-    // Flush publishes buffered during the connect phase: the robot gets
-    // every queued write, in order, now that the session is up.
-    for cmd in queued_publishes.drain(..) {
+
+    // Flush publishes buffered during connect/backoff, retaining unsent items on failure.
+    let mut to_flush = std::mem::take(queued_publishes).into_iter();
+    let mut failed_cmd: Option<ClientCommand> = None;
+    for cmd in to_flush.by_ref() {
         if let ClientCommand::Publish { topic, value } = cmd {
-            let pubuid = *next_pubuid;
-            *next_pubuid += 1;
-            let (type_str, dt, mv) = to_msgpack(&value);
-            let wire_topic = if topic.starts_with('/') {
-                topic.clone()
-            } else {
-                format!("/{}", topic)
-            };
-            let publish = json!([{
-                "method": "publish",
-                "params": {
-                    "name": wire_topic,
-                    "pubuid": pubuid,
-                    "type": type_str,
-                    "properties": {}
-                }
-            }]);
-            sink.send(WsMessage::Text(publish.to_string())).await.ok();
-            let val_msg = vec![
-                Mv::Integer(pubuid.into()),
-                Mv::Integer(0.into()), // pre-sync: server assigns time
-                Mv::Integer(dt.into()),
-                mv,
-            ];
-            let mut bin = Vec::new();
-            if write_value(&mut bin, &Mv::Array(val_msg)).is_ok()
-                && sink.send(WsMessage::Binary(bin)).await.is_ok()
+            if let Err(e) = send_publish(
+                &mut sink,
+                &mut published_topics,
+                &mut pending,
+                next_pubuid,
+                target,
+                session_gen,
+                my_gen,
+                updates,
+                debug_log,
+                topic.clone(),
+                value.clone(),
+                clock_synced,
+                clock_offset_us,
+            )
+            .await
             {
-                spawn_verify(
-                    target.to_string(),
-                    session_gen.clone(),
-                    my_gen,
-                    updates.clone(),
-                    topic.clone(),
-                    value.clone(),
-                );
-                pending.push(Pending {
-                    declare: publish.to_string(),
-                    value,
-                    pubuid,
-                    last_sent: Instant::now(),
-                    tries: 1,
-                });
+                debug_msg!(debug_log, "queued publish failed: {}", e);
+                failed_cmd = Some(ClientCommand::Publish { topic, value });
+                break;
             }
+        }
+    }
+    if let Some(cmd) = failed_cmd {
+        queue_publish(queued_publishes, cmd);
+        for rest in to_flush {
+            queue_publish(queued_publishes, rest);
         }
     }
 
@@ -447,36 +608,63 @@ async fn session(
                     Some(Err(e)) => break format!("ws: {}", e),
                     None => break "ws closed".into(),
                 };
+                last_server_activity = Instant::now();
+                // Any incoming server frame (including Pong) proves liveness and
+                // clears the unanswered ping anchor.
+                last_ping_sent = None;
                 match wsmsg {
                     WsMessage::Text(t) => {
-                        if let Err(e) = handle_text(&t, &mut topic_by_id, &mut buf_values, updates, &mut debug_log, &mut pending) {
-                            debug_msg(&mut debug_log, &format!("text handle error: {}", e));
+                        if let Err(e) = handle_text(&t, &mut topic_by_id, updates, debug_log) {
+                            debug_msg!(debug_log, "text handle error: {}", e);
                         }
+                        debug_log.flush();
                     }
                     WsMessage::Binary(b) => {
-                        // One frame may contain several MessagePack messages.
                         let mut data: &[u8] = &b;
                         while !data.is_empty() {
-                            let val = match rmpv::decode::read_value(&mut data) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    debug_msg(&mut debug_log, &format!("msgpack decode error: {}", e));
-                                    break;
-                                }
-                            };
-                            handle_mp(&val, &topic_by_id, &mut buf_values, updates, &mut debug_log, &mut clock_offset_us, &mut clock_synced);
+                            if !handle_mp_frame(
+                                &mut data,
+                                &topic_by_id,
+                                &mut buf_values,
+                                updates,
+                                debug_log,
+                                &mut clock_offset_us,
+                                &mut clock_synced,
+                                &mut best_rtt_us,
+                                &mut best_rtt_reset,
+                            ) {
+                                break;
+                            }
                         }
                     }
                     WsMessage::Ping(p) => {
                         sink.send(WsMessage::Pong(p)).await.ok();
                     }
+                    WsMessage::Pong(_) => {}
                     WsMessage::Close(_) => break "server closed".into(),
                     _ => {}
                 }
             }
+            _ = ws_ping.tick(), if is_v41 => {
+                if let Some(sent_at) = last_ping_sent {
+                    if last_server_activity < sent_at && sent_at.elapsed() >= Duration::from_secs(4) {
+                        break "aliveness timeout (4.1 ping)".into();
+                    }
+                }
+                if last_server_activity.elapsed() >= Duration::from_secs(4) {
+                    break "aliveness timeout (4.1 ping)".into();
+                }
+                if sink.send(WsMessage::Ping(Vec::new())).await.is_err() {
+                    break "write ping".into();
+                }
+                if last_ping_sent.is_none() {
+                    last_ping_sent = Some(Instant::now());
+                }
+            }
             _ = rtt.tick() => {
-                // RTT / clock sync: echo request with topic id -1. The server
-                // returns the message with its timestamp filled in.
+                if !is_v41 && last_server_activity.elapsed() >= Duration::from_millis(4500) {
+                    break "aliveness timeout (4.0 rtt)".into();
+                }
                 let now = local_us();
                 let rtt_msg = vec![
                     Mv::Integer((-1i64).into()),
@@ -484,26 +672,21 @@ async fn session(
                     Mv::Integer(2.into()),
                     Mv::Integer((now as i64).into()),
                 ];
-                let mut buf = Vec::new();
+                let mut buf = Vec::with_capacity(16);
                 if write_value(&mut buf, &Mv::Array(rtt_msg)).is_ok()
-                    && sink.send(WsMessage::Binary(buf)).await.is_err() {
-                        break "write rtt".into();
-                    }
+                    && sink.send(WsMessage::Binary(buf)).await.is_err()
+                {
+                    break "write rtt".into();
+                }
             }
             _ = flush.tick() => {
-                // Retransmit value frames for unconfirmed publishes: the
-                // server drops the first one for a fresh pubuid.
                 if !pending.is_empty() {
-                    // Re-encode on EVERY attempt: a frame first sent before
-                    // clock sync carries ts=0, which ntcore servers drop.
-                    // Once the echo lands (within ms of connect), the next
-                    // attempt carries a real timestamp and the write lands.
                     let ts = if clock_synced {
                         (local_us() as f64 + clock_offset_us) as i64
                     } else {
                         0
                     };
-                    let mut resend: Vec<(usize, Vec<u8>)> = Vec::new();
+                    let mut resend: Vec<(usize, String, Vec<u8>)> = Vec::new();
                     for (i, p) in pending.iter().enumerate() {
                         if p.tries < 3 && p.last_sent.elapsed() >= Duration::from_millis(300) {
                             let (_, dt, mv) = to_msgpack(&p.value);
@@ -513,121 +696,71 @@ async fn session(
                                 Mv::Integer(dt.into()),
                                 mv,
                             ];
-                            let mut bin = Vec::new();
+                            let mut bin = Vec::with_capacity(32);
                             if write_value(&mut bin, &Mv::Array(val_msg)).is_ok() {
-                                resend.push((i, bin));
+                                resend.push((i, p.declare.clone(), bin));
                             }
                         }
                     }
-                    let declares: Vec<(usize, String)> = pending
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| resend.iter().any(|(ri, _)| ri == i))
-                        .map(|(i, p)| (i, p.declare.clone()))
-                        .collect();
-                    for (i, declare) in declares {
-                        debug_msg(&mut debug_log, &format!(
-                            "retransmit declare [{}] {}",
-                            i, declare
-                        ));
-                        sink.send(WsMessage::Text(declare)).await.ok();
-                    }
-                    for (i, frame) in resend {
-                        debug_msg(&mut debug_log, &format!(
-                            "retransmit value [{}] bin_hex={}",
-                            i,
-                            hex(&frame)
-                        ));
+                    for (i, declare, frame) in resend {
+                        debug_msg!(debug_log, "retransmit [{}] {}", i, declare);
+                        debug_verbose!(debug_log, "retransmit [{}] bin_hex={}", i, hex(&frame));
+                        let _ = sink.feed(WsMessage::Text(declare)).await;
                         if sink.send(WsMessage::Binary(frame)).await.is_ok() {
                             pending[i].tries += 1;
                             pending[i].last_sent = Instant::now();
                         }
                     }
+                    pending.retain(|p| p.tries < 3);
                 }
-                if !buf_values.is_empty() {
-                    let batch = std::mem::take(&mut buf_values);
-                    updates.send(NtUpdate::Values(batch)).ok();
+                if !buf_values.is_empty() || !overflow_latest.is_empty() {
+                    let cap = buf_values.capacity().min(4096);
+                    let batch = if buf_values.is_empty() {
+                        Vec::new()
+                    } else {
+                        std::mem::replace(&mut buf_values, Vec::with_capacity(cap))
+                    };
+                    send_values_batch(updates, batch, in_flight_values, &mut overflow_latest);
                 }
+                debug_log.flush();
             }
             Some(cmd) = commands.recv() => {
                 match cmd {
                     ClientCommand::Reconnect => break "reconnect requested".into(),
                     ClientCommand::Retarget(t) => {
+                        queued_publishes.clear();
                         *retarget_to.lock().unwrap() = Some(t);
                         break "retarget".into();
                     }
-                            ClientCommand::Publish { topic, value } => {
-                        // Wire-format topic names are absolute.
-                        let wire_topic = if topic.starts_with('/') {
-                            topic.clone()
-                        } else {
-                            format!("/{}", topic)
-                        };
-                        let pubuid = *next_pubuid;
-                        *next_pubuid += 1;
-                        let (type_str, dt, mv) = to_msgpack(&value);
-                        // 1) declare the publisher (also creates the topic)
-                        let publish = json!([{
-                            "method": "publish",
-                            "params": {
-                                "name": wire_topic,
-                                "pubuid": pubuid,
-                                "type": type_str,
-                                "properties": {}
-                            }
-                        }]);
-                        // 2) send the value itself, timestamped in SERVER time
-                        // (per spec, values before clock sync use ts=0).
-                        let ts = if clock_synced {
-                            (local_us() as f64 + clock_offset_us) as i64
-                        } else {
-                            0
-                        };
-                        let val_msg = vec![
-                            Mv::Integer(pubuid.into()),
-                            Mv::Integer(ts.into()),
-                            Mv::Integer(dt.into()),
-                            mv.clone(),
-                        ];
-                        let mut bin = Vec::new();
-                        let ok = write_value(&mut bin, &Mv::Array(val_msg)).is_ok();
-                        debug_msg(&mut debug_log, &format!(
-                            "publish {} = {:?} ts={ts} json={} bin_hex={}",
+                    ClientCommand::Publish { topic, value } => {
+                        if let Err(e) = send_publish(
+                            &mut sink,
+                            &mut published_topics,
+                            &mut pending,
+                            next_pubuid,
+                            target,
+                            session_gen,
+                            my_gen,
+                            updates,
+                            debug_log,
                             topic,
                             value,
-                            publish,
-                            hex(&bin)
-                        ));
-                        if sink.send(WsMessage::Text(publish.to_string())).await.is_ok()
-                            && ok
-                            && sink.send(WsMessage::Binary(bin)).await.is_ok()
+                            clock_synced,
+                            clock_offset_us,
+                        )
+                        .await
                         {
-                            spawn_verify(
-                                target.to_string(),
-                                session_gen.clone(),
-                                my_gen,
-                                updates.clone(),
-                                topic.clone(),
-                                value.clone(),
-                            );
-                            pending.push(Pending {
-                                declare: publish.to_string(),
-                                value: value.clone(),
-                                pubuid,
-                                last_sent: Instant::now(),
-                                tries: 1,
-                            });
-                        } else {
-                            break "write publish".into();
+                            break e;
                         }
+                        debug_log.flush();
                     }
                 }
             }
         }
     };
 
-    if !buf_values.is_empty() {
-        updates.send(NtUpdate::Values(buf_values)).ok();
+    if !buf_values.is_empty() || !overflow_latest.is_empty() {
+        send_values_batch(updates, buf_values, in_flight_values, &mut overflow_latest);
     }
     if was_connected {
         Ok(reason)
@@ -636,26 +769,127 @@ async fn session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_publish<S>(
+    sink: &mut S,
+    published_topics: &mut HashMap<String, (u64, &'static str)>,
+    pending: &mut Vec<Pending>,
+    next_pubuid: &mut u64,
+    target: &str,
+    session_gen: &Arc<std::sync::atomic::AtomicU64>,
+    my_gen: u64,
+    updates: &UnboundedSender<NtUpdate>,
+    debug_log: &mut DebugLog,
+    topic: String,
+    value: NtValue,
+    clock_synced: bool,
+    clock_offset_us: f64,
+) -> Result<(), String>
+where
+    S: futures_util::Sink<WsMessage> + Unpin,
+{
+    let wire_topic = if topic.starts_with('/') {
+        topic.clone()
+    } else {
+        format!("/{}", topic)
+    };
+    let (type_str, dt, mv) = to_msgpack(&value);
+    let (pubuid, need_declare) = match published_topics.get(&wire_topic) {
+        Some(&(uid, prev_ty)) if prev_ty == type_str => (uid, false),
+        _ => {
+            let uid = *next_pubuid;
+            *next_pubuid += 1;
+            published_topics.insert(wire_topic.clone(), (uid, type_str));
+            (uid, true)
+        }
+    };
+
+    let ts = if clock_synced {
+        (local_us() as f64 + clock_offset_us) as i64
+    } else {
+        0
+    };
+    let val_msg = vec![
+        Mv::Integer(pubuid.into()),
+        Mv::Integer(ts.into()),
+        Mv::Integer(dt.into()),
+        mv,
+    ];
+    let mut bin = Vec::with_capacity(32);
+    write_value(&mut bin, &Mv::Array(val_msg)).map_err(|_| "encode publish".to_string())?;
+
+    if need_declare {
+        let declare = json!([{
+            "method": "publish",
+            "params": {
+                "name": wire_topic,
+                "pubuid": pubuid,
+                "type": type_str,
+                "properties": {}
+            }
+        }])
+        .to_string();
+        debug_msg!(
+            debug_log,
+            "publish {} = {:?} ts={} json={}",
+            topic,
+            value,
+            ts,
+            declare
+        );
+        debug_verbose!(debug_log, "publish bin_hex={}", hex(&bin));
+        sink.feed(WsMessage::Text(declare.clone()))
+            .await
+            .map_err(|_| "write publish".to_string())?;
+        sink.send(WsMessage::Binary(bin))
+            .await
+            .map_err(|_| "write publish".to_string())?;
+        pending.push(Pending {
+            declare,
+            value: value.clone(),
+            pubuid,
+            last_sent: Instant::now(),
+            tries: 1,
+        });
+    } else {
+        debug_msg!(
+            debug_log,
+            "republish {} (pubuid={}) = {:?} ts={}",
+            topic,
+            pubuid,
+            value,
+            ts
+        );
+        debug_verbose!(debug_log, "republish bin_hex={}", hex(&bin));
+        sink.send(WsMessage::Binary(bin))
+            .await
+            .map_err(|_| "write publish".to_string())?;
+        // Keep any in-flight retransmission entry current so a rapid second edit
+        // is never reverted by a stale retransmit.
+        if let Some(p) = pending.iter_mut().find(|p| p.pubuid == pubuid) {
+            p.value = value.clone();
+            p.last_sent = Instant::now();
+        }
+    }
+
+    spawn_verify(
+        target.to_string(),
+        session_gen.clone(),
+        my_gen,
+        updates.clone(),
+        topic,
+        value,
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // publish verification (read-back over a second client connection)
 // ---------------------------------------------------------------------------
 
-/// How long a publish verification may take: connect + subscribe + read
-/// back. A write that cannot be confirmed within this window reports as
-/// unconfirmed.
 const VERIFY_WINDOW: Duration = Duration::from_secs(3);
+static VERIFY_CLIENT_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// Unique client names for verifier connections: the server keys clients
-/// by name, and two verifications may overlap after rapid edits.
-static VERIFY_CLIENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Fire-and-forget read-back verification of a publish. The NT4 server
-/// never sends a client's own publishes back to it (verified against
-/// ntcore — even a fresh subscription on the SAME connection gets
-/// nothing), so confirming "the value actually changed on the robot"
-/// requires a second, short-lived client connection to read the topic
-/// back. The robot's ntcore instance IS the server, so a matching
-/// read-back proves the robot accepted the write.
 fn spawn_verify(
     target: String,
     session_gen: Arc<std::sync::atomic::AtomicU64>,
@@ -666,9 +900,7 @@ fn spawn_verify(
 ) {
     tokio::spawn(async move {
         let actual = read_back(&target, &topic, &written, VERIFY_WINDOW).await;
-        // The session died (retarget/reconnect) while we verified: report
-        // nothing — a disconnect during the window exits silently.
-        if session_gen.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+        if session_gen.load(Ordering::SeqCst) != my_gen {
             return;
         }
         updates
@@ -681,35 +913,29 @@ fn spawn_verify(
     });
 }
 
-/// Connect a throwaway NT4 client, subscribe to exactly `topic`, and read
-/// the topic back until the window closes. Returns the LAST value seen:
-/// the verifier races the write itself (connect-phase publishes go out
-/// with ts=0 and land only via the ~300 ms retransmit), so an early stale
-/// snapshot must not decide the verdict — a late-arriving matching value
-/// confirms, and the first matching value ends the wait early. None only
-/// when nothing was read back at all.
 async fn read_back(
     target: &str,
     topic: &str,
     written: &NtValue,
     window: Duration,
 ) -> Option<NtValue> {
-    // Store keys and wire names differ by the leading slash.
     let wire = format!("/{}", topic.trim_start_matches('/'));
-    let seq = VERIFY_CLIENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let seq = VERIFY_CLIENT_SEQ.fetch_add(1, Ordering::SeqCst);
     let url = format!("ws://{}/nt/riont-verify-{}", target, seq);
     let mut request = url.into_client_request().ok()?;
     request.headers_mut().insert(
         "Sec-WebSocket-Protocol",
-        HeaderValue::from_static(NT_SUBPROTOCOL),
+        HeaderValue::from_static(NT_SUBPROTOCOLS),
     );
     let deadline = tokio::time::Instant::now() + window;
-    let (ws, _) = tokio::time::timeout_at(deadline, tokio_tungstenite::connect_async(request))
-        .await
-        .ok()?
-        .ok()?;
+    let (ws, _) = tokio::time::timeout_at(
+        deadline,
+        tokio_tungstenite::connect_async_with_config(request, None, true),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let (mut sink, mut stream) = ws.split();
-    // Initial values for matching topics arrive immediately on subscribe.
     let subscribe = json!([{
         "method": "subscribe",
         "params": {
@@ -725,23 +951,22 @@ async fn read_back(
     let mut topic_id: Option<u64> = None;
     let mut latest: Option<NtValue> = None;
     while tokio::time::Instant::now() < deadline {
-        // First matching value is definitive — stop waiting early.
         if latest.as_ref().is_some_and(|v| written.approx_eq(v)) {
+            sink.send(WsMessage::Close(None)).await.ok();
             return latest;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, stream.next()).await {
-            Err(_) => return latest, // window over: report what we last saw
-            Ok(None | Some(Err(_))) => return latest, // closed / socket error
+            Err(_) | Ok(None | Some(Err(_))) => {
+                sink.send(WsMessage::Close(None)).await.ok();
+                return latest;
+            }
             Ok(Some(Ok(WsMessage::Text(t)))) => {
-                if let Some((name, id)) = announce_in(&t) {
-                    if name == wire {
-                        topic_id = Some(id);
-                    }
+                if let Some(id) = announce_id_for(&t, &wire) {
+                    topic_id = Some(id);
                 }
             }
             Ok(Some(Ok(WsMessage::Binary(b)))) => {
-                // One frame may contain several MessagePack messages.
                 let mut data: &[u8] = &b;
                 while !data.is_empty() {
                     match rmpv::decode::read_value(&mut data) {
@@ -757,14 +982,29 @@ async fn read_back(
             Ok(Some(Ok(_))) => {}
         }
     }
+    sink.send(WsMessage::Close(None)).await.ok();
     latest
 }
 
-/// First (name, id) announce pair in a JSON control frame, if any.
+/// Find the announced topic ID for `want_name` across all announce items in a frame.
+fn announce_id_for(t: &str, want_name: &str) -> Option<u64> {
+    let msgs: serde_json::Value = serde_json::from_str(t).ok()?;
+    let items = msgs.as_array()?;
+    for item in items {
+        if item.get("method").and_then(|m| m.as_str()) == Some("announce") {
+            let params = item.get("params")?;
+            if params.get("name").and_then(|v| v.as_str()) == Some(want_name) {
+                return params.get("id")?.as_u64();
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn announce_in(t: &str) -> Option<(String, u64)> {
     let msgs: serde_json::Value = serde_json::from_str(t).ok()?;
-    let empty = Vec::new();
-    let items: &Vec<serde_json::Value> = msgs.as_array().unwrap_or(&empty);
+    let items = msgs.as_array()?;
     for item in items {
         if item.get("method").and_then(|m| m.as_str()) == Some("announce") {
             let params = item.get("params")?;
@@ -777,8 +1017,6 @@ fn announce_in(t: &str) -> Option<(String, u64)> {
     None
 }
 
-/// Decoded value of a MessagePack value frame `[id, ts, type, value]`
-/// belonging to `topic_id`, if this message is one.
 fn value_frame_for(val: &Mv, topic_id: Option<u64>) -> Option<NtValue> {
     let id = topic_id?;
     let arr = val.as_array()?;
@@ -789,57 +1027,58 @@ fn value_frame_for(val: &Mv, topic_id: Option<u64>) -> Option<NtValue> {
 }
 
 // ---------------------------------------------------------------------------
-// JSON control messages
+// JSON control messages (zero-clone consume-by-value parsing)
 // ---------------------------------------------------------------------------
 
 fn handle_text(
     t: &str,
     topic_by_id: &mut HashMap<u64, String>,
-    _buf_values: &mut Vec<(String, NtValue, u64)>,
     updates: &UnboundedSender<NtUpdate>,
-    log: &mut DebugLog,
-    _pending: &mut Vec<Pending>,
+    debug_log: &mut DebugLog,
 ) -> Result<(), String> {
     let msgs: serde_json::Value = serde_json::from_str(t).map_err(|e| e.to_string())?;
-    let items: Vec<serde_json::Value> = if msgs.is_array() {
-        msgs.as_array().unwrap().clone()
-    } else {
-        vec![msgs]
+    let items = match msgs {
+        serde_json::Value::Array(arr) => arr,
+        other => vec![other],
     };
     for item in items {
         let method = item.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let params = item.get("params").cloned().unwrap_or(json!({}));
+        let Some(params) = item.get("params") else {
+            continue;
+        };
         match method {
             "announce" => {
-                // Store keys use display paths without the leading slash.
                 let raw = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let name = raw.strip_prefix('/').unwrap_or(raw).to_string();
                 let id = params.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                 let type_str = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                let props = params.get("properties").cloned().unwrap_or(json!({}));
-                debug_msg(
-                    log,
-                    &format!("announce id={} name={} type={}", id, name, type_str),
+                let props = params.get("properties");
+                debug_msg!(
+                    debug_log,
+                    "announce id={} name={} type={}",
+                    id,
+                    name,
+                    type_str
                 );
-                // Announce carrying our pubuid = server confirmed our publish.
-                // NOTE: do NOT cancel retransmissions here — the server still
-                // drops the first VALUE frame for a fresh pubuid; the pending
-                // entry ages out after its retries.
                 topic_by_id.insert(id, name.clone());
                 updates
                     .send(NtUpdate::TopicMeta {
                         name,
                         id,
                         data_type: Some(NtType::parse(type_str)),
-                        persistent: props.get("persistent").and_then(|v| v.as_bool()),
-                        retained: props.get("retained").and_then(|v| v.as_bool()),
+                        persistent: props
+                            .and_then(|p| p.get("persistent"))
+                            .and_then(|v| v.as_bool()),
+                        retained: props
+                            .and_then(|p| p.get("retained"))
+                            .and_then(|v| v.as_bool()),
                         type_str: if type_str.is_empty() {
                             None
                         } else {
                             Some(type_str.to_string())
                         },
                         struct_schema: props
-                            .get("structSchema")
+                            .and_then(|p| p.get("structSchema"))
                             .and_then(|v| v.as_str())
                             .map(String::from),
                     })
@@ -849,32 +1088,36 @@ fn handle_text(
                 let raw = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let name = raw.strip_prefix('/').unwrap_or(raw).to_string();
                 let id = params.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                debug_msg(log, &format!("unannounce id={} name={}", id, name));
+                debug_msg!(debug_log, "unannounce id={} name={}", id, name);
                 topic_by_id.remove(&id);
                 updates.send(NtUpdate::TopicRemoved(name)).ok();
             }
             "properties" => {
                 let raw = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let name = raw.strip_prefix('/').unwrap_or(raw).to_string();
-                let update = params.get("update").cloned().unwrap_or(json!({}));
-                debug_msg(log, &format!("properties name={} update={}", name, update));
+                let update = params.get("update");
+                debug_msg!(debug_log, "properties name={}", name);
                 updates
                     .send(NtUpdate::TopicMeta {
                         name,
-                        id: u64::MAX, // unknown; id unchanged
+                        id: u64::MAX,
                         data_type: None,
-                        persistent: update.get("persistent").and_then(|v| v.as_bool()),
-                        retained: update.get("retained").and_then(|v| v.as_bool()),
+                        persistent: update
+                            .and_then(|u| u.get("persistent"))
+                            .and_then(|v| v.as_bool()),
+                        retained: update
+                            .and_then(|u| u.get("retained"))
+                            .and_then(|v| v.as_bool()),
                         type_str: None,
                         struct_schema: update
-                            .get("structSchema")
+                            .and_then(|u| u.get("structSchema"))
                             .and_then(|v| v.as_str())
                             .map(String::from),
                     })
                     .ok();
             }
             other => {
-                debug_msg(log, &format!("ignore text method={}", other));
+                debug_msg!(debug_log, "ignore text method={}", other);
             }
         }
     }
@@ -882,60 +1125,350 @@ fn handle_text(
 }
 
 // ---------------------------------------------------------------------------
-// MessagePack value frames: [id, timestamp_us, type, value]
+// Zero-DOM streaming MessagePack value frames: [id, timestamp_us, type, value]
 // ---------------------------------------------------------------------------
 
-fn handle_mp(
-    val: &Mv,
+#[allow(clippy::too_many_arguments)]
+fn handle_mp_frame(
+    data: &mut &[u8],
     topic_by_id: &HashMap<u64, String>,
     buf_values: &mut Vec<(String, NtValue, u64)>,
     updates: &UnboundedSender<NtUpdate>,
-    log: &mut DebugLog,
+    debug_log: &mut DebugLog,
     clock_offset_us: &mut f64,
     clock_synced: &mut bool,
-) {
-    let arr = match val.as_array() {
-        Some(a) if a.len() == 4 => a,
-        _ => return,
+    best_rtt_us: &mut f64,
+    best_rtt_reset: &mut Instant,
+) -> bool {
+    let Ok(len) = decode::read_array_len(data) else {
+        debug_msg!(debug_log, "msgpack decode error: expected array header");
+        return false;
     };
-    let id = int_of(&arr[0]);
-    let ts = int_of(&arr[1]).max(0) as u64;
-    let dt = int_of(&arr[2]);
+    if len != 4 {
+        // Skip remaining elements safely if possible, else abort frame.
+        for _ in 0..len {
+            if rmpv::decode::read_value(data).is_err() {
+                return false;
+            }
+        }
+        return true;
+    }
+    let Some(id) = read_i64_any(data) else {
+        debug_msg!(debug_log, "msgpack decode error: bad topic id");
+        return false;
+    };
+    let Some(ts_raw) = read_i64_any(data) else {
+        debug_msg!(debug_log, "msgpack decode error: bad timestamp");
+        return false;
+    };
+    let ts = ts_raw.max(0) as u64;
+    let Some(dt_raw) = read_i64_any(data) else {
+        debug_msg!(debug_log, "msgpack decode error: bad type code");
+        return false;
+    };
+    let dt = dt_raw.max(0) as u64;
 
-    // RTT echo: server returns our message with its timestamp in element 1.
     if id == -1 {
-        let client_sent = match &arr[3] {
-            Mv::F64(f) => *f,
-            Mv::Integer(i) => i.as_i64().unwrap_or(0) as f64,
-            _ => 0.0,
-        };
+        let client_sent = read_f64_any(data).unwrap_or(0.0);
         if client_sent > 0.0 {
             let now = local_us() as f64;
             let rtt_us = now - client_sent;
             if rtt_us >= 0.0 {
-                let offset = ts as f64 + rtt_us / 2.0 - now;
-                updates.send(NtUpdate::ClockOffset(offset)).ok();
-                *clock_offset_us = offset;
-                *clock_synced = true;
-                debug_msg(log, &format!("rtt echo: {:.1}ms", rtt_us / 1000.0));
+                // Relax best RTT periodically so slow clock drift is tracked.
+                if best_rtt_reset.elapsed() >= Duration::from_secs(60) {
+                    *best_rtt_us = f64::INFINITY;
+                    *best_rtt_reset = Instant::now();
+                }
+                if !*clock_synced || rtt_us <= *best_rtt_us * 1.25 {
+                    let offset = ts as f64 + rtt_us / 2.0 - now;
+                    updates.send(NtUpdate::ClockOffset(offset)).ok();
+                    *clock_offset_us = offset;
+                    *clock_synced = true;
+                    *best_rtt_us = (*best_rtt_us).min(rtt_us);
+                }
+                debug_verbose!(debug_log, "rtt echo: {:.1}ms", rtt_us / 1000.0);
             }
         }
-        return;
+        return true;
     }
 
     let Some(name) = topic_by_id.get(&(id as u64)) else {
-        debug_msg(log, &format!("value for unknown topic id {}", id));
-        return;
+        debug_msg!(debug_log, "value for unknown topic id {}", id);
+        return rmpv::decode::read_value(data).is_ok();
     };
-    debug_msg(
-        log,
-        &format!("value name={} dt={} val={:?}", name, dt, arr[3]),
+    let value = match read_nt_value(dt, data) {
+        DecodeVal::Value(v) => v,
+        DecodeVal::Skipped => {
+            debug_msg!(debug_log, "skipped value type {} for {}", dt, name);
+            return true;
+        }
+        DecodeVal::Eof => {
+            debug_msg!(debug_log, "undecodable value type {} for {}", dt, name);
+            return false;
+        }
+    };
+    debug_verbose!(
+        debug_log,
+        "value name={} dt={} val={:?}",
+        name,
+        dt,
+        value.type_name()
     );
-    let Some(value) = nt_value(dt as u64, &arr[3]) else {
-        debug_msg(log, &format!("undecodable value type {} for {}", dt, name));
-        return;
-    };
     buf_values.push((name.clone(), value, ts));
+    true
+}
+
+enum DecodeVal {
+    Value(NtValue),
+    Skipped,
+    Eof,
+}
+
+fn skip_value(data: &mut &[u8]) -> DecodeVal {
+    if rmpv::decode::read_value(data).is_ok() {
+        DecodeVal::Skipped
+    } else {
+        DecodeVal::Eof
+    }
+}
+
+fn peek_marker(data: &[u8]) -> Option<Marker> {
+    data.first().copied().map(Marker::from_u8)
+}
+
+fn read_i64_any(data: &mut &[u8]) -> Option<i64> {
+    match peek_marker(data)? {
+        Marker::U64 => decode::read_u64(data)
+            .ok()
+            .and_then(|u| i64::try_from(u).ok()),
+        Marker::FixPos(_)
+        | Marker::U8
+        | Marker::U16
+        | Marker::U32
+        | Marker::FixNeg(_)
+        | Marker::I8
+        | Marker::I16
+        | Marker::I32
+        | Marker::I64 => decode::read_int(data).ok(),
+        _ => {
+            let _ = rmpv::decode::read_value(data).ok()?;
+            None
+        }
+    }
+}
+
+fn read_f64_any(data: &mut &[u8]) -> Option<f64> {
+    match peek_marker(data)? {
+        Marker::F64 => decode::read_f64(data).ok(),
+        Marker::F32 => decode::read_f32(data).ok().map(|f| f as f64),
+        Marker::U64 => decode::read_u64(data).ok().map(|u| u as f64),
+        Marker::FixPos(_)
+        | Marker::U8
+        | Marker::U16
+        | Marker::U32
+        | Marker::FixNeg(_)
+        | Marker::I8
+        | Marker::I16
+        | Marker::I32
+        | Marker::I64 => decode::read_int::<i64, _>(data).ok().map(|i| i as f64),
+        _ => {
+            let _ = rmpv::decode::read_value(data).ok()?;
+            None
+        }
+    }
+}
+
+fn read_str_bytes(data: &mut &[u8]) -> Option<Vec<u8>> {
+    let len = decode::read_str_len(data).ok()? as usize;
+    if data.len() < len {
+        return None;
+    }
+    let out = data[..len].to_vec();
+    *data = &data[len..];
+    Some(out)
+}
+
+fn read_bin_bytes(data: &mut &[u8]) -> Option<Vec<u8>> {
+    let len = decode::read_bin_len(data).ok()? as usize;
+    if data.len() < len {
+        return None;
+    }
+    let out = data[..len].to_vec();
+    *data = &data[len..];
+    Some(out)
+}
+
+fn read_nt_value(dt: u64, data: &mut &[u8]) -> DecodeVal {
+    match dt {
+        DT_BOOLEAN => match peek_marker(data) {
+            Some(Marker::True | Marker::False) => match decode::read_bool(data) {
+                Ok(b) => DecodeVal::Value(NtValue::Boolean(b)),
+                Err(_) => DecodeVal::Eof,
+            },
+            Some(_) => skip_value(data),
+            None => DecodeVal::Eof,
+        },
+        DT_DOUBLE | DT_FLOAT => match peek_marker(data) {
+            Some(
+                Marker::F64
+                | Marker::F32
+                | Marker::FixPos(_)
+                | Marker::U8
+                | Marker::U16
+                | Marker::U32
+                | Marker::U64
+                | Marker::FixNeg(_)
+                | Marker::I8
+                | Marker::I16
+                | Marker::I32
+                | Marker::I64,
+            ) => match read_f64_any(data) {
+                Some(f) => DecodeVal::Value(NtValue::Double(f)),
+                None => DecodeVal::Eof,
+            },
+            Some(_) => skip_value(data),
+            None => DecodeVal::Eof,
+        },
+        DT_INT => match peek_marker(data) {
+            Some(Marker::U64) => match decode::read_u64(data) {
+                Ok(u) => match i64::try_from(u) {
+                    Ok(i) => DecodeVal::Value(NtValue::Int(i)),
+                    Err(_) => DecodeVal::Skipped,
+                },
+                Err(_) => DecodeVal::Eof,
+            },
+            Some(
+                Marker::FixPos(_)
+                | Marker::U8
+                | Marker::U16
+                | Marker::U32
+                | Marker::FixNeg(_)
+                | Marker::I8
+                | Marker::I16
+                | Marker::I32
+                | Marker::I64,
+            ) => match decode::read_int(data) {
+                Ok(i) => DecodeVal::Value(NtValue::Int(i)),
+                Err(_) => DecodeVal::Eof,
+            },
+            Some(_) => skip_value(data),
+            None => DecodeVal::Eof,
+        },
+        DT_STRING => match peek_marker(data) {
+            Some(Marker::FixStr(_) | Marker::Str8 | Marker::Str16 | Marker::Str32) => {
+                let Some(bytes) = read_str_bytes(data) else {
+                    return DecodeVal::Eof;
+                };
+                let s = String::from_utf8(bytes)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned());
+                DecodeVal::Value(NtValue::Str(s))
+            }
+            Some(Marker::Bin8 | Marker::Bin16 | Marker::Bin32) => match read_bin_bytes(data) {
+                Some(bytes) => {
+                    DecodeVal::Value(NtValue::Json(String::from_utf8_lossy(&bytes).into_owned()))
+                }
+                None => DecodeVal::Eof,
+            },
+            Some(_) => skip_value(data),
+            None => DecodeVal::Eof,
+        },
+        DT_BINARY => match peek_marker(data) {
+            Some(Marker::Bin8 | Marker::Bin16 | Marker::Bin32) => match read_bin_bytes(data) {
+                Some(bytes) => DecodeVal::Value(NtValue::Raw(bytes)),
+                None => DecodeVal::Eof,
+            },
+            Some(Marker::FixStr(_) | Marker::Str8 | Marker::Str16 | Marker::Str32) => {
+                match read_str_bytes(data) {
+                    Some(bytes) => DecodeVal::Value(NtValue::Raw(bytes)),
+                    None => DecodeVal::Eof,
+                }
+            }
+            Some(_) => skip_value(data),
+            None => DecodeVal::Eof,
+        },
+        DT_BOOLEAN_ARRAY => {
+            let Ok(n) = decode::read_array_len(data) else {
+                return DecodeVal::Eof;
+            };
+            let n = n as usize;
+            let mut out = Vec::with_capacity(n.min(4096));
+            for _ in 0..n {
+                match peek_marker(data) {
+                    Some(Marker::True | Marker::False) => match decode::read_bool(data) {
+                        Ok(b) => out.push(b),
+                        Err(_) => return DecodeVal::Eof,
+                    },
+                    Some(_) => {
+                        if rmpv::decode::read_value(data).is_err() {
+                            return DecodeVal::Eof;
+                        }
+                    }
+                    None => return DecodeVal::Eof,
+                }
+            }
+            DecodeVal::Value(NtValue::BooleanArray(out))
+        }
+        DT_DOUBLE_ARRAY | DT_FLOAT_ARRAY => {
+            let Ok(n) = decode::read_array_len(data) else {
+                return DecodeVal::Eof;
+            };
+            let n = n as usize;
+            let mut out = Vec::with_capacity(n.min(4096));
+            for _ in 0..n {
+                let Some(f) = read_f64_any(data) else {
+                    return DecodeVal::Eof;
+                };
+                out.push(f);
+            }
+            DecodeVal::Value(NtValue::DoubleArray(out))
+        }
+        DT_INT_ARRAY => {
+            let Ok(n) = decode::read_array_len(data) else {
+                return DecodeVal::Eof;
+            };
+            let n = n as usize;
+            let mut out = Vec::with_capacity(n.min(4096));
+            for _ in 0..n {
+                let Some(i) = read_i64_any(data) else {
+                    return DecodeVal::Eof;
+                };
+                out.push(i);
+            }
+            DecodeVal::Value(NtValue::IntArray(out))
+        }
+        DT_STRING_ARRAY => {
+            let Ok(n) = decode::read_array_len(data) else {
+                return DecodeVal::Eof;
+            };
+            let n = n as usize;
+            let mut out = Vec::with_capacity(n.min(1024));
+            for _ in 0..n {
+                match peek_marker(data) {
+                    Some(Marker::FixStr(_) | Marker::Str8 | Marker::Str16 | Marker::Str32) => {
+                        let Some(bytes) = read_str_bytes(data) else {
+                            return DecodeVal::Eof;
+                        };
+                        let s = String::from_utf8(bytes).unwrap_or_else(|e| {
+                            String::from_utf8_lossy(&e.into_bytes()).into_owned()
+                        });
+                        out.push(s);
+                    }
+                    Some(_) => {
+                        if rmpv::decode::read_value(data).is_err() {
+                            return DecodeVal::Eof;
+                        }
+                    }
+                    None => return DecodeVal::Eof,
+                }
+            }
+            DecodeVal::Value(NtValue::StringArray(out))
+        }
+        _ => match rmpv::decode::read_value(data) {
+            Ok(Mv::Binary(b)) => DecodeVal::Value(NtValue::Raw(b)),
+            Ok(_) => DecodeVal::Skipped,
+            Err(_) => DecodeVal::Eof,
+        },
+    }
 }
 
 fn int_of(v: &Mv) -> i64 {
@@ -965,30 +1498,48 @@ fn nt_value(dt: u64, v: &Mv) -> Option<NtValue> {
             Mv::String(s) => s.as_str().map(|s| NtValue::Raw(s.as_bytes().to_vec())),
             _ => None,
         },
-        DT_BOOLEAN_ARRAY => v
-            .as_array()
-            .map(|a| NtValue::BooleanArray(a.iter().filter_map(|x| x.as_bool()).collect())),
-        DT_DOUBLE_ARRAY | DT_FLOAT_ARRAY => v.as_array().map(|a| {
-            NtValue::DoubleArray(
-                a.iter()
-                    .filter_map(|x| match x {
-                        Mv::F64(f) => Some(*f),
-                        Mv::F32(f) => Some(*f as f64),
-                        Mv::Integer(i) => i.as_i64().map(|i| i as f64),
-                        _ => None,
-                    })
-                    .collect(),
-            )
+        DT_BOOLEAN_ARRAY => v.as_array().map(|a| {
+            let mut out = Vec::with_capacity(a.len());
+            for x in a {
+                if let Some(b) = x.as_bool() {
+                    out.push(b);
+                }
+            }
+            NtValue::BooleanArray(out)
         }),
-        DT_INT_ARRAY => v
-            .as_array()
-            .map(|a| NtValue::IntArray(a.iter().filter_map(|x| x.as_i64()).collect())),
+        DT_DOUBLE_ARRAY | DT_FLOAT_ARRAY => v.as_array().map(|a| {
+            let mut out = Vec::with_capacity(a.len());
+            for x in a {
+                match x {
+                    Mv::F64(f) => out.push(*f),
+                    Mv::F32(f) => out.push(*f as f64),
+                    Mv::Integer(i) => {
+                        if let Some(v) = i.as_i64() {
+                            out.push(v as f64);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            NtValue::DoubleArray(out)
+        }),
+        DT_INT_ARRAY => v.as_array().map(|a| {
+            let mut out = Vec::with_capacity(a.len());
+            for x in a {
+                if let Some(i) = x.as_i64() {
+                    out.push(i);
+                }
+            }
+            NtValue::IntArray(out)
+        }),
         DT_STRING_ARRAY => v.as_array().map(|a| {
-            NtValue::StringArray(
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect(),
-            )
+            let mut out = Vec::with_capacity(a.len());
+            for x in a {
+                if let Some(s) = x.as_str() {
+                    out.push(s.to_string());
+                }
+            }
+            NtValue::StringArray(out)
         }),
         _ => match v {
             Mv::Binary(b) => Some(NtValue::Raw(b.clone())),
@@ -1026,9 +1577,6 @@ fn to_msgpack(v: &NtValue) -> (&'static str, u64, Mv) {
         ),
         NtValue::Json(s) => ("json", DT_STRING, Mv::String(s.clone().into())),
         NtValue::Raw(b) => ("msgpack", DT_BINARY, Mv::Binary(b.clone())),
-        // Pose2d values are never user-published (not writable), but a
-        // programmatic round-trip encodes the canonical 24-byte LE struct
-        // payload so the wire format stays valid.
         NtValue::Pose2d { x, y, radians } => {
             let mut b = Vec::with_capacity(24);
             b.extend_from_slice(&x.to_le_bytes());
@@ -1036,10 +1584,6 @@ fn to_msgpack(v: &NtValue) -> (&'static str, u64, Mv) {
             b.extend_from_slice(&radians.to_le_bytes());
             ("struct:Pose2d", DT_BINARY, Mv::Binary(b))
         }
-        // ChassisSpeeds / Twist2d / SwerveModuleStates are likewise never
-        // user-published (not writable); a programmatic round-trip encodes
-        // the canonical WPILib struct payload so the wire format stays
-        // valid (see riont-store::pose decoders for the layout).
         NtValue::ChassisSpeeds { vx, vy, omega } => {
             let mut b = Vec::with_capacity(24);
             b.extend_from_slice(&vx.to_le_bytes());
@@ -1065,12 +1609,6 @@ fn to_msgpack(v: &NtValue) -> (&'static str, u64, Mv) {
     }
 }
 
-// silence unused import warning for Cursor if codecs change
-#[allow(unused)]
-fn _cursor_unused(c: Cursor<Vec<u8>>) -> Cursor<Vec<u8>> {
-    c
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1085,6 +1623,16 @@ mod tests {
     }
 
     #[test]
+    fn announce_id_for_scans_past_other_announces() {
+        let t = r#"[
+            {"method":"announce","params":{"name":"/Other/A","id":1,"type":"double","properties":{}}},
+            {"method":"announce","params":{"name":"/SmartDashboard/kP","id":42,"type":"double","properties":{}}}
+        ]"#;
+        assert_eq!(announce_id_for(t, "/SmartDashboard/kP"), Some(42));
+        assert_eq!(announce_id_for(t, "/Missing"), None);
+    }
+
+    #[test]
     fn announce_in_ignores_other_methods_and_garbage() {
         assert_eq!(
             announce_in(r#"[{"method":"properties","params":{"name":"/a"}}]"#),
@@ -1095,27 +1643,22 @@ mod tests {
 
     #[test]
     fn value_frame_for_decodes_matching_topic_only() {
-        // Server->client value frame: [topic_id, ts, type, value].
         let frame = Mv::Array(vec![
             Mv::Integer(24.into()),
             Mv::Integer(1_000.into()),
-            Mv::Integer(1.into()), // double
+            Mv::Integer(1.into()),
             Mv::F64(0.45),
         ]);
         assert_eq!(
             value_frame_for(&frame, Some(24)),
             Some(NtValue::Double(0.45))
         );
-        // A different topic id (or unknown id) must not decode.
         assert_eq!(value_frame_for(&frame, Some(25)), None);
         assert_eq!(value_frame_for(&frame, None), None);
     }
 
     #[test]
     fn value_frame_for_ignores_non_value_messages() {
-        // 4-tuples whose first element is a pubuid (client->server shape)
-        // decode only if the pubuid happens to equal the tracked topic id —
-        // and the RTT echo (id -1) never does.
         let rtt = Mv::Array(vec![
             Mv::Integer((-1i64).into()),
             Mv::Integer(0.into()),
@@ -1127,12 +1670,10 @@ mod tests {
 
     #[test]
     fn read_back_msgpack_roundtrip_shape() {
-        // Sanity: a value frame encodes with the same helper the session
-        // uses and decodes through value_frame_for.
         let frame = Mv::Array(vec![
             Mv::Integer(7.into()),
             Mv::Integer(0.into()),
-            Mv::Integer(0.into()), // boolean
+            Mv::Integer(0.into()),
             Mv::Boolean(true),
         ]);
         let mut buf = Vec::new();
@@ -1142,5 +1683,571 @@ mod tests {
             value_frame_for(&decoded, Some(7)),
             Some(NtValue::Boolean(true))
         );
+    }
+
+    #[test]
+    fn streaming_rmp_decoder_handles_all_nt4_types_and_rtt() {
+        let (tx, mut rx) = channel();
+        let mut topics = HashMap::new();
+        let cases: Vec<(u64, &str, u64, Mv, NtValue)> = vec![
+            (
+                1,
+                "b",
+                DT_BOOLEAN,
+                Mv::Boolean(true),
+                NtValue::Boolean(true),
+            ),
+            (2, "d", DT_DOUBLE, Mv::F64(3.25), NtValue::Double(3.25)),
+            (3, "f", DT_FLOAT, Mv::F32(1.5), NtValue::Double(1.5)),
+            (4, "i", DT_INT, Mv::Integer((-42).into()), NtValue::Int(-42)),
+            (
+                5,
+                "s",
+                DT_STRING,
+                Mv::String("hello".into()),
+                NtValue::Str("hello".into()),
+            ),
+            (
+                6,
+                "raw",
+                DT_BINARY,
+                Mv::Binary(vec![1, 2, 3]),
+                NtValue::Raw(vec![1, 2, 3]),
+            ),
+            (
+                7,
+                "ba",
+                DT_BOOLEAN_ARRAY,
+                Mv::Array(vec![Mv::Boolean(true), Mv::Boolean(false)]),
+                NtValue::BooleanArray(vec![true, false]),
+            ),
+            (
+                8,
+                "da",
+                DT_DOUBLE_ARRAY,
+                Mv::Array(vec![Mv::F64(1.0), Mv::F32(2.0), Mv::Integer(3.into())]),
+                NtValue::DoubleArray(vec![1.0, 2.0, 3.0]),
+            ),
+            (
+                9,
+                "ia",
+                DT_INT_ARRAY,
+                Mv::Array(vec![Mv::Integer(10.into()), Mv::Integer((-5).into())]),
+                NtValue::IntArray(vec![10, -5]),
+            ),
+            (
+                10,
+                "sa",
+                DT_STRING_ARRAY,
+                Mv::Array(vec![Mv::String("FL".into()), Mv::String("FR".into())]),
+                NtValue::StringArray(vec!["FL".into(), "FR".into()]),
+            ),
+        ];
+        let mut frame = Vec::new();
+        for (id, name, dt, mv, _) in &cases {
+            topics.insert(*id, (*name).to_string());
+            let msg = Mv::Array(vec![
+                Mv::Integer((*id).into()),
+                Mv::Integer(12345.into()),
+                Mv::Integer((*dt).into()),
+                mv.clone(),
+            ]);
+            write_value(&mut frame, &msg).expect("encode");
+        }
+        // Append an RTT echo frame at the end.
+        let rtt = Mv::Array(vec![
+            Mv::Integer((-1i64).into()),
+            Mv::Integer(5_000_000.into()),
+            Mv::Integer(2.into()),
+            Mv::Integer((local_us() as i64).into()),
+        ]);
+        write_value(&mut frame, &rtt).expect("encode rtt");
+
+        let mut slice = frame.as_slice();
+        let mut out = Vec::new();
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+        let mut offset = 0.0;
+        let mut synced = false;
+        let mut best_rtt = f64::INFINITY;
+        let mut best_reset = Instant::now();
+        while !slice.is_empty() {
+            assert!(handle_mp_frame(
+                &mut slice,
+                &topics,
+                &mut out,
+                &tx,
+                &mut log,
+                &mut offset,
+                &mut synced,
+                &mut best_rtt,
+                &mut best_reset,
+            ));
+        }
+        assert!(synced);
+        assert!(matches!(rx.try_recv(), Ok(NtUpdate::ClockOffset(_))));
+        assert_eq!(out.len(), cases.len());
+        for (idx, (_, name, _, _, expected)) in cases.iter().enumerate() {
+            assert_eq!(out[idx].0, *name);
+            assert_eq!(out[idx].1, *expected);
+            assert_eq!(out[idx].2, 12345);
+        }
+    }
+
+    #[test]
+    fn disconnect_reason_classifier_gives_actionable_hints() {
+        assert_eq!(
+            classify_disconnect_reason("connect: Connection refused (os error 111)").0,
+            "refused"
+        );
+        assert_eq!(classify_disconnect_reason("connect timeout").0, "timeout");
+        assert_eq!(
+            classify_disconnect_reason("aliveness timeout (4.1 ping)").0,
+            "heartbeat"
+        );
+        assert_eq!(
+            classify_disconnect_reason("connect: network is unreachable").0,
+            "unreachable"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_publish_reuses_pubuid_and_skips_redeclare() {
+        let mut sink = futures_util::sink::drain::<WsMessage>();
+        let mut published = HashMap::new();
+        let mut pending = Vec::new();
+        let mut next_uid = 1u64;
+        let (tx, _rx) = channel();
+        let gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "SmartDashboard/kP".into(),
+            NtValue::Double(0.1),
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_uid, 2);
+        assert_eq!(pending.len(), 1);
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "SmartDashboard/kP".into(),
+            NtValue::Double(0.2),
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_uid, 2, "must reuse pubuid for same topic+type");
+        assert_eq!(pending.len(), 1, "must not add duplicate Pending entries");
+        assert_eq!(
+            pending[0].value,
+            NtValue::Double(0.2),
+            "pending must not retain stale 0.1 after republishing 0.2"
+        );
+    }
+
+    #[tokio::test]
+    async fn rapid_republish_updates_pending_value_and_resets_last_sent() {
+        let mut sink = futures_util::sink::drain::<WsMessage>();
+        let mut published = HashMap::new();
+        let mut pending = Vec::new();
+        let mut next_uid = 1u64;
+        let (tx, _rx) = channel();
+        let gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "SmartDashboard/kD".into(),
+            NtValue::Double(1.0),
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+        pending[0].last_sent = Instant::now() - Duration::from_millis(500);
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "SmartDashboard/kD".into(),
+            NtValue::Double(2.5),
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].value, NtValue::Double(2.5));
+        assert!(
+            pending[0].last_sent.elapsed() < Duration::from_millis(250),
+            "republish must reset last_sent"
+        );
+    }
+
+    #[test]
+    fn queue_publish_deduplicates_by_normalized_topic() {
+        let mut queued = Vec::new();
+        queue_publish(
+            &mut queued,
+            ClientCommand::Publish {
+                topic: "SmartDashboard/kP".into(),
+                value: NtValue::Double(0.1),
+            },
+        );
+        queue_publish(
+            &mut queued,
+            ClientCommand::Publish {
+                topic: "/SmartDashboard/kP".into(),
+                value: NtValue::Double(0.4),
+            },
+        );
+        queue_publish(
+            &mut queued,
+            ClientCommand::Publish {
+                topic: "SmartDashboard/kI".into(),
+                value: NtValue::Double(0.01),
+            },
+        );
+        assert_eq!(queued.len(), 2);
+        assert_eq!(
+            queued[0],
+            ClientCommand::Publish {
+                topic: "/SmartDashboard/kP".into(),
+                value: NtValue::Double(0.4),
+            }
+        );
+    }
+
+    #[test]
+    fn truncated_msgpack_array_returns_eof_without_spinning() {
+        let (tx, _rx) = channel();
+        let mut topics = HashMap::new();
+        topics.insert(1, "da".to_string());
+        topics.insert(2, "ia".to_string());
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+        let mut offset = 0.0;
+        let mut synced = false;
+        let mut best_rtt = f64::INFINITY;
+        let mut best_reset = Instant::now();
+
+        for (id, dt) in [(1u8, DT_DOUBLE_ARRAY as u8), (2u8, DT_INT_ARRAY as u8)] {
+            // 4-tuple header [id, 0, dt, array32(len = u32::MAX)] with zero elements.
+            let mut buf = vec![0x94, id, 0x00, dt, 0xdd, 0xff, 0xff, 0xff, 0xff];
+            if dt == DT_DOUBLE_ARRAY as u8 {
+                buf.extend_from_slice(&[0xcb]); // truncated f64 marker
+            }
+            let mut slice = buf.as_slice();
+            let mut out = Vec::new();
+            assert!(!handle_mp_frame(
+                &mut slice,
+                &topics,
+                &mut out,
+                &tx,
+                &mut log,
+                &mut offset,
+                &mut synced,
+                &mut best_rtt,
+                &mut best_reset,
+            ));
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn skipped_type_tuple_does_not_drop_subsequent_tuples() {
+        let (tx, _rx) = channel();
+        let mut topics = HashMap::new();
+        topics.insert(1, "unknown_dt".to_string());
+        topics.insert(2, "mismatch_str".to_string());
+        topics.insert(3, "huge_u64".to_string());
+        topics.insert(4, "valid".to_string());
+
+        let mut frame = Vec::new();
+        for msg in [
+            Mv::Array(vec![
+                Mv::Integer(1.into()),
+                Mv::Integer(10.into()),
+                Mv::Integer(99.into()),
+                Mv::String("ignored".into()),
+            ]),
+            Mv::Array(vec![
+                Mv::Integer(2.into()),
+                Mv::Integer(20.into()),
+                Mv::Integer(DT_STRING.into()),
+                Mv::Boolean(false),
+            ]),
+            Mv::Array(vec![
+                Mv::Integer(3.into()),
+                Mv::Integer(30.into()),
+                Mv::Integer(DT_INT.into()),
+                Mv::Integer(u64::MAX.into()),
+            ]),
+            Mv::Array(vec![
+                Mv::Integer(4.into()),
+                Mv::Integer(40.into()),
+                Mv::Integer(DT_DOUBLE.into()),
+                Mv::F64(12.5),
+            ]),
+        ] {
+            write_value(&mut frame, &msg).expect("encode");
+        }
+
+        let mut slice = frame.as_slice();
+        let mut out = Vec::new();
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+        let mut offset = 0.0;
+        let mut synced = false;
+        let mut best_rtt = f64::INFINITY;
+        let mut best_reset = Instant::now();
+        while !slice.is_empty() {
+            assert!(handle_mp_frame(
+                &mut slice,
+                &topics,
+                &mut out,
+                &tx,
+                &mut log,
+                &mut offset,
+                &mut synced,
+                &mut best_rtt,
+                &mut best_reset,
+            ));
+        }
+        assert_eq!(out, vec![("valid".to_string(), NtValue::Double(12.5), 40)]);
+    }
+
+    #[tokio::test]
+    async fn retarget_clears_queued_publishes() {
+        let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let server1 = tokio::spawn(async move {
+            // Hold the TCP socket open without completing the WS handshake.
+            if let Ok((_stream, _)) = listener1.accept().await {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let (pub_tx, mut pub_rx) = unbounded_channel::<String>();
+        let server2 = tokio::spawn(async move {
+            let (stream, _) = listener2.accept().await.unwrap();
+            #[allow(clippy::result_large_err)]
+            let ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    resp.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        HeaderValue::from_static(NT_SUBPROTOCOL_V41),
+                    );
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let (mut sink, mut rx) = ws.split();
+            while let Some(Ok(msg)) = rx.next().await {
+                match msg {
+                    WsMessage::Text(t) => {
+                        if t.contains("\"publish\"") {
+                            let _ = pub_tx.send(t);
+                        }
+                    }
+                    WsMessage::Ping(p) => {
+                        let _ = sink.send(WsMessage::Pong(p)).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (utx, mut urx) = channel();
+        let (ctx, crx) = command_channel();
+        let client = tokio::spawn(run_client(addr1.to_string(), utx, ctx.clone(), crx));
+
+        let mut saw_connecting = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !saw_connecting {
+            if let Ok(Some(NtUpdate::Connecting)) =
+                tokio::time::timeout(Duration::from_millis(200), urx.recv()).await
+            {
+                saw_connecting = true;
+            }
+        }
+        assert!(saw_connecting, "expected initial Connecting");
+
+        ctx.send(ClientCommand::Publish {
+            topic: "SmartDashboard/BeforeRetarget".into(),
+            value: NtValue::Double(1.0),
+        })
+        .unwrap();
+        ctx.send(ClientCommand::Retarget(addr2.to_string()))
+            .unwrap();
+
+        let mut saw_connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !saw_connected {
+            if let Ok(Some(NtUpdate::Connected { .. })) =
+                tokio::time::timeout(Duration::from_millis(500), urx.recv()).await
+            {
+                saw_connected = true;
+            }
+        }
+        assert!(
+            saw_connected,
+            "expected Connected on server2 after retarget"
+        );
+
+        ctx.send(ClientCommand::Publish {
+            topic: "SmartDashboard/AfterRetarget".into(),
+            value: NtValue::Double(2.0),
+        })
+        .unwrap();
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(frame)) =
+                tokio::time::timeout(Duration::from_millis(500), pub_rx.recv()).await
+            {
+                let done = frame.contains("AfterRetarget");
+                seen.push(frame);
+                if done {
+                    break;
+                }
+            }
+        }
+        client.abort();
+        server1.abort();
+        server2.abort();
+        assert!(
+            seen.iter().any(|f| f.contains("AfterRetarget")),
+            "expected sentinel publish on server2"
+        );
+        assert!(
+            !seen.iter().any(|f| f.contains("BeforeRetarget")),
+            "retarget must not leak pre-retarget queued publishes: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nt41_negotiation_and_value_streaming_over_tcp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            #[allow(clippy::result_large_err)]
+            let ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    resp.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        HeaderValue::from_static(NT_SUBPROTOCOL_V41),
+                    );
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let (mut sink, mut rx) = ws.split();
+            let announce = json!([{
+                "method": "announce",
+                "params": {"name": "/SmartDashboard/Volt", "id": 7, "type": "double", "properties": {}}
+            }]);
+            sink.send(WsMessage::Text(announce.to_string()))
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            let val = Mv::Array(vec![
+                Mv::Integer(7.into()),
+                Mv::Integer(1000.into()),
+                Mv::Integer(1.into()),
+                Mv::F64(12.4),
+            ]);
+            write_value(&mut buf, &val).unwrap();
+            sink.send(WsMessage::Binary(buf)).await.unwrap();
+            while let Some(Ok(msg)) = rx.next().await {
+                if let WsMessage::Ping(p) = msg {
+                    sink.send(WsMessage::Pong(p)).await.unwrap();
+                }
+            }
+        });
+
+        let (utx, mut urx) = channel();
+        let (ctx, crx) = command_channel();
+        let client = tokio::spawn(run_client(addr.to_string(), utx, ctx, crx));
+        let mut saw_v41 = false;
+        let mut saw_val = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !(saw_v41 && saw_val) {
+            if let Ok(Some(upd)) =
+                tokio::time::timeout(Duration::from_millis(500), urx.recv()).await
+            {
+                match upd {
+                    NtUpdate::Connected { server_info } if server_info.contains("4.1") => {
+                        saw_v41 = true;
+                    }
+                    NtUpdate::Values(batch)
+                        if batch.iter().any(|(n, v, _)| {
+                            n == "SmartDashboard/Volt" && *v == NtValue::Double(12.4)
+                        }) =>
+                    {
+                        saw_val = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        client.abort();
+        server.abort();
+        assert!(saw_v41, "expected NT 4.1 negotiation");
+        assert!(saw_val, "expected streamed double value");
     }
 }

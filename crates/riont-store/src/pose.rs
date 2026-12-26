@@ -100,8 +100,16 @@ pub fn decode_pose2d(bytes: &[u8], struct_schema: Option<&str>) -> Option<NtValu
 /// WPILib's own Pose2d schema reads
 /// `Pose2d{Translation2d{x:double, y:double}, Rotation2d{radians:double}}`.
 /// Accept only schemas declaring exactly those fields in that order.
-fn schema_matches_canonical(schema: &str) -> bool {
+pub(crate) fn schema_matches_canonical(schema: &str) -> bool {
     schema_declares_in_order(schema, &["x:double", "y:double", "radians:double"])
+}
+
+pub(crate) fn schema_matches_chassis_speeds(schema: &str) -> bool {
+    schema_declares_in_order(schema, &["vx:double", "vy:double", "omega:double"])
+}
+
+pub(crate) fn schema_matches_twist2d(schema: &str) -> bool {
+    schema_declares_in_order(schema, &["dx:double", "dy:double", "dtheta:double"])
 }
 
 /// True when every named field appears in `schema` in the given order

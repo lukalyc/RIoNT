@@ -8,7 +8,11 @@ license.workspace = true
 [dependencies]
 riont-store = { path = "../riont-store" }
 futures-util = "0.3"
+rmp = "0.8"
 rmpv = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "time", "macros"] }
 tokio-tungstenite = "0.24"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "time", "sync"] }
