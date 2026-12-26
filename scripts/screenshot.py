@@ -896,7 +896,7 @@ def run_capture(binary, out_dir):
                 )
                 field_lines, field_cells = get_snapshot()
                 field_bounds = find_box_bounds(
-                    screen, "FIELD VIEW", pad_x=1, pad_y=1, lines=field_lines
+                    screen, "FIELD VIEW", pad_x=0, pad_y=0, lines=field_lines
                 )
                 render_png(
                     screen,
@@ -933,7 +933,7 @@ def run_capture(binary, out_dir):
                 time.sleep(0.15)
                 palette_lines, palette_cells = get_snapshot()
                 palette_bounds = find_box_bounds(
-                    screen, " commands ", pad_x=2, pad_y=1, lines=palette_lines
+                    screen, " commands ", pad_x=0, pad_y=0, lines=palette_lines
                 )
                 render_png(
                     screen,
