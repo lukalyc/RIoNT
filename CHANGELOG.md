@@ -130,8 +130,12 @@ it by `scripts/release.sh` when the batch is ready to ship.
   `default` and `colorblind` now paints the dashboard canvas background,
   card/modal surfaces, HUD/status ribbon, and selection highlights — and
   `config.json` accepts optional `#RRGGBB` overrides for `bg`, `surface`,
-  `hud_bg`, `fg`, `selection_bg`, and `selection_fg`. `default` and `colorblind`
-  keep terminal-default backgrounds.
+  `hud_bg`, `fg`, `selection_bg`, and `selection_fg`. Styled themes also sync
+  the terminal window's outer background color (eliminating dark margins/padding
+  around the dashboard in Windows Terminal, iTerm2, Kitty, Alacritty, WezTerm,
+  Ghostty, Konsole, VTE, etc. via OSC 11) and restore it cleanly on exit,
+  crash, or suspending to an external editor (via OSC 111). `default` and
+  `colorblind` keep terminal-default backgrounds.
 - **Lower CPU usage and snappier rendering.** RIONT now redraws only when input
   or data changes with buffered terminal writes, caches static field-map
   geometry and topic/watchlist layouts, and formats only the visible prefix of
