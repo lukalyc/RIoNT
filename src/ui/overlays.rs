@@ -519,7 +519,7 @@ pub(super) fn draw_connect(f: &mut Frame, app: &mut App) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Focused single-input prompt (Add Robot Target / Save or Rename Preset).
+/// Focused single-input prompt (Add Robot Target / Save or Rename Preset / Set External Editor).
 pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
     match app.prompt_kind {
         crate::app::PromptKind::AddTarget => {
@@ -651,6 +651,46 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
             f.render_widget(block, area);
             f.render_widget(Paragraph::new(lines), inner);
         }
+        crate::app::PromptKind::SetEditor => {
+            let area = centered_rect(f.area(), 66, 7);
+            app.layout.overlay_rect = Some(area);
+            let th = &app.theme;
+            f.render_widget(Clear, area);
+            let inner_w = area.width.saturating_sub(2) as usize;
+            let mut input_spans = vec![plain("[ ")];
+            input_spans.extend(text_input_spans(
+                &app.prompt_input,
+                Style::default().add_modifier(Modifier::BOLD),
+                None,
+                None,
+                inner_w.saturating_sub(4),
+            ));
+            input_spans.push(plain(" ]"));
+            let err_line = if let Some(e) = &app.prompt_error {
+                Line::from(err(ellipsize_right(&sanitize_inline(e), inner_w), th))
+            } else {
+                Line::from("")
+            };
+            let lines = vec![
+                Line::from(dim(
+                    ellipsize_right(
+                        "Path or command (blank = system default $VISUAL/$EDITOR):",
+                        inner_w,
+                    ),
+                    th,
+                )),
+                Line::from(input_spans),
+                err_line,
+                Line::from(dim(ellipsize_right("enter=save  esc=cancel", inner_w), th)),
+            ];
+            let block = Block::default().borders(Borders::ALL).title(Span::styled(
+                " [SET EXTERNAL EDITOR] ",
+                Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
+            ));
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            f.render_widget(Paragraph::new(lines), inner);
+        }
     }
 }
 
@@ -694,6 +734,89 @@ pub(super) fn draw_confirm_clear_preset(f: &mut Frame, app: &mut App) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Warning confirmation modal shown before suspending RIONT into an external editor.
+pub(super) fn draw_confirm_open_editor(f: &mut Frame, app: &mut App) {
+    let root = f.area();
+    let w = root.width.saturating_sub(4).clamp(52, 74).min(root.width);
+    let h = 10u16.min(root.height);
+    let area = centered_rect(root, w, h);
+    app.layout.overlay_rect = Some(area);
+    let th = &app.theme;
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(th.warn).add_modifier(Modifier::BOLD))
+        .title(Span::styled(
+            " [WARNING — LEAVING RIONT] ",
+            Style::default().fg(th.warn).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .split(inner);
+    let body_area = chunks[0];
+    let footer_area = chunks[1];
+    let inner_w = body_area.width as usize;
+
+    if body_area.height > 0 {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for wrapped in wrap_words(
+            "Opening the external editor will suspend RIONT and take you out of the app until the editor closes.",
+            inner_w,
+        ) {
+            lines.push(Line::from(bold(wrapped)));
+        }
+        if body_area.height >= 6 {
+            lines.push(Line::from(""));
+        }
+
+        let editor_line = match &app.pending_editor {
+            Some((cmd, source)) => {
+                let prefix = "Editor: ";
+                let clean_cmd = sanitize_inline(cmd);
+                let suffix = format!(" ({})", source.label());
+                let fixed_w = prefix.chars().count() + suffix.chars().count();
+                if inner_w < fixed_w + 4 {
+                    Line::from(dim(
+                        ellipsize_right(&format!("{prefix}{clean_cmd}{suffix}"), inner_w),
+                        th,
+                    ))
+                } else {
+                    let cmd_disp = ellipsize_right(&clean_cmd, inner_w - fixed_w);
+                    Line::from(vec![dim(prefix, th), bold(cmd_disp), dim(suffix, th)])
+                }
+            }
+            None => Line::from(vec![dim("Editor: ", th), dim("(none)", th)]),
+        };
+        lines.push(editor_line);
+
+        let file_prefix = "File:   ";
+        let path_raw = crate::config::Config::path().display().to_string();
+        let path_str = sanitize_inline(&path_raw);
+        let file_disp = ellipsize_left(
+            &path_str,
+            inner_w.saturating_sub(file_prefix.chars().count()),
+        );
+        lines.push(Line::from(vec![dim(file_prefix, th), plain(file_disp)]));
+
+        f.render_widget(Paragraph::new(lines), body_area);
+    }
+
+    if footer_area.height > 0 {
+        let footer_text = if footer_area.width < 50 {
+            "y=open  e=editor  n/esc=cancel"
+        } else {
+            "y/enter=open editor  e=change editor  n/esc=cancel"
+        };
+        let footer = ellipsize_right(footer_text, footer_area.width as usize);
+        f.render_widget(Paragraph::new(Line::from(dim(footer, th))), footer_area);
+    }
 }
 
 pub(super) fn draw_pick_target(f: &mut Frame, app: &mut App) {
@@ -1073,6 +1196,43 @@ fn wrap_multiline(text: &str, max_w: usize) -> Vec<String> {
     out
 }
 
+fn wrap_words(text: &str, max_w: usize) -> Vec<String> {
+    if max_w == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if !cur.is_empty() && cur_len + 1 + word_len <= max_w {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_len += 1 + word_len;
+            continue;
+        }
+        if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            cur_len = 0;
+        }
+        let mut chars = word.chars().peekable();
+        while chars.peek().is_some() {
+            let chunk: String = chars.by_ref().take(max_w).collect();
+            let clen = chunk.chars().count();
+            if chars.peek().is_some() {
+                out.push(chunk);
+            } else {
+                cur = chunk;
+                cur_len = clen;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// Read-only configuration summary (Settings: View Settings).
 pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
     let root = f.area();
@@ -1230,10 +1390,27 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
             bold("system"),
             dim(ellipsize_right(&sys_detail, inner_w.saturating_sub(6)), th),
         ]));
+        let editor_val = match app.resolve_configured_editor() {
+            Some((cmd, crate::app::EditorSource::Config)) => sanitize_inline(&cmd).into_owned(),
+            Some((cmd, src)) => format!(
+                "system default ({}: {})",
+                src.label(),
+                sanitize_inline(&cmd)
+            ),
+            None => "none".to_string(),
+        };
+        let editor_detail = format!("editor={}", editor_val);
+        lines.push(Line::from(vec![
+            dim("        ", th),
+            dim(
+                ellipsize_right(&editor_detail, inner_w.saturating_sub(8)),
+                th,
+            ),
+        ]));
         lines.push(Line::from(""));
         lines.push(Line::from(dim(
             ellipsize_right(
-                "edit with 'Settings: Open Configuration' in the palette",
+                "edit with 'Settings: Set External Editor' / 'Settings: Open Configuration'",
                 inner_w,
             ),
             th,

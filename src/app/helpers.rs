@@ -95,6 +95,113 @@ pub fn resolve_target(input: &str) -> String {
     }
 }
 
+/// Where the resolved external editor command came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorSource {
+    Config,
+    EnvVisual,
+    EnvEditor,
+}
+
+impl EditorSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            EditorSource::Config => "configured",
+            EditorSource::EnvVisual => "$VISUAL",
+            EditorSource::EnvEditor => "$EDITOR",
+        }
+    }
+}
+
+/// Resolve the external editor command using priority:
+/// `config_editor` -> `$VISUAL` -> `$EDITOR`. Empty/whitespace entries are
+/// skipped; returns `None` when none are set (no hardcoded fallback).
+pub fn resolve_editor_from(
+    config_editor: Option<&str>,
+    visual: Option<&str>,
+    editor: Option<&str>,
+) -> Option<(String, EditorSource)> {
+    for (candidate, source) in [
+        (config_editor, EditorSource::Config),
+        (visual, EditorSource::EnvVisual),
+        (editor, EditorSource::EnvEditor),
+    ] {
+        if let Some(trimmed) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some((trimmed.to_string(), source));
+        }
+    }
+    None
+}
+
+fn is_path_like_dir(p: &str) -> bool {
+    (p.contains('/') || p.contains('\\') || p == "." || p == "..")
+        && std::path::Path::new(p).is_dir()
+}
+
+pub(super) fn parse_editor_command_detailed(
+    raw: &str,
+) -> Result<(String, Vec<String>), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid editor command (check quotes)");
+    }
+    if is_path_like_dir(trimmed) {
+        return Err("editor path is a directory, not an executable");
+    }
+    if std::path::Path::new(trimmed).is_file() {
+        return Ok((trimmed.to_string(), vec![]));
+    }
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+    for c in trimmed.chars() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else {
+                current.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+            in_token = true;
+        } else if c.is_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut current));
+                in_token = false;
+            }
+        } else {
+            current.push(c);
+            in_token = true;
+        }
+    }
+    if quote.is_some() {
+        return Err("invalid editor command (check quotes)");
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    let mut iter = tokens.into_iter();
+    let program = iter.next().ok_or("invalid editor command (check quotes)")?;
+    if program.trim().is_empty() {
+        return Err("invalid editor command (check quotes)");
+    }
+    if is_path_like_dir(&program) {
+        return Err("editor path is a directory, not an executable");
+    }
+    Ok((program, iter.collect()))
+}
+
+/// Parse an editor command line into `(program, args)`.
+/// Existing file paths (including unquoted Windows paths with spaces) are
+/// returned intact as the program with no extra arguments. Otherwise tokens are
+/// split on whitespace respecting `"..."` and `'...'` quotes without stripping
+/// Windows `\` path separators. Returns `None` if empty, program is empty, or
+/// quotes are unmatched.
+pub fn parse_editor_command(raw: &str) -> Option<(String, Vec<String>)> {
+    parse_editor_command_detailed(raw).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::app::{App, MatrixSource};
@@ -173,5 +280,123 @@ mod tests {
         assert_eq!(parse_value("yes", None), Ok(NtValue::Str("yes".into())));
         assert_eq!(parse_value("true", None), Ok(NtValue::Boolean(true)));
         assert_eq!(parse_value("false", None), Ok(NtValue::Boolean(false)));
+    }
+
+    #[test]
+    fn resolve_editor_priority_and_blanks() {
+        use super::{resolve_editor_from, EditorSource};
+
+        assert_eq!(EditorSource::Config.label(), "configured");
+        assert_eq!(EditorSource::EnvVisual.label(), "$VISUAL");
+        assert_eq!(EditorSource::EnvEditor.label(), "$EDITOR");
+
+        assert_eq!(
+            resolve_editor_from(Some("  nvim  "), Some("vim"), Some("nano")),
+            Some(("nvim".into(), EditorSource::Config))
+        );
+        assert_eq!(
+            resolve_editor_from(Some("   "), Some(" vim "), Some("nano")),
+            Some(("vim".into(), EditorSource::EnvVisual))
+        );
+        assert_eq!(
+            resolve_editor_from(None, Some(""), Some("  code --wait ")),
+            Some(("code --wait".into(), EditorSource::EnvEditor))
+        );
+        assert_eq!(
+            resolve_editor_from(Some("   "), Some(" \t "), Some("nano")),
+            Some(("nano".into(), EditorSource::EnvEditor))
+        );
+        assert_eq!(resolve_editor_from(None, None, None), None);
+        assert_eq!(resolve_editor_from(Some(""), Some("  \t "), Some("")), None);
+    }
+
+    #[test]
+    fn parse_editor_command_cases() {
+        use super::parse_editor_command;
+
+        assert_eq!(parse_editor_command(""), None);
+        assert_eq!(parse_editor_command("   "), None);
+        assert_eq!(parse_editor_command(r#""""#), None);
+        assert_eq!(parse_editor_command("''"), None);
+        assert_eq!(parse_editor_command(r#""" --wait"#), None);
+        assert_eq!(parse_editor_command(r#""   ""#), None);
+        assert_eq!(parse_editor_command(r#""   " --wait"#), None);
+        assert_eq!(parse_editor_command(r#"code "unclosed"#), None);
+        assert_eq!(parse_editor_command("'unclosed"), None);
+
+        assert_eq!(parse_editor_command("nvim"), Some(("nvim".into(), vec![])));
+        assert_eq!(
+            parse_editor_command("  code --wait "),
+            Some(("code".into(), vec!["--wait".into()]))
+        );
+        assert_eq!(
+            parse_editor_command(r#"code --arg="a b""#),
+            Some(("code".into(), vec!["--arg=a b".into()]))
+        );
+        assert_eq!(
+            parse_editor_command(r#""C:\Program Files\VS Code\code.exe" --wait"#),
+            Some((
+                r"C:\Program Files\VS Code\code.exe".into(),
+                vec!["--wait".into()]
+            ))
+        );
+        assert_eq!(
+            parse_editor_command(r#""C:\Program Files\VS Code\" --wait"#),
+            Some((r"C:\Program Files\VS Code\".into(), vec!["--wait".into()]))
+        );
+        assert_eq!(
+            parse_editor_command(r"'/Applications/My Editor/ed' --flag -n"),
+            Some((
+                "/Applications/My Editor/ed".into(),
+                vec!["--flag".into(), "-n".into()]
+            ))
+        );
+        assert_eq!(
+            parse_editor_command(r"C:\Tools\ed.exe --wait"),
+            Some((r"C:\Tools\ed.exe".into(), vec!["--wait".into()]))
+        );
+
+        use super::{is_path_like_dir, parse_editor_command_detailed};
+
+        let sys_tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        assert!(!is_path_like_dir("code"));
+        assert!(is_path_like_dir("."));
+        assert!(is_path_like_dir(".."));
+        assert!(is_path_like_dir(&sys_tmp));
+        assert_eq!(parse_editor_command(&sys_tmp), None);
+        assert_eq!(
+            parse_editor_command_detailed(&format!("\"{}\" --wait", sys_tmp)),
+            Err("editor path is a directory, not an executable")
+        );
+        assert_eq!(
+            parse_editor_command_detailed(r#"code "unclosed"#),
+            Err("invalid editor command (check quotes)")
+        );
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir =
+            TempDir(std::env::temp_dir().join(format!("riont-editor-path-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let spaced_dir = dir.0.join("dir with spaces");
+        std::fs::create_dir_all(&spaced_dir).expect("create spaced dir");
+        let spaced_str = spaced_dir.to_string_lossy();
+        assert!(is_path_like_dir(&spaced_str));
+        if let Some(base) = spaced_dir.file_name().and_then(|n| n.to_str()) {
+            assert!(!is_path_like_dir(base));
+        }
+        assert_eq!(parse_editor_command(&spaced_str), None);
+        assert_eq!(
+            parse_editor_command_detailed(&format!("\"{}\" --wait", spaced_str)),
+            Err("editor path is a directory, not an executable")
+        );
+        let file = spaced_dir.join("my editor.sh");
+        std::fs::write(&file, "#!/bin/sh\n").expect("write dummy editor");
+        let raw = file.to_string_lossy().into_owned();
+        assert_eq!(parse_editor_command(&raw), Some((raw, vec![])));
     }
 }

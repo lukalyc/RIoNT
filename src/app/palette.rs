@@ -162,7 +162,24 @@ impl App {
                 );
                 UiAction::None
             }
-            Command::SettingsOpen => UiAction::OpenEditor(crate::config::Config::path()),
+            Command::SettingsOpen => match self.resolve_configured_editor() {
+                None => {
+                    self.toast(
+                        ToastKind::Error,
+                        "system has no configured editor — run 'Settings: Set External Editor' or set $VISUAL/$EDITOR",
+                    );
+                    UiAction::None
+                }
+                Some(resolved) => {
+                    self.pending_editor = Some(resolved);
+                    self.mode = Mode::ConfirmOpenEditor;
+                    UiAction::None
+                }
+            },
+            Command::SettingsSetEditor => {
+                self.open_set_editor_prompt();
+                UiAction::None
+            }
             Command::SettingsView => {
                 self.mode = Mode::SettingsView;
                 UiAction::None

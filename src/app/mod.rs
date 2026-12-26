@@ -15,7 +15,7 @@ mod watchlist;
 pub(crate) use helpers::lookup_store_topic;
 #[cfg(test)]
 pub(crate) use helpers::parse_value;
-pub use helpers::resolve_target;
+pub use helpers::{parse_editor_command, resolve_editor_from, resolve_target, EditorSource};
 use text_input::TextInput;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -34,6 +34,8 @@ pub enum Mode {
     PickPreset,
     /// Confirmation dialog before clearing a preset slot.
     ConfirmClearPreset,
+    /// Confirmation dialog before launching the resolved external editor.
+    ConfirmOpenEditor,
     /// Read-only configuration summary.
     SettingsView,
     /// Enlarged field view: near-fullscreen field popup for the hovered
@@ -106,9 +108,10 @@ pub enum Command {
     TreeCollapseAll,
     TreeExpandAll,
     TreeToggleInternal,
+    SettingsSetEditor,
 }
 
-pub const COMMANDS: [(Command, &str); 20] = [
+pub const COMMANDS: [(Command, &str); 21] = [
     (Command::SettingsOpen, "Settings: Open Configuration"),
     (Command::SettingsView, "Settings: View Settings"),
     (Command::SettingsAddTarget, "Settings: Add Robot Target"),
@@ -141,6 +144,7 @@ pub const COMMANDS: [(Command, &str); 20] = [
     (Command::TreeCollapseAll, "Tree: Collapse All"),
     (Command::TreeExpandAll, "Tree: Expand All"),
     (Command::TreeToggleInternal, "Tree: Toggle Internal Topics"),
+    (Command::SettingsSetEditor, "Settings: Set External Editor"),
 ];
 
 /// The focused single-input prompts opened from the palette or preset bar.
@@ -149,6 +153,7 @@ pub enum PromptKind {
     AddTarget,
     SavePreset { slot: usize },
     RenamePreset { slot: usize },
+    SetEditor,
 }
 
 /// Outcome of a key press: what the caller (main loop) must do about it.
@@ -164,8 +169,11 @@ pub enum UiAction {
         user: String,
         cmd: String,
     },
-    /// Suspend the TUI, open the file in $EDITOR, then resume.
-    OpenEditor(std::path::PathBuf),
+    /// Suspend the TUI, open the file in the resolved editor, then resume.
+    OpenEditor {
+        path: std::path::PathBuf,
+        editor: String,
+    },
     /// Force a full terminal clear/repaint (Ctrl+L).
     ClearTerminal,
 }
@@ -307,6 +315,11 @@ pub struct App {
     pub prompt_error: Option<String>,
     /// Slot pending confirmation in `Mode::ConfirmClearPreset`.
     pub clear_preset_slot: Option<usize>,
+    /// Resolved editor command + source pending confirmation in `Mode::ConfirmOpenEditor`.
+    pub pending_editor: Option<(String, EditorSource)>,
+    /// Test-only override for `($VISUAL, $EDITOR)` so tests never mutate process env.
+    #[cfg(test)]
+    pub env_editor_override: Option<(Option<String>, Option<String>)>,
     /// Shared cursor for the list pickers (PickTarget / PickPreset).
     pub picker_cursor: usize,
     pub palette_query: TextInput,
@@ -449,6 +462,9 @@ impl App {
             prompt_input: TextInput::new(),
             prompt_error: None,
             clear_preset_slot: None,
+            pending_editor: None,
+            #[cfg(test)]
+            env_editor_override: None,
             picker_cursor: 0,
             palette_query: TextInput::new(),
             palette_matches: Vec::new(),
@@ -595,6 +611,24 @@ impl App {
     #[cfg(test)]
     pub fn new_test(target: String) -> Self {
         Self::with_config(target, crate::config::Config::with_defaults())
+    }
+
+    pub fn resolve_configured_editor(&self) -> Option<(String, EditorSource)> {
+        #[cfg(test)]
+        if let Some((ref visual, ref editor)) = self.env_editor_override {
+            return resolve_editor_from(
+                self.config.system.editor.as_deref(),
+                visual.as_deref(),
+                editor.as_deref(),
+            );
+        }
+        let visual = std::env::var("VISUAL").ok();
+        let editor = std::env::var("EDITOR").ok();
+        resolve_editor_from(
+            self.config.system.editor.as_deref(),
+            visual.as_deref(),
+            editor.as_deref(),
+        )
     }
 
     // ------------------------------------------------------------------

@@ -128,7 +128,7 @@ impl App {
             .enumerate()
             .filter_map(|(i, (_, name))| self.matcher.fuzzy_match(name, q).map(|s| (s, i)))
             .collect();
-        scored.sort_unstable_by_key(|(score, _)| std::cmp::Reverse(*score));
+        scored.sort_by_key(|&(score, i)| (std::cmp::Reverse(score), i));
         self.palette_matches = scored.into_iter().map(|(_, i)| i).collect();
         self.palette_cursor = 0;
     }
