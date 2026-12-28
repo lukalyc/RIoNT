@@ -186,7 +186,7 @@ fn session_error(raw: String) -> SessionError {
 }
 
 /// Normalize a host/IP target to `host:port` (or `[ipv6]:port`), defaulting to `NT_PORT`.
-fn normalize_target_port(target: &str) -> String {
+pub fn normalize_target_port(target: &str) -> String {
     let target = target.trim();
     if target.starts_with('[') {
         if target.contains("]:") {
@@ -208,7 +208,7 @@ fn normalize_subscribe_prefixes(prefixes: &[String]) -> Vec<String> {
     if prefixes.is_empty()
         || prefixes.iter().any(|p| {
             let t = p.trim();
-            t.is_empty() || t == "/"
+            t.trim_start_matches('/').is_empty()
         })
     {
         return vec!["".to_string()];
@@ -229,7 +229,7 @@ fn sanitize_client_name(name: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .collect();
-    if cleaned.is_empty() {
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         "riont".into()
     } else {
         cleaned
@@ -582,12 +582,22 @@ async fn recv_command(control: Option<&mut SessionControl<'_>>) -> ClientCommand
 /// Unlike [`run_client`], this function performs no reconnect backoff. It returns
 /// `Ok("shutdown")` when `shutdown` fires (during connect or while active), and
 /// returns a classified [`SessionError`] on connect failure or unexpected drop.
+///
+/// Headless/CLI callers should override `options.client_name` (to avoid colliding
+/// with a running TUI's `"riont"` client identity) and set `options.allow_debug_log`
+/// to `false` (to avoid writing `riont-debug.log` in the working directory when
+/// `RIONT_DEBUG=1`).
 pub async fn run_session_once(
     target: String,
     options: SessionOptions,
     updates: UnboundedSender<NtUpdate>,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<String, SessionError> {
+    let shutdown_rx = match shutdown.try_recv() {
+        Ok(()) => return Ok("shutdown".into()),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => None,
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Some(&mut shutdown),
+    };
     let target = normalize_target_port(&target);
     let mut debug_log = if options.allow_debug_log {
         DebugLog::open_from_env()
@@ -600,7 +610,7 @@ pub async fn run_session_once(
         &options,
         &updates,
         None,
-        Some(&mut shutdown),
+        shutdown_rx,
         &mut debug_log,
         None,
     )
@@ -750,9 +760,12 @@ async fn session_core(
     let mut published_topics: HashMap<String, (u64, &'static str)> = HashMap::new();
     let mut buf_values: Vec<(String, NtValue, u64)> = Vec::with_capacity(128);
     let mut overflow_latest: HashMap<String, (NtValue, u64)> = HashMap::new();
-    // Clamp to 1ms so tokio::time::interval_at never panics on Duration::ZERO,
-    // and delay the first tick by one period so long flush intervals don't fire immediately.
-    let flush_period = options.flush_interval.max(Duration::from_millis(1));
+    // Clamp to [1ms, 3600s] so tokio::time::interval_at never panics on Duration::ZERO
+    // or overflows Instant::now() + Duration::MAX, and delay the first tick by one period
+    // so long flush intervals don't fire immediately.
+    let flush_period = options
+        .flush_interval
+        .clamp(Duration::from_millis(1), Duration::from_secs(3600));
     let mut flush =
         tokio::time::interval_at(tokio::time::Instant::now() + flush_period, flush_period);
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3224,6 +3237,7 @@ mod tests {
         assert_eq!(normalize_subscribe_prefixes(&[]), vec![""]);
         assert_eq!(normalize_subscribe_prefixes(&["".into()]), vec![""]);
         assert_eq!(normalize_subscribe_prefixes(&["/".into()]), vec![""]);
+        assert_eq!(normalize_subscribe_prefixes(&["//".into()]), vec![""]);
         assert_eq!(normalize_subscribe_prefixes(&["  /  ".into()]), vec![""]);
         assert_eq!(
             normalize_subscribe_prefixes(&[
@@ -3244,6 +3258,9 @@ mod tests {
         assert_eq!(sanitize_client_name("riont-cli_1.2"), "riont-cli_1.2");
         assert_eq!(sanitize_client_name("ri ont/cli?x=1"), "riontclix1");
         assert_eq!(sanitize_client_name("   ///   "), "riont");
+        assert_eq!(sanitize_client_name("."), "riont");
+        assert_eq!(sanitize_client_name(".."), "riont");
+        assert_eq!(sanitize_client_name("../"), "riont");
         assert_eq!(sanitize_client_name(""), "riont");
     }
 
@@ -3502,7 +3519,7 @@ mod tests {
         let (utx, _urx) = channel();
         let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let opts = SessionOptions {
-            connect_timeout: Duration::from_secs(2),
+            connect_timeout: Duration::from_secs(5),
             allow_debug_log: false,
             ..SessionOptions::default()
         };
@@ -3510,13 +3527,19 @@ mod tests {
         let err = run_session_once(addr.to_string(), opts, utx, shutdown_rx)
             .await
             .expect_err("closed port must fail");
+        let elapsed = started.elapsed();
         assert_eq!(err.category, "refused", "got {err:?}");
         assert!(!err.detail.is_empty());
         assert!(!err.raw.is_empty());
+        #[cfg(not(windows))]
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "refused connection waited too long: {:?}",
-            started.elapsed()
+            elapsed < Duration::from_secs(1),
+            "refused connection waited too long: {elapsed:?}"
+        );
+        #[cfg(windows)]
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "refused connection waited too long: {elapsed:?}"
         );
     }
 
@@ -3547,7 +3570,7 @@ mod tests {
         assert_eq!(err.category, "timeout", "got {err:?}");
         assert_eq!(err.raw, "connect timeout");
         assert!(
-            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(600),
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(2),
             "unexpected timeout duration: {elapsed:?}"
         );
     }

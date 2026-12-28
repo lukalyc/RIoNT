@@ -1763,7 +1763,8 @@ mod tests {
              int8 s:4; \
              bool flag:1; \
              float f; \
-             uint64 big",
+             uint64 big; \
+             enum { Zero=0, One=1 } uint64 big_enum",
         )
         .unwrap();
         schemas.insert("TypedPacket".into(), schema);
@@ -1778,6 +1779,7 @@ mod tests {
         bytes.push(0x1Fu8); // s = -1 (bits 0..4), flag = true (bit 4; same 1-byte storage)
         bytes.extend_from_slice(&1.5f32.to_le_bytes());
         bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        bytes.extend_from_slice(&(1u64 << 63).to_le_bytes());
 
         let decoded = decode_dynamic_struct_typed("struct:TypedPacket", &bytes, &schemas, 0)
             .expect("decode typed packet");
@@ -1807,6 +1809,7 @@ mod tests {
                 ("flag".into(), DecodedValue::Bool(true)),
                 ("f".into(), DecodedValue::Float(1.5)),
                 ("big".into(), DecodedValue::Uint(u64::MAX)),
+                ("big_enum".into(), DecodedValue::Uint(1u64 << 63)),
             ])
         );
     }

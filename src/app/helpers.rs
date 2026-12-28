@@ -78,26 +78,15 @@ pub(super) fn copy_to_clipboard(text: &str) -> Result<(), String> {
 /// target, mirroring the CLI argument handling in main.
 pub fn resolve_target(input: &str) -> String {
     let input = input.trim();
-    let port = riont_nt4::NT_PORT;
-    // Team number -> 10.TE.AM.2 (valid for team < 25600, since team / 100 <= 255).
-    if let Ok(team) = input.parse::<u32>() {
-        if team < 25600 {
-            return format!("10.{}.{}.2:{}", team / 100, team % 100, port);
+    // Team number -> 10.TE.AM.2 (valid for 1 <= team < 25600, since team / 100 <= 255).
+    if !input.is_empty() && input.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(team) = input.parse::<u32>() {
+            if (1..25600).contains(&team) {
+                return format!("10.{}.{}.2:{}", team / 100, team % 100, riont_nt4::NT_PORT);
+            }
         }
     }
-    if input.starts_with('[') {
-        if input.contains("]:") {
-            input.to_string()
-        } else {
-            format!("{input}:{port}")
-        }
-    } else if input.matches(':').count() > 1 {
-        format!("[{input}]:{port}")
-    } else if input.contains(':') {
-        input.to_string()
-    } else {
-        format!("{input}:{port}")
-    }
+    riont_nt4::normalize_target_port(input)
 }
 
 /// Where the resolved external editor command came from.
@@ -411,6 +400,8 @@ mod tests {
 
         let p = riont_nt4::NT_PORT;
         for (input, expected) in [
+            ("0", format!("0:{p}")),
+            ("+118", format!("+118:{p}")),
             ("1", format!("10.0.1.2:{p}")),
             ("42", format!("10.0.42.2:{p}")),
             ("105", format!("10.1.5.2:{p}")),

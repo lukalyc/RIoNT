@@ -1204,15 +1204,16 @@ impl Store {
     }
 
     /// Iterate topics strictly under `prefix/` in sorted order in `O(log T + K)`.
-    /// Leading `/` on `prefix` (and on stored topic keys) is normalized so both
-    /// `Field` and `/Field` match topics under either spelling.
+    /// Leading `/` characters on `prefix` (and an optional leading `/` on stored
+    /// topic keys) are normalized so `Field`, `/Field`, and `//Field` match topics
+    /// under either spelling.
     pub fn topics_with_prefix<'a>(
         &'a self,
         prefix: &'a str,
     ) -> impl Iterator<Item = (&'a String, &'a TopicData)> + 'a {
-        let canonical = prefix.strip_prefix('/').unwrap_or(prefix);
+        let canonical = prefix.trim_start_matches('/');
         let slashless_bounds = prefix_bounds(canonical);
-        let (first_bounds, second_bounds) = if canonical.is_empty() || canonical.starts_with('/') {
+        let (first_bounds, second_bounds) = if canonical.is_empty() {
             (slashless_bounds, None)
         } else {
             let mut prefixed = String::with_capacity(canonical.len() + 1);
@@ -1255,6 +1256,10 @@ fn prefix_bounds(prefix: &str) -> std::ops::Range<String> {
 }
 
 /// Discovered WPILib `String Chooser` topic group.
+///
+/// `effective` follows `active -> selected -> default` (robot truth) and
+/// empty-option choosers are retained, whereas the TUI `chooser_for_dir` uses
+/// `selected -> active -> default` and skips empty-option choosers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChooserInfo {
     pub path: String,
@@ -1268,6 +1273,10 @@ pub struct ChooserInfo {
 
 /// Discover every `*/.type == "String Chooser"` group in `store`, sorted by
 /// canonical slashless `path` and deduplicated across leading `/` spellings.
+///
+/// Uses `active -> selected -> default` (robot truth) for `effective` and
+/// keeps empty-option choosers, whereas the TUI `chooser_for_dir` uses
+/// `selected -> active -> default` and skips empty-option choosers.
 pub fn discover_choosers(store: &Store) -> Vec<ChooserInfo> {
     let mut paths = BTreeSet::new();
     for (name, td) in &store.topics {
@@ -2253,8 +2262,13 @@ mod tests {
             .topics_with_prefix("/Swerve")
             .map(|(k, _)| k.as_str())
             .collect();
+        let from_double_slashed: Vec<&str> = store
+            .topics_with_prefix("//Swerve")
+            .map(|(k, _)| k.as_str())
+            .collect();
         assert_eq!(from_slashless, vec!["/Swerve/FL", "Swerve/FR"]);
         assert_eq!(from_slashed, from_slashless);
+        assert_eq!(from_double_slashed, from_slashless);
 
         store.apply_value(".schema/struct:A", NtValue::Str("double x".into()), 7, now);
         store.apply_value("/.schema/struct:B", NtValue::Str("double y".into()), 8, now);
