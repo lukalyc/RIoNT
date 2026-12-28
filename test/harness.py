@@ -32,12 +32,16 @@ Run:  conda run -n nt-tui-test python test/harness.py
 """
 import codecs
 import json
+import math
 import os
+import queue
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -888,6 +892,682 @@ def scenario_quit(tui, server):
     check("clean exit code", tui.exitstatus in (0, None), tui.exitstatus)
 
 
+def _closed_port():
+    """Return a local TCP port that is currently closed (nothing listening)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _read_bytes_and_mtime(path):
+    """Return (bytes, mtime_ns) for `path`, or (None, None) if missing."""
+    try:
+        st = os.stat(path)
+        with open(path, "rb") as fh:
+            return fh.read(), st.st_mtime_ns
+    except OSError:
+        return None, None
+
+
+def _run_cli(args, cwd, env, timeout=10.0):
+    return subprocess.run(
+        [EXE, *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        cwd=cwd,
+        timeout=timeout,
+    )
+
+
+def _parse_json(text):
+    try:
+        return json.loads(text), None
+    except (TypeError, ValueError) as exc:
+        return None, f"{exc}: {str(text)[:240]!r}"
+
+
+def _tree_node_names(nodes):
+    names = []
+    for node in nodes or []:
+        if isinstance(node, dict):
+            name = node.get("name")
+            if isinstance(name, str):
+                names.append(name)
+            names.extend(_tree_node_names(node.get("children")))
+    return names
+
+
+def _entry_is_installed(obj):
+    if isinstance(obj, str):
+        return obj == "installed"
+    if isinstance(obj, dict):
+        return (
+            obj.get("status") == "installed"
+            or obj.get("state") == "installed"
+            or obj.get("installed") is True
+        )
+    return False
+
+
+def _skill_reports_project_installed(data):
+    """True when parsed `riont skill status` JSON reports project installed."""
+    if not isinstance(data, dict):
+        return False
+    if _entry_is_installed(data.get("project")):
+        return True
+    if data.get("project_status") == "installed":
+        return True
+    if data.get("scope") == "project" and _entry_is_installed(data):
+        return True
+    for val in data.values():
+        if isinstance(val, dict) and _entry_is_installed(val.get("project")):
+            return True
+        if isinstance(val, list):
+            for item in val:
+                if (
+                    isinstance(item, dict)
+                    and any(
+                        item.get(k) == "project"
+                        for k in ("scope", "target", "kind", "name")
+                    )
+                    and _entry_is_installed(item)
+                ):
+                    return True
+    return False
+
+
+def _publish_cli_fixtures(harness):
+    """Publish temporary NT4 fixtures for CLI contract checks.
+
+    Returns (pubs, p_watch) so callers keep publishers alive until teardown.
+    """
+    pubs = []
+
+    def _pub(topic, value):
+        p = topic.publish()
+        p.set(value)
+        pubs.append(p)
+        return p
+
+    def _pub_raw(name, type_str, payload):
+        p = harness.getRawTopic(name).publish(type_str)
+        p.set(payload)
+        pubs.append(p)
+        return p
+
+    # SendableChooser with active != selected to verify mismatch detection.
+    _pub(harness.getStringTopic("/SmartDashboard/CliAuto/.type"), "String Chooser")
+    _pub(harness.getStringArrayTopic("/SmartDashboard/CliAuto/options"), ["A", "B"])
+    _pub(harness.getStringTopic("/SmartDashboard/CliAuto/default"), "A")
+    _pub(harness.getStringTopic("/SmartDashboard/CliAuto/selected"), "B")
+    _pub(harness.getStringTopic("/SmartDashboard/CliAuto/active"), "A")
+
+    # Field2d group (pose decoding via parent dir /.type).
+    _pub(harness.getStringTopic("/SmartDashboard/CliField/.type"), "Field2d")
+    _pub(harness.getDoubleArrayTopic("/SmartDashboard/CliField/Robot"), [1.5, 2.5, 90.0])
+
+    # Built-in struct:Pose2d (24-byte LE x, y, radians).
+    _pub_raw(
+        "/SmartDashboard/CliPose",
+        "struct:Pose2d",
+        struct.pack("<ddd", 1.0, 2.0, math.pi / 2.0),
+    )
+
+    # Custom WPILib struct schema + 12-byte LE instance.
+    _pub_raw(
+        "/.schema/struct:TestMotor",
+        "structschema",
+        b"double volts;int32 rpm;",
+    )
+    _pub_raw(
+        "/SmartDashboard/CliMotor",
+        "struct:TestMotor",
+        struct.pack("<di", 12.5, 3200),
+    )
+
+    # Non-finite double, exact/sibling topics, and dynamic watch topic.
+    _pub(harness.getDoubleTopic("/SmartDashboard/CliNaN"), math.nan)
+    _pub(harness.getDoubleTopic("/SmartDashboard/CliKP"), 1.25)
+    _pub(harness.getDoubleTopic("/SmartDashboard/CliKP2"), 9.5)
+    p_watch = _pub(harness.getDoubleTopic("/SmartDashboard/CliWatch"), 1.0)
+
+    harness.flush()
+    return pubs, p_watch
+
+
+def _wait_cli_fixtures_on_server(harness, cwd, env, timeout=10.0):
+    """Poll via `riont get` until server reflects all CLI fixtures."""
+    wanted = [
+        "SmartDashboard/CliAuto/.type",
+        "SmartDashboard/CliAuto/options",
+        "SmartDashboard/CliAuto/default",
+        "SmartDashboard/CliAuto/selected",
+        "SmartDashboard/CliAuto/active",
+        "SmartDashboard/CliField/Robot",
+        "SmartDashboard/CliPose",
+        "SmartDashboard/CliMotor",
+        "SmartDashboard/CliNaN",
+        "SmartDashboard/CliKP",
+        "SmartDashboard/CliKP2",
+        "SmartDashboard/CliWatch",
+    ]
+    last_detail = ""
+
+    def _ready():
+        nonlocal last_detail
+        harness.flush()
+        res = _run_cli(["get", "-t", TARGET, *wanted], cwd, env, timeout=5.0)
+        if res.returncode != 0:
+            last_detail = f"rc={res.returncode} stderr={res.stderr[:200]!r}"
+            return False
+        data, err = _parse_json(res.stdout)
+        if err or not isinstance(data, dict):
+            last_detail = f"bad json: {err}"
+            return False
+        by_name = {
+            t.get("name"): t
+            for t in data.get("topics", [])
+            if isinstance(t, dict)
+        }
+        motor = by_name.get("SmartDashboard/CliMotor", {})
+        field = by_name.get("SmartDashboard/CliField/Robot", {})
+        auto_active = by_name.get("SmartDashboard/CliAuto/active", {})
+        watch = by_name.get("SmartDashboard/CliWatch", {})
+        ok = (
+            set(wanted).issubset(by_name.keys())
+            and isinstance(motor.get("decoded"), dict)
+            and isinstance(field.get("decoded_pose"), dict)
+            and auto_active.get("value") == "A"
+            and watch.get("value") == 1.0
+        )
+        if not ok:
+            last_detail = (
+                f"missing={sorted(set(wanted) - set(by_name.keys()))} "
+                f"motor_decoded={bool(motor.get('decoded'))} "
+                f"field_pose={bool(field.get('decoded_pose'))}"
+            )
+        return ok
+
+    return wait_until(_ready, timeout=timeout, desc="CLI fixtures on server"), last_detail
+
+
+def scenario_cli(harness):
+    """Cross-process contract tests for headless CLI and `riont skill`."""
+    tmp_cwd = tempfile.mkdtemp(prefix="riont-cli-cwd-")
+    skill_cwd = tempfile.mkdtemp(prefix="riont-skill-cwd-")
+    skill_home = tempfile.mkdtemp(prefix="riont-skill-home-")
+    cli_env = dict(os.environ, RIONT_CONFIG=CFG_PATH, RIONT_DEBUG="1")
+    cli_env.pop("RIONT_TARGET", None)
+    cli_env.pop("RIONT_HEADLESS", None)
+    skill_env = dict(
+        cli_env,
+        HOME=skill_home,
+        USERPROFILE=skill_home,
+        XDG_CONFIG_HOME=os.path.join(skill_home, ".config"),
+    )
+
+    pubs = []
+    watch_proc = None
+    tui = None
+    prev_screen = CURRENT["screen"]
+    try:
+        cfg_bytes_before, cfg_mtime_before = _read_bytes_and_mtime(CFG_PATH)
+        pubs, p_watch = _publish_cli_fixtures(harness)
+        fixtures_ok, fixtures_detail = _wait_cli_fixtures_on_server(
+            harness, tmp_cwd, cli_env
+        )
+        check("cli: fixtures visible on NT4 server", fixtures_ok, fixtures_detail)
+
+        # status (connected)
+        res = _run_cli(["status", "-t", TARGET], tmp_cwd, cli_env)
+        data, err = _parse_json(res.stdout)
+        check(
+            "cli status: exit 0 and connected JSON",
+            res.returncode == 0
+            and err is None
+            and isinstance(data, dict)
+            and data.get("connected") is True
+            and (data.get("topic_count") or 0) > 0,
+            f"rc={res.returncode} err={err} out={res.stdout[:240]!r} stderr={res.stderr[:240]!r}",
+        )
+
+        # status (closed port -> exit 3 + JSON on stdout with error.hint)
+        closed_target = f"127.0.0.1:{_closed_port()}"
+        res = _run_cli(
+            ["status", "-t", closed_target, "--timeout", "2s"], tmp_cwd, cli_env
+        )
+        data, err = _parse_json(res.stdout)
+        hint = (
+            data.get("error", {}).get("hint")
+            if isinstance(data, dict) and isinstance(data.get("error"), dict)
+            else None
+        )
+        check(
+            "cli status (offline): exit 3, connected=false, non-empty hint",
+            res.returncode == 3
+            and err is None
+            and isinstance(data, dict)
+            and data.get("connected") is False
+            and isinstance(hint, str)
+            and bool(hint.strip()),
+            f"rc={res.returncode} err={err} out={res.stdout[:240]!r} stderr={res.stderr[:240]!r}",
+        )
+
+        # tree
+        res = _run_cli(["tree", "-t", TARGET, "--depth", "2"], tmp_cwd, cli_env)
+        data, err = _parse_json(res.stdout)
+        nodes = data.get("nodes") if isinstance(data, dict) else None
+        all_names = _tree_node_names(nodes)
+        check(
+            "cli tree: exit 0, non-empty nodes, internal topics hidden",
+            res.returncode == 0
+            and err is None
+            and isinstance(nodes, list)
+            and len(nodes) > 0
+            and (data.get("hidden_internal") or 0) > 0
+            and not any(n.startswith((".", "$")) for n in all_names),
+            f"rc={res.returncode} err={err} hidden={data.get('hidden_internal') if isinstance(data, dict) else None} out={res.stdout[:240]!r}",
+        )
+
+        # ls glob
+        res = _run_cli(["ls", "-t", TARGET, "SmartDashboard/Cli*"], tmp_cwd, cli_env)
+        data, err = _parse_json(res.stdout)
+        ls_names = {
+            t.get("name")
+            for t in (data.get("topics", []) if isinstance(data, dict) else [])
+            if isinstance(t, dict)
+        }
+        check(
+            "cli ls: finds CliKP and CliKP2",
+            res.returncode == 0
+            and err is None
+            and {"SmartDashboard/CliKP", "SmartDashboard/CliKP2"}.issubset(ls_names),
+            f"rc={res.returncode} err={err} names={sorted(ls_names)}",
+        )
+
+        # get exact (must not leak sibling CliKP2)
+        res = _run_cli(["get", "-t", TARGET, "SmartDashboard/CliKP"], tmp_cwd, cli_env)
+        data, err = _parse_json(res.stdout)
+        topics = data.get("topics", []) if isinstance(data, dict) else []
+        names = [t.get("name") for t in topics if isinstance(t, dict)]
+        check(
+            "cli get exact: returns only CliKP=1.25",
+            res.returncode == 0
+            and err is None
+            and names == ["SmartDashboard/CliKP"]
+            and topics[0].get("value") == 1.25,
+            f"rc={res.returncode} err={err} out={res.stdout[:240]!r}",
+        )
+
+        # get NaN (must be JSON string "NaN", not null)
+        res = _run_cli(["get", "-t", TARGET, "SmartDashboard/CliNaN"], tmp_cwd, cli_env)
+        data, err = _parse_json(res.stdout)
+        topics = data.get("topics", []) if isinstance(data, dict) else []
+        check(
+            "cli get NaN: encodes as string 'NaN'",
+            res.returncode == 0
+            and err is None
+            and len(topics) == 1
+            and topics[0].get("value") == "NaN",
+            f"rc={res.returncode} err={err} out={res.stdout[:240]!r}",
+        )
+
+        # get custom struct TestMotor
+        res = _run_cli(
+            ["get", "-t", TARGET, "SmartDashboard/CliMotor"], tmp_cwd, cli_env
+        )
+        data, err = _parse_json(res.stdout)
+        topics = data.get("topics", []) if isinstance(data, dict) else []
+        motor = topics[0] if topics and isinstance(topics[0], dict) else {}
+        motor_val = motor.get("value") if isinstance(motor.get("value"), dict) else {}
+        check(
+            "cli get custom struct: decodes TestMotor volts=12.5 rpm=3200",
+            res.returncode == 0
+            and err is None
+            and motor_val.get("volts") == 12.5
+            and motor_val.get("rpm") == 3200,
+            f"rc={res.returncode} err={err} out={res.stdout[:240]!r}",
+        )
+
+        # get Pose2d
+        res = _run_cli(
+            ["get", "-t", TARGET, "SmartDashboard/CliPose"], tmp_cwd, cli_env
+        )
+        data, err = _parse_json(res.stdout)
+        topics = data.get("topics", []) if isinstance(data, dict) else []
+        pose_val = (
+            topics[0].get("value")
+            if topics and isinstance(topics[0], dict) and isinstance(topics[0].get("value"), dict)
+            else {}
+        )
+        heading_deg = pose_val.get("heading_deg")
+        check(
+            "cli get Pose2d: decodes x_m=1.0 y_m=2.0 heading_deg~90.0",
+            res.returncode == 0
+            and err is None
+            and pose_val.get("x_m") == 1.0
+            and pose_val.get("y_m") == 2.0
+            and isinstance(heading_deg, (int, float))
+            and abs(heading_deg - 90.0) < 1e-6,
+            f"rc={res.returncode} err={err} out={res.stdout[:240]!r}",
+        )
+
+        # get Field2d robot pose (targeted parent dir /.type subscription)
+        res = _run_cli(
+            ["get", "-t", TARGET, "SmartDashboard/CliField/Robot"], tmp_cwd, cli_env
+        )
+        data, err = _parse_json(res.stdout)
+        topics = data.get("topics", []) if isinstance(data, dict) else []
+        field_pose = (
+            topics[0].get("decoded_pose")
+            if topics
+            and isinstance(topics[0], dict)
+            and isinstance(topics[0].get("decoded_pose"), dict)
+            else {}
+        )
+        check(
+            "cli get Field2d: decodes Robot pose",
+            res.returncode == 0
+            and err is None
+            and field_pose.get("x_m") == 1.5
+            and field_pose.get("y_m") == 2.5
+            and isinstance(field_pose.get("heading_deg"), (int, float))
+            and abs(field_pose["heading_deg"] - 90.0) < 1e-6,
+            f"rc={res.returncode} err={err} out={res.stdout[:240]!r}",
+        )
+
+        # get missing -> exit 4 + missing list
+        res = _run_cli(
+            ["get", "-t", TARGET, "SmartDashboard/DoesNotExist"], tmp_cwd, cli_env
+        )
+        data, err = _parse_json(res.stdout)
+        check(
+            "cli get missing: exit 4 with missing list",
+            res.returncode == 4
+            and err is None
+            and isinstance(data, dict)
+            and data.get("missing") == ["SmartDashboard/DoesNotExist"],
+            f"rc={res.returncode} err={err} out={res.stdout[:240]!r}",
+        )
+
+        # watch NDJSON: snapshot -> publish 2.5 -> update -> done
+        watch_proc = subprocess.Popen(
+            [
+                EXE,
+                "watch",
+                "-t",
+                TARGET,
+                "SmartDashboard/CliWatch",
+                "--count",
+                "2",
+                "--duration",
+                "4s",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=cli_env,
+            cwd=tmp_cwd,
+            bufsize=1,
+        )
+        watch_q = queue.Queue()
+        watch_err_chunks = []
+
+        def _pump_stream(stream, sink):
+            try:
+                for raw_ln in stream:
+                    sink(raw_ln)
+            except Exception:
+                pass
+
+        watch_out_t = threading.Thread(
+            target=_pump_stream, args=(watch_proc.stdout, watch_q.put), daemon=True
+        )
+        watch_err_t = threading.Thread(
+            target=_pump_stream,
+            args=(watch_proc.stderr, watch_err_chunks.append),
+            daemon=True,
+        )
+        watch_out_t.start()
+        watch_err_t.start()
+
+        got_first = wait_until(
+            lambda: not watch_q.empty() or watch_proc.poll() is not None,
+            timeout=5.0,
+            desc="watch initial snapshot line",
+        )
+        watch_lines = []
+        if got_first and not watch_q.empty():
+            watch_lines.append(watch_q.get_nowait())
+            p_watch.set(2.5)
+            harness.flush()
+
+        try:
+            watch_rc = watch_proc.wait(timeout=6.0)
+        except subprocess.TimeoutExpired:
+            watch_proc.kill()
+            watch_rc = watch_proc.wait(timeout=5.0)
+        watch_out_t.join(timeout=2.0)
+        watch_err_t.join(timeout=2.0)
+        while not watch_q.empty():
+            watch_lines.append(watch_q.get_nowait())
+        watch_proc = None
+
+        parsed_events = []
+        parse_err = None
+        for ln in watch_lines:
+            obj, err = _parse_json(ln)
+            if err:
+                parse_err = err
+                break
+            parsed_events.append(obj)
+        watch_stderr = "".join(watch_err_chunks)
+        check(
+            "cli watch: snapshot -> update 2.5 -> done",
+            watch_rc == 0
+            and parse_err is None
+            and len(parsed_events) == 3
+            and parsed_events[0].get("event") == "snapshot"
+            and parsed_events[0].get("value") == 1.0
+            and parsed_events[1].get("event") == "update"
+            and parsed_events[1].get("value") == 2.5
+            and parsed_events[2].get("event") == "done"
+            and parsed_events[2].get("reason") == "count",
+            f"rc={watch_rc} err={parse_err} events={parsed_events!r} stderr={watch_stderr[:200]!r}",
+        )
+
+        # choosers
+        res = _run_cli(["choosers", "-t", TARGET], tmp_cwd, cli_env)
+        data, err = _parse_json(res.stdout)
+        choosers = data.get("choosers", []) if isinstance(data, dict) else []
+        cli_auto = next(
+            (
+                c
+                for c in choosers
+                if isinstance(c, dict) and c.get("path") == "SmartDashboard/CliAuto"
+            ),
+            None,
+        )
+        check(
+            "cli choosers: detects CliAuto mismatch",
+            res.returncode == 0
+            and err is None
+            and cli_auto is not None
+            and cli_auto.get("mismatch") is True
+            and cli_auto.get("active") == "A"
+            and cli_auto.get("selected") == "B"
+            and cli_auto.get("effective") == "A",
+            f"rc={res.returncode} err={err} out={res.stdout[:300]!r}",
+        )
+
+        # schema (live server)
+        res = _run_cli(["schema", "-t", TARGET, "TestMotor"], tmp_cwd, cli_env)
+        data, err = _parse_json(res.stdout)
+        check(
+            "cli schema server: TestMotor source=server byte_size=12",
+            res.returncode == 0
+            and err is None
+            and isinstance(data, dict)
+            and data.get("source") == "server"
+            and data.get("byte_size") == 12,
+            f"rc={res.returncode} err={err} out={res.stdout[:240]!r}",
+        )
+
+        # schema (offline builtin)
+        res = _run_cli(["schema", "--builtin-only", "Pose2d"], tmp_cwd, cli_env)
+        data, err = _parse_json(res.stdout)
+        check(
+            "cli schema builtin: Pose2d source=builtin byte_size=24",
+            res.returncode == 0
+            and err is None
+            and isinstance(data, dict)
+            and data.get("source") == "builtin"
+            and data.get("byte_size") == 24,
+            f"rc={res.returncode} err={err} out={res.stdout[:240]!r}",
+        )
+
+        # read-only guard on mutating verb
+        res = _run_cli(["set", "SmartDashboard/CliKP", "9.0"], tmp_cwd, cli_env)
+        data, err = _parse_json(res.stderr)
+        err_code = (
+            data.get("error", {}).get("code")
+            if isinstance(data, dict) and isinstance(data.get("error"), dict)
+            else None
+        )
+        check(
+            "cli set: exit 2 with error.code=read_only",
+            res.returncode == 2 and err is None and err_code == "read_only",
+            f"rc={res.returncode} err={err} stderr={res.stderr[:240]!r}",
+        )
+
+        # riont skill lifecycle (isolated HOME + project dir, non-TTY stdin)
+        res = _run_cli(["skill", "print"], skill_cwd, skill_env)
+        skill_text = res.stdout.replace("\r\n", "\n")
+        check(
+            "cli skill print: exit 0 with SKILL frontmatter",
+            res.returncode == 0 and skill_text.startswith("---\nname: riont\n"),
+            f"rc={res.returncode} out={skill_text[:120]!r} stderr={res.stderr[:200]!r}",
+        )
+
+        res = _run_cli(["skill", "install", "--project"], skill_cwd, skill_env)
+        check(
+            "cli skill install --project (no .agents, no --yes): exit 2",
+            res.returncode == 2,
+            f"rc={res.returncode} out={res.stdout[:200]!r} stderr={res.stderr[:200]!r}",
+        )
+
+        skill_dir = os.path.join(skill_cwd, ".agents", "skills", "riont")
+        skill_file = os.path.join(skill_dir, "SKILL.md")
+        res = _run_cli(
+            ["skill", "install", "--project", "--yes"], skill_cwd, skill_env
+        )
+        check(
+            "cli skill install --project --yes: writes SKILL.md",
+            res.returncode == 0 and os.path.isfile(skill_file),
+            f"rc={res.returncode} exists={os.path.isfile(skill_file)} stderr={res.stderr[:200]!r}",
+        )
+
+        res = _run_cli(["skill", "status"], skill_cwd, skill_env)
+        data, err = _parse_json(res.stdout)
+        check(
+            "cli skill status: reports project installed",
+            res.returncode == 0
+            and err is None
+            and _skill_reports_project_installed(data),
+            f"rc={res.returncode} err={err} out={res.stdout[:300]!r} stderr={res.stderr[:200]!r}",
+        )
+
+        res = _run_cli(
+            ["skill", "uninstall", "--project", "--yes"], skill_cwd, skill_env
+        )
+        check(
+            "cli skill uninstall --project --yes: removes SKILL.md and empty dir",
+            res.returncode == 0
+            and not os.path.exists(skill_file)
+            and not os.path.exists(skill_dir),
+            f"rc={res.returncode} file={os.path.exists(skill_file)} dir={os.path.exists(skill_dir)} stderr={res.stderr[:200]!r}",
+        )
+
+        # Zero side-effects check BEFORE spawning the concurrent TUI
+        # (a live TUI legitimately persists CFG_PATH).
+        cfg_bytes_after, cfg_mtime_after = _read_bytes_and_mtime(CFG_PATH)
+        check(
+            "cli zero side-effects: config bytes and mtime unchanged",
+            cfg_bytes_after == cfg_bytes_before and cfg_mtime_after == cfg_mtime_before,
+            f"mtime_before={cfg_mtime_before} mtime_after={cfg_mtime_after}",
+        )
+        debug_log_cli = os.path.join(tmp_cwd, "riont-debug.log")
+        debug_log_skill = os.path.join(skill_cwd, "riont-debug.log")
+        check(
+            "cli zero side-effects: no riont-debug.log created under RIONT_DEBUG=1",
+            not os.path.exists(debug_log_cli) and not os.path.exists(debug_log_skill),
+            f"cli_log={os.path.exists(debug_log_cli)} skill_log={os.path.exists(debug_log_skill)}",
+        )
+
+        # Concurrent TUI + CLI check: unique NT4 client IDs must not kick the TUI.
+        tui = Tui()
+        CURRENT["screen"] = tui.text
+        check("cli concurrent: TUI reaches CONNECTED", wait_online(tui), tui.header())
+        check(
+            "cli concurrent: TUI receives topics",
+            wait_until(lambda: hud_topic_count(tui) > 0, timeout=10),
+            tui.header(),
+        )
+        r_s1 = _run_cli(["status", "-t", TARGET], tmp_cwd, cli_env)
+        s1_data, s1_err = _parse_json(r_s1.stdout)
+        r_g = _run_cli(["get", "-t", TARGET, "SmartDashboard/CliKP"], tmp_cwd, cli_env)
+        g_data, g_err = _parse_json(r_g.stdout)
+        r_s2 = _run_cli(["status", "-t", TARGET], tmp_cwd, cli_env)
+        s2_data, s2_err = _parse_json(r_s2.stdout)
+        g_topics = g_data.get("topics", []) if isinstance(g_data, dict) else []
+        check(
+            "cli concurrent: status + get succeed without kicking TUI",
+            r_s1.returncode == 0
+            and s1_err is None
+            and isinstance(s1_data, dict)
+            and s1_data.get("connected") is True
+            and r_g.returncode == 0
+            and g_err is None
+            and len(g_topics) == 1
+            and g_topics[0].get("value") == 1.25
+            and r_s2.returncode == 0
+            and s2_err is None
+            and isinstance(s2_data, dict)
+            and s2_data.get("connected") is True
+            and tui.alive
+            and is_connected_hud(tui.header()),
+            f"alive={tui.alive} header={tui.header()!r} s1={r_s1.returncode} g={r_g.returncode} s2={r_s2.returncode}",
+        )
+    finally:
+        if watch_proc is not None and watch_proc.poll() is None:
+            try:
+                watch_proc.kill()
+                watch_proc.wait(timeout=5)
+            except Exception:
+                pass
+        if tui is not None:
+            tui.close()
+        CURRENT["screen"] = prev_screen
+        for pub in pubs:
+            try:
+                pub.close()
+            except Exception:
+                pass
+        try:
+            harness.flush()
+        except Exception:
+            pass
+        for d in (tmp_cwd, skill_cwd, skill_home):
+            shutil.rmtree(d, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
@@ -937,6 +1617,7 @@ def main():
         # config's last_view, which a live Tui would re-persist over.
         ("wide-viewport", lambda: scenario_wide_viewport()),
         ("short-viewport", lambda: scenario_short_viewport()),
+        ("cli", lambda: scenario_cli(harness)),
     ]
 
     status = 0

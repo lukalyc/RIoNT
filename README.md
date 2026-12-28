@@ -257,6 +257,54 @@ Recent command palette (`:` / `Ctrl-P`) additions include:
 
 `Settings: View Settings` opens a scrollable popup (`j`/`k` scroll, `g`/`G` jump, `e` open Settings Table, `Esc`/`q`/`Enter`/`Ctrl-C` close) showing the config file path, active link state alongside the latest disconnect diagnostic (with age), resolved UI summary (`theme`, `split`, `mouse`, and color override counts), and active external editor setting (or `none`).
 
+## Headless CLI & AI Agent Skill
+
+RIONT v1 also includes a strictly read-only headless CLI for scripts and AI
+agents. Subcommands emit compact single-line JSON (NDJSON for `watch`; pass
+`--pretty` on snapshot commands for indented JSON), work without a TTY, and
+have zero side effects — `config.json` is read-only, no debug logs are
+written to the current directory, and running them alongside an open `riont`
+TUI is safe.
+
+```sh
+riont status -t 127.0.0.1         # sim (also: 172.22.11.2 USB, <team> radio)
+riont tree --depth 2 -t 9986      # topic hierarchy (optional prefix)
+riont ls 'Swerve/*' --type double # glob / --search / --type filter
+riont get 'SmartDashboard/*'      # current values (decoded structs, explicit NaN/Infinity)
+riont watch 'FMSInfo/*' --count 5 # NDJSON stream (default --duration 5s)
+riont choosers -t 172.22.11.2     # SendableChooser states and options
+riont schema --builtin-only       # built-in & live WPILib struct schemas
+```
+
+- **Target selection (`-t` / `--target`):** accepts a sim IP or host:port
+  (`127.0.0.1`), USB tether IP (`172.22.11.2`), or team number (`<team>` →
+  `10.TE.AM.2`). Fallback order: `--target` → `RIONT_TARGET` → `config.json`
+  `last_target` → `172.22.11.2`.
+- **Exit codes:** `0` ok, `2` usage or read-only error (mutating verbs such as
+  `set`, `put`, `publish`, `write`, `delete`, and `unset` are rejected), `3`
+  connection or timeout failure, `4` topic or schema not found.
+
+### AI Agent Skill (`riont skill`)
+
+RIONT embeds a `SKILL.md` guide teaching AI coding agents how to use the
+read-only headless CLI:
+
+```sh
+riont skill install                                # interactive: current dir, global, or custom
+riont skill install --project -y                   # install into current directory
+riont skill install --global --agent claude -y     # agents|claude|codex|cursor|gemini|antigravity|all
+riont skill install --dir <path> --dry-run         # preview custom-directory install
+riont skill print                                  # print embedded SKILL.md
+riont skill status                                 # check installed / outdated / modified state
+riont skill uninstall                              # cleanly remove installed skill
+```
+
+Interactive `riont skill install` walks through choosing the current
+directory (warning and asking for confirmation if `.agents` does not exist),
+global agent directories, or a custom `--dir`. RIONT tracks file integrity
+(`installed` / `outdated` / `modified`) and refuses to overwrite local edits
+unless `--force` is passed.
+
 ## Development & releases
 
 - **Tests:** `cargo test --workspace` (in-process) and

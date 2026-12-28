@@ -211,7 +211,7 @@ fn main() -> anyhow::Result<()> {
     {
         eprintln!(
             "riont: interactive TUI requires a terminal (TTY).\n\
-For headless agent/script use, run one of: status, tree, ls, get, watch, choosers, schema\n\
+For headless agent/script use, run one of: status, tree, ls, get, watch, choosers, schema, skill\n\
 Run `riont --help` for usage."
         );
         std::process::exit(cli::session::EXIT_USAGE);
