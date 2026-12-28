@@ -1159,16 +1159,29 @@ impl Store {
     /// Return a conservative `Field2d` robot pose when `topic` is
     /// `<prefix>/Robot`, `<prefix>/.type` equals `"Field2d"`, and its value
     /// is a finite `DoubleArray` with at least 3 elements `[x, y, deg]`.
+    /// Optional leading `/` on `topic` (and in stored keys) is normalized.
     pub fn field2d_pose(&self, topic: &str) -> Option<crate::pose::PoseReading> {
-        let prefix = topic.strip_suffix("/Robot")?;
-        if !self.field2d_prefixes.contains(prefix) {
-            return None;
+        let canonical = topic.strip_prefix('/').unwrap_or(topic);
+        let prefix = canonical.strip_suffix("/Robot")?;
+        if self.field2d_prefixes.contains(prefix) {
+            if let Some(val) = self.topics.get(canonical).and_then(|t| t.current.as_ref()) {
+                return field2d_pose_from_value(val);
+            }
         }
-        self.topics
-            .get(topic)?
-            .current
-            .as_ref()
-            .and_then(field2d_pose_from_value)
+        if !prefix.starts_with('/') {
+            let slash_prefix = format!("/{prefix}");
+            if self.field2d_prefixes.contains(&slash_prefix) {
+                let slash_topic = format!("/{canonical}");
+                if let Some(val) = self
+                    .topics
+                    .get(&slash_topic)
+                    .and_then(|t| t.current.as_ref())
+                {
+                    return field2d_pose_from_value(val);
+                }
+            }
+        }
+        None
     }
 
     /// Returns the decoded `SwerveModuleStates` slice when **exact** one live
@@ -1191,18 +1204,32 @@ impl Store {
     }
 
     /// Iterate topics strictly under `prefix/` in sorted order in `O(log T + K)`.
+    /// Leading `/` on `prefix` (and on stored topic keys) is normalized so both
+    /// `Field` and `/Field` match topics under either spelling.
     pub fn topics_with_prefix<'a>(
         &'a self,
         prefix: &'a str,
     ) -> impl Iterator<Item = (&'a String, &'a TopicData)> + 'a {
-        // ASCII '/' is 0x2f; the next byte 0x30 ('0') forms an exclusive upper bound.
-        let mut start = String::with_capacity(prefix.len() + 1);
-        start.push_str(prefix);
-        start.push('/');
-        let mut end = String::with_capacity(prefix.len() + 1);
-        end.push_str(prefix);
-        end.push('0');
-        self.topics.range(start..end)
+        let canonical = prefix.strip_prefix('/').unwrap_or(prefix);
+        let slashless_bounds = prefix_bounds(canonical);
+        let (first_bounds, second_bounds) = if canonical.is_empty() || canonical.starts_with('/') {
+            (slashless_bounds, None)
+        } else {
+            let mut prefixed = String::with_capacity(canonical.len() + 1);
+            prefixed.push('/');
+            prefixed.push_str(canonical);
+            let with_slash_bounds = prefix_bounds(&prefixed);
+            if with_slash_bounds.start < slashless_bounds.start {
+                (with_slash_bounds, Some(slashless_bounds))
+            } else {
+                (slashless_bounds, Some(with_slash_bounds))
+            }
+        };
+        self.topics.range(first_bounds).chain(
+            second_bounds
+                .into_iter()
+                .flat_map(move |b| self.topics.range(b)),
+        )
     }
 
     /// Pose trail samples for `name` (None if the topic was never seen or
@@ -1213,6 +1240,145 @@ impl Store {
 
     pub fn sorted_names(&self) -> Vec<String> {
         self.topics.keys().cloned().collect()
+    }
+}
+
+fn prefix_bounds(prefix: &str) -> std::ops::Range<String> {
+    // ASCII '/' is 0x2f; the next byte 0x30 ('0') forms an exclusive upper bound.
+    let mut start = String::with_capacity(prefix.len() + 1);
+    start.push_str(prefix);
+    start.push('/');
+    let mut end = String::with_capacity(prefix.len() + 1);
+    end.push_str(prefix);
+    end.push('0');
+    start..end
+}
+
+/// Discovered WPILib `String Chooser` topic group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChooserInfo {
+    pub path: String,
+    pub options: Vec<String>,
+    pub selected: Option<String>,
+    pub active: Option<String>,
+    pub default: Option<String>,
+    pub effective: Option<String>,
+    pub mismatch: bool,
+}
+
+/// Discover every `*/.type == "String Chooser"` group in `store`, sorted by
+/// canonical slashless `path` and deduplicated across leading `/` spellings.
+pub fn discover_choosers(store: &Store) -> Vec<ChooserInfo> {
+    let mut paths = BTreeSet::new();
+    for (name, td) in &store.topics {
+        if matches!(td.current.as_ref(), Some(NtValue::Str(s)) if s == "String Chooser") {
+            if let Some(raw_prefix) = name.strip_suffix("/.type") {
+                let canonical = raw_prefix.strip_prefix('/').unwrap_or(raw_prefix);
+                if !canonical.is_empty() {
+                    paths.insert(canonical.to_string());
+                }
+            }
+        }
+    }
+
+    paths
+        .into_iter()
+        .map(|path| {
+            let options = lookup_topic_value(store, &path, "options")
+                .and_then(|v| match v {
+                    NtValue::StringArray(items) => Some(items.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let selected = lookup_topic_str(store, &path, "selected");
+            let active = lookup_topic_str(store, &path, "active");
+            let default = lookup_topic_str(store, &path, "default");
+            let effective = active
+                .clone()
+                .or_else(|| selected.clone())
+                .or_else(|| default.clone());
+            let mismatch = matches!((&active, &selected), (Some(a), Some(s)) if a != s);
+            ChooserInfo {
+                path,
+                options,
+                selected,
+                active,
+                default,
+                effective,
+                mismatch,
+            }
+        })
+        .collect()
+}
+
+fn lookup_topic_value<'a>(
+    store: &'a Store,
+    canonical_path: &str,
+    leaf: &str,
+) -> Option<&'a NtValue> {
+    let slashless = format!("{canonical_path}/{leaf}");
+    if let Some(val) = store
+        .topics
+        .get(&slashless)
+        .and_then(|t| t.current.as_ref())
+    {
+        return Some(val);
+    }
+    let with_slash = format!("/{slashless}");
+    store
+        .topics
+        .get(&with_slash)
+        .and_then(|t| t.current.as_ref())
+}
+
+fn lookup_topic_str(store: &Store, canonical_path: &str, leaf: &str) -> Option<String> {
+    match lookup_topic_value(store, canonical_path, leaf) {
+        Some(NtValue::Str(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Decoded WPILib `FMSInfo/FMSControlData` control word bitmask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FmsControlState {
+    pub control_word: i64,
+    pub enabled: bool,
+    pub autonomous: bool,
+    pub test: bool,
+    pub e_stop: bool,
+    pub fms_attached: bool,
+    pub ds_attached: bool,
+    pub mode: &'static str,
+}
+
+/// Decode a WPILib FMS control word bitmask into boolean flags and mode label.
+pub fn decode_fms_control_word(word: i64) -> FmsControlState {
+    let enabled = (word & 0x01) != 0;
+    let autonomous = (word & 0x02) != 0;
+    let test = (word & 0x04) != 0;
+    let e_stop = (word & 0x08) != 0;
+    let fms_attached = (word & 0x10) != 0;
+    let ds_attached = (word & 0x20) != 0;
+    let mode = if e_stop {
+        "estop"
+    } else if !enabled {
+        "disabled"
+    } else if autonomous {
+        "auto"
+    } else if test {
+        "test"
+    } else {
+        "teleop"
+    };
+    FmsControlState {
+        control_word: word,
+        enabled,
+        autonomous,
+        test,
+        e_stop,
+        fms_attached,
+        ds_attached,
+        mode,
     }
 }
 
@@ -1849,5 +2015,253 @@ mod tests {
         assert_eq!(NtValue::Int(-42).format_editable(), "-42");
         assert_eq!(NtValue::Str("auto".into()).format_editable(), "auto");
         assert_eq!(bools_exact.format_editable(), bools_exact.format());
+    }
+
+    #[test]
+    fn discover_choosers_handles_mismatch_empty_options_and_leading_slash() {
+        let now = Instant::now();
+        let mut store = Store::new();
+
+        // Normal chooser with default fallback (no active/selected).
+        store.apply_value(
+            "SmartDashboard/DriveMode/.type",
+            NtValue::Str("String Chooser".into()),
+            1,
+            now,
+        );
+        store.apply_value(
+            "SmartDashboard/DriveMode/options",
+            NtValue::StringArray(vec!["Arcade".into(), "Tank".into()]),
+            2,
+            now,
+        );
+        store.apply_value(
+            "SmartDashboard/DriveMode/default",
+            NtValue::Str("Arcade".into()),
+            3,
+            now,
+        );
+
+        // Chooser with leading '/' on .type and active vs selected mismatch.
+        store.apply_value(
+            "/SmartDashboard/AutoMode/.type",
+            NtValue::Str("String Chooser".into()),
+            4,
+            now,
+        );
+        // Duplicate slashless .type must deduplicate cleanly.
+        store.apply_value(
+            "SmartDashboard/AutoMode/.type",
+            NtValue::Str("String Chooser".into()),
+            5,
+            now,
+        );
+        store.apply_value(
+            "/SmartDashboard/AutoMode/options",
+            NtValue::StringArray(vec!["Left".into(), "Right".into()]),
+            6,
+            now,
+        );
+        store.apply_value(
+            "SmartDashboard/AutoMode/default",
+            NtValue::Str("Left".into()),
+            7,
+            now,
+        );
+        store.apply_value(
+            "SmartDashboard/AutoMode/selected",
+            NtValue::Str("Right".into()),
+            8,
+            now,
+        );
+        store.apply_value(
+            "/SmartDashboard/AutoMode/active",
+            NtValue::Str("Left".into()),
+            9,
+            now,
+        );
+
+        // Chooser with empty/absent options is still returned.
+        store.apply_value(
+            "SmartDashboard/EmptyChooser/.type",
+            NtValue::Str("String Chooser".into()),
+            10,
+            now,
+        );
+
+        // Non-chooser .type is ignored.
+        store.apply_value(
+            "SmartDashboard/Field/.type",
+            NtValue::Str("Field2d".into()),
+            11,
+            now,
+        );
+
+        let choosers = discover_choosers(&store);
+        assert_eq!(
+            choosers,
+            vec![
+                ChooserInfo {
+                    path: "SmartDashboard/AutoMode".into(),
+                    options: vec!["Left".into(), "Right".into()],
+                    selected: Some("Right".into()),
+                    active: Some("Left".into()),
+                    default: Some("Left".into()),
+                    effective: Some("Left".into()),
+                    mismatch: true,
+                },
+                ChooserInfo {
+                    path: "SmartDashboard/DriveMode".into(),
+                    options: vec!["Arcade".into(), "Tank".into()],
+                    selected: None,
+                    active: None,
+                    default: Some("Arcade".into()),
+                    effective: Some("Arcade".into()),
+                    mismatch: false,
+                },
+                ChooserInfo {
+                    path: "SmartDashboard/EmptyChooser".into(),
+                    options: vec![],
+                    selected: None,
+                    active: None,
+                    default: None,
+                    effective: None,
+                    mismatch: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn decode_fms_control_word_covers_all_modes_and_flags() {
+        assert_eq!(
+            decode_fms_control_word(0x00),
+            FmsControlState {
+                control_word: 0x00,
+                enabled: false,
+                autonomous: false,
+                test: false,
+                e_stop: false,
+                fms_attached: false,
+                ds_attached: false,
+                mode: "disabled",
+            }
+        );
+        assert_eq!(
+            decode_fms_control_word(0x01 | 0x20),
+            FmsControlState {
+                control_word: 0x21,
+                enabled: true,
+                autonomous: false,
+                test: false,
+                e_stop: false,
+                fms_attached: false,
+                ds_attached: true,
+                mode: "teleop",
+            }
+        );
+        assert_eq!(
+            decode_fms_control_word(0x01 | 0x02 | 0x10 | 0x20),
+            FmsControlState {
+                control_word: 0x33,
+                enabled: true,
+                autonomous: true,
+                test: false,
+                e_stop: false,
+                fms_attached: true,
+                ds_attached: true,
+                mode: "auto",
+            }
+        );
+        assert_eq!(
+            decode_fms_control_word(0x01 | 0x04),
+            FmsControlState {
+                control_word: 0x05,
+                enabled: true,
+                autonomous: false,
+                test: true,
+                e_stop: false,
+                fms_attached: false,
+                ds_attached: false,
+                mode: "test",
+            }
+        );
+        // E-stop overrides enabled + autonomous + test.
+        assert_eq!(
+            decode_fms_control_word(0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20),
+            FmsControlState {
+                control_word: 0x3f,
+                enabled: true,
+                autonomous: true,
+                test: true,
+                e_stop: true,
+                fms_attached: true,
+                ds_attached: true,
+                mode: "estop",
+            }
+        );
+        // Disabled overrides autonomous/test when not e-stopped.
+        assert_eq!(decode_fms_control_word(0x02).mode, "disabled");
+        assert_eq!(decode_fms_control_word(0x04).mode, "disabled");
+    }
+
+    #[test]
+    fn field2d_pose_and_topics_with_prefix_normalize_leading_slash() {
+        let now = Instant::now();
+        let mut store = Store::new();
+        store.apply_value("Field/.type", NtValue::Str("Field2d".into()), 1, now);
+        store.apply_value(
+            "Field/Robot",
+            NtValue::DoubleArray(vec![1.0, 2.0, 90.0]),
+            2,
+            now,
+        );
+        store.apply_value(
+            "/SlashedField/.type",
+            NtValue::Str("Field2d".into()),
+            3,
+            now,
+        );
+        store.apply_value(
+            "/SlashedField/Robot",
+            NtValue::DoubleArray(vec![3.0, 4.0, 0.0]),
+            4,
+            now,
+        );
+
+        assert_eq!(
+            store.field2d_pose("Field/Robot"),
+            store.field2d_pose("/Field/Robot")
+        );
+        assert_eq!(
+            store.field2d_pose("SlashedField/Robot"),
+            store.field2d_pose("/SlashedField/Robot")
+        );
+        assert_eq!(store.field2d_pose("Field/Robot").expect("pose").x, 1.0);
+        assert_eq!(
+            store.field2d_pose("SlashedField/Robot").expect("pose").x,
+            3.0
+        );
+
+        store.apply_value("/Swerve/FL", NtValue::Double(1.0), 5, now);
+        store.apply_value("Swerve/FR", NtValue::Double(2.0), 6, now);
+        let from_slashless: Vec<&str> = store
+            .topics_with_prefix("Swerve")
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let from_slashed: Vec<&str> = store
+            .topics_with_prefix("/Swerve")
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(from_slashless, vec!["/Swerve/FL", "Swerve/FR"]);
+        assert_eq!(from_slashed, from_slashless);
+
+        store.apply_value(".schema/struct:A", NtValue::Str("double x".into()), 7, now);
+        store.apply_value("/.schema/struct:B", NtValue::Str("double y".into()), 8, now);
+        let schemas: Vec<&str> = store
+            .topics_with_prefix(".schema")
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(schemas, vec![".schema/struct:A", "/.schema/struct:B"]);
     }
 }

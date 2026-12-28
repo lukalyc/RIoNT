@@ -79,19 +79,24 @@ pub(super) fn copy_to_clipboard(text: &str) -> Result<(), String> {
 pub fn resolve_target(input: &str) -> String {
     let input = input.trim();
     let port = riont_nt4::NT_PORT;
-    // Team number -> 10.TE.AM.2 (valid for team < 10000).
+    // Team number -> 10.TE.AM.2 (valid for team < 25600, since team / 100 <= 255).
     if let Ok(team) = input.parse::<u32>() {
-        if team < 100 {
+        if team < 25600 {
             return format!("10.{}.{}.2:{}", team / 100, team % 100, port);
         }
-        if team < 10000 {
-            return format!("10.{}.{:02}.2:{}", team / 100, team % 100, port);
-        }
     }
-    if input.contains(':') {
+    if input.starts_with('[') {
+        if input.contains("]:") {
+            input.to_string()
+        } else {
+            format!("{input}:{port}")
+        }
+    } else if input.matches(':').count() > 1 {
+        format!("[{input}]:{port}")
+    } else if input.contains(':') {
         input.to_string()
     } else {
-        format!("{}:{}", input, port)
+        format!("{input}:{port}")
     }
 }
 
@@ -398,5 +403,34 @@ mod tests {
         std::fs::write(&file, "#!/bin/sh\n").expect("write dummy editor");
         let raw = file.to_string_lossy().into_owned();
         assert_eq!(parse_editor_command(&raw), Some((raw, vec![])));
+    }
+
+    #[test]
+    fn resolve_target_teams_ipv6_and_trimming() {
+        use super::resolve_target;
+
+        let p = riont_nt4::NT_PORT;
+        for (input, expected) in [
+            ("1", format!("10.0.1.2:{p}")),
+            ("42", format!("10.0.42.2:{p}")),
+            ("105", format!("10.1.5.2:{p}")),
+            ("1008", format!("10.10.8.2:{p}")),
+            ("9986", format!("10.99.86.2:{p}")),
+            ("10234", format!("10.102.34.2:{p}")),
+            ("25599", format!("10.255.99.2:{p}")),
+            ("25600", format!("25600:{p}")),
+            ("localhost", format!("localhost:{p}")),
+            ("127.0.0.1:5814", "127.0.0.1:5814".to_string()),
+            ("::1", format!("[::1]:{p}")),
+            ("[::1]", format!("[::1]:{p}")),
+            ("[::1]:5810", "[::1]:5810".to_string()),
+            ("fe80::1", format!("[fe80::1]:{p}")),
+            ("  1008  ", format!("10.10.8.2:{p}")),
+            ("  ::1\t", format!("[::1]:{p}")),
+            ("\t[::1]\n", format!("[::1]:{p}")),
+            ("  localhost  ", format!("localhost:{p}")),
+        ] {
+            assert_eq!(resolve_target(input), expected, "input={input:?}");
+        }
     }
 }

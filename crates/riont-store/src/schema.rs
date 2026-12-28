@@ -165,7 +165,7 @@ impl<'a> Parser<'a> {
 // WPILib semicolon-delimited struct IDL parser & dynamic binary decoder
 // ---------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 /// Maximum fixed array length allowed in a WPILib struct schema (guards
@@ -523,29 +523,346 @@ impl<'a> IdlParser<'a> {
     }
 }
 
+const BUILTIN_WPILIB_SCHEMAS: &[(&str, &str)] = &[
+    ("Translation2d", "double x;double y"),
+    ("Rotation2d", "double value"),
+    ("Pose2d", "Translation2d translation;Rotation2d rotation"),
+    ("Translation3d", "double x;double y;double z"),
+    ("Quaternion", "double w;double x;double y;double z"),
+    ("Rotation3d", "Quaternion q"),
+    ("Pose3d", "Translation3d translation;Rotation3d rotation"),
+    ("Twist2d", "double dx;double dy;double dtheta"),
+    ("ChassisSpeeds", "double vx;double vy;double omega"),
+    ("SwerveModuleState", "double speed;Rotation2d angle"),
+    ("SwerveModulePosition", "double distance;Rotation2d angle"),
+];
+
 /// Pre-seeded canonical WPILib struct schemas used before or without
 /// server-advertised `/.schema/struct:<Name>` topics.
 pub fn builtin_wpilib_schemas() -> BTreeMap<String, Vec<WpilibField>> {
-    const BUILTINS: &[(&str, &str)] = &[
-        ("Translation2d", "double x;double y"),
-        ("Rotation2d", "double value"),
-        ("Pose2d", "Translation2d translation;Rotation2d rotation"),
-        ("Translation3d", "double x;double y;double z"),
-        ("Quaternion", "double w;double x;double y;double z"),
-        ("Rotation3d", "Quaternion q"),
-        ("Pose3d", "Translation3d translation;Rotation3d rotation"),
-        ("Twist2d", "double dx;double dy;double dtheta"),
-        ("ChassisSpeeds", "double vx;double vy;double omega"),
-        ("SwerveModuleState", "double speed;Rotation2d angle"),
-        ("SwerveModulePosition", "double distance;Rotation2d angle"),
-    ];
     let mut map = BTreeMap::new();
-    for &(name, src) in BUILTINS {
+    for &(name, src) in BUILTIN_WPILIB_SCHEMAS {
         if let Some(fields) = parse_wpilib_schema(src) {
             map.insert(name.to_string(), fields);
         }
     }
     map
+}
+
+/// Names of the pre-seeded canonical WPILib struct schemas returned by
+/// [`builtin_wpilib_schemas`].
+pub fn builtin_wpilib_schema_names() -> BTreeSet<&'static str> {
+    BUILTIN_WPILIB_SCHEMAS
+        .iter()
+        .map(|&(name, _)| name)
+        .collect()
+}
+
+/// Compute the packed byte size of a named WPILib struct schema, enforcing
+/// empty-schema, cycle, depth, and overflow guards.
+pub fn schema_byte_size(name: &str, schemas: &BTreeMap<String, Vec<WpilibField>>) -> Option<usize> {
+    let mut visited = Vec::new();
+    let mut memo = HashMap::new();
+    let (size, _) = struct_byte_size(name, schemas, &mut visited, &mut memo, 0)?;
+    (size > 0).then_some(size)
+}
+
+/// Typed representation of a dynamically decoded WPILib struct value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecodedValue {
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Str(String),
+    Enum {
+        raw: i64,
+        variant: Option<String>,
+    },
+    Array {
+        items: Vec<DecodedValue>,
+        total_len: usize,
+        truncated: bool,
+    },
+    Struct(Vec<(String, DecodedValue)>),
+}
+
+/// Result of decoding a WPILib binary struct payload with
+/// [`decode_dynamic_struct_typed`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedStruct {
+    pub struct_name: String,
+    pub is_array: bool,
+    pub value: DecodedValue,
+    pub byte_len: usize,
+}
+
+/// Decode a WPILib binary struct payload (`struct:<Name>` or `struct:<Name>[]`)
+/// into typed [`DecodedValue`] trees using `schemas`.
+///
+/// `max_array_elems == 0` disables array truncation; otherwise both top-level
+/// struct arrays and nested fixed-length arrays are capped to `max_array_elems`
+/// items while recording `total_len` and `truncated`. Empty (0-byte)
+/// `struct:<Name>[]` payloads decode to an empty `DecodedValue::Array` when
+/// `<Name>` exists in `schemas` with a positive byte size. Full IEEE-754 `f64`
+/// values (including `NaN`/`Infinity`/`-Infinity`) and unquoted UTF-8 strings
+/// are preserved.
+pub fn decode_dynamic_struct_typed(
+    type_str: &str,
+    bytes: &[u8],
+    schemas: &BTreeMap<String, Vec<WpilibField>>,
+    max_array_elems: usize,
+) -> Option<DecodedStruct> {
+    let rest = type_str.strip_prefix("struct:")?;
+    let mut memo = HashMap::new();
+    let mut visited = Vec::new();
+    if let Some(elem_name) = rest.strip_suffix("[]") {
+        let (elem_size, _) = struct_byte_size(elem_name, schemas, &mut visited, &mut memo, 0)?;
+        if elem_size == 0 || !bytes.len().is_multiple_of(elem_size) {
+            return None;
+        }
+        let total_len = bytes.len() / elem_size;
+        let limit = array_limit(total_len, max_array_elems);
+        let mut ctx = TypedDecodeCtx {
+            schemas,
+            visited: Vec::new(),
+            memo: &mut memo,
+            max_array_elems,
+        };
+        let mut items = Vec::with_capacity(limit);
+        for idx in 0..limit {
+            let chunk = &bytes[idx * elem_size..(idx + 1) * elem_size];
+            items.push(decode_struct_typed(elem_name, chunk, 0, &mut ctx)?);
+        }
+        Some(DecodedStruct {
+            struct_name: elem_name.to_string(),
+            is_array: true,
+            value: DecodedValue::Array {
+                items,
+                total_len,
+                truncated: limit < total_len,
+            },
+            byte_len: bytes.len(),
+        })
+    } else {
+        let (expected, _) = struct_byte_size(rest, schemas, &mut visited, &mut memo, 0)?;
+        if expected == 0 || bytes.len() != expected {
+            return None;
+        }
+        let mut ctx = TypedDecodeCtx {
+            schemas,
+            visited: Vec::new(),
+            memo: &mut memo,
+            max_array_elems,
+        };
+        let value = decode_struct_typed(rest, bytes, 0, &mut ctx)?;
+        Some(DecodedStruct {
+            struct_name: rest.to_string(),
+            is_array: false,
+            value,
+            byte_len: bytes.len(),
+        })
+    }
+}
+
+struct TypedDecodeCtx<'a, 'm> {
+    schemas: &'a BTreeMap<String, Vec<WpilibField>>,
+    visited: Vec<&'a str>,
+    memo: &'m mut HashMap<&'a str, (usize, usize)>,
+    max_array_elems: usize,
+}
+
+fn array_limit(total: usize, max_array_elems: usize) -> usize {
+    if max_array_elems == 0 {
+        total
+    } else {
+        total.min(max_array_elems)
+    }
+}
+
+fn decode_struct_typed<'a>(
+    name: &'a str,
+    bytes: &[u8],
+    depth: usize,
+    ctx: &mut TypedDecodeCtx<'a, '_>,
+) -> Option<DecodedValue> {
+    if depth > MAX_DEPTH || ctx.visited.contains(&name) {
+        return None;
+    }
+    let fields = ctx.schemas.get(name)?;
+    ctx.visited.push(name);
+    let mut offset = 0usize;
+    let mut active_bf: Option<(usize, usize, u8)> = None;
+    let mut out = Vec::with_capacity(fields.len());
+
+    for field in fields {
+        if let Some(bw) = field.bit_width {
+            let raw = extract_bitfield(bytes, offset, &mut active_bf, &field.ty, bw)?;
+            let value = if field.ty == WpilibType::Bool {
+                DecodedValue::Bool(raw != 0)
+            } else if field.ty.is_signed_int() {
+                int_to_decoded(sign_extend_bitfield(raw, bw), &field.enum_values)
+            } else {
+                uint_to_decoded(raw, &field.enum_values)
+            };
+            out.push((field.name.clone(), value));
+            continue;
+        }
+
+        if let Some((wo, prev_storage, _)) = active_bf.take() {
+            offset = wo.checked_add(prev_storage)?;
+        }
+
+        if field.ty == WpilibType::Char {
+            if let Some(len) = field.array_len {
+                let slice = bytes.get(offset..offset.checked_add(len)?)?;
+                let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                let text = String::from_utf8_lossy(&slice[..end]).into_owned();
+                out.push((field.name.clone(), DecodedValue::Str(text)));
+                offset += len;
+                continue;
+            }
+        }
+
+        let value = match &field.ty {
+            WpilibType::Struct(sub) => {
+                let (elem_size, _) = struct_byte_size(
+                    sub.as_str(),
+                    ctx.schemas,
+                    &mut ctx.visited,
+                    ctx.memo,
+                    depth + 1,
+                )?;
+                if let Some(len) = field.array_len {
+                    let limit = array_limit(len, ctx.max_array_elems);
+                    let mut items = Vec::with_capacity(limit);
+                    for idx in 0..limit {
+                        let start = offset.checked_add(idx.checked_mul(elem_size)?)?;
+                        let chunk = bytes.get(start..start.checked_add(elem_size)?)?;
+                        items.push(decode_struct_typed(sub.as_str(), chunk, depth + 1, ctx)?);
+                    }
+                    offset = offset.checked_add(elem_size.checked_mul(len)?)?;
+                    DecodedValue::Array {
+                        items,
+                        total_len: len,
+                        truncated: limit < len,
+                    }
+                } else {
+                    let chunk = bytes.get(offset..offset.checked_add(elem_size)?)?;
+                    let nested = decode_struct_typed(sub.as_str(), chunk, depth + 1, ctx)?;
+                    offset += elem_size;
+                    nested
+                }
+            }
+            prim => {
+                let unit = prim.byte_size_primitive()?;
+                if let Some(len) = field.array_len {
+                    let limit = array_limit(len, ctx.max_array_elems);
+                    let mut items = Vec::with_capacity(limit);
+                    for idx in 0..limit {
+                        let start = offset.checked_add(idx.checked_mul(unit)?)?;
+                        let slice = bytes.get(start..start.checked_add(unit)?)?;
+                        items.push(decode_primitive_typed(prim, slice, &field.enum_values)?);
+                    }
+                    offset = offset.checked_add(unit.checked_mul(len)?)?;
+                    DecodedValue::Array {
+                        items,
+                        total_len: len,
+                        truncated: limit < len,
+                    }
+                } else {
+                    let slice = bytes.get(offset..offset.checked_add(unit)?)?;
+                    let prim_val = decode_primitive_typed(prim, slice, &field.enum_values)?;
+                    offset += unit;
+                    prim_val
+                }
+            }
+        };
+        out.push((field.name.clone(), value));
+    }
+
+    ctx.visited.pop();
+    Some(DecodedValue::Struct(out))
+}
+
+fn decode_primitive_typed(
+    ty: &WpilibType,
+    slice: &[u8],
+    enum_values: &[(i64, String)],
+) -> Option<DecodedValue> {
+    match ty {
+        WpilibType::Bool => Some(DecodedValue::Bool(slice[0] != 0)),
+        WpilibType::Char => {
+            let text = if slice[0] == 0 {
+                String::new()
+            } else {
+                String::from_utf8_lossy(slice).into_owned()
+            };
+            Some(DecodedValue::Str(text))
+        }
+        WpilibType::Int8 => Some(int_to_decoded(
+            i8::from_le_bytes(slice.try_into().ok()?) as i64,
+            enum_values,
+        )),
+        WpilibType::Int16 => Some(int_to_decoded(
+            i16::from_le_bytes(slice.try_into().ok()?) as i64,
+            enum_values,
+        )),
+        WpilibType::Int32 => Some(int_to_decoded(
+            i32::from_le_bytes(slice.try_into().ok()?) as i64,
+            enum_values,
+        )),
+        WpilibType::Int64 => Some(int_to_decoded(
+            i64::from_le_bytes(slice.try_into().ok()?),
+            enum_values,
+        )),
+        WpilibType::Uint8 => Some(uint_to_decoded(slice[0] as u64, enum_values)),
+        WpilibType::Uint16 => Some(uint_to_decoded(
+            u16::from_le_bytes(slice.try_into().ok()?) as u64,
+            enum_values,
+        )),
+        WpilibType::Uint32 => Some(uint_to_decoded(
+            u32::from_le_bytes(slice.try_into().ok()?) as u64,
+            enum_values,
+        )),
+        WpilibType::Uint64 => Some(uint_to_decoded(
+            u64::from_le_bytes(slice.try_into().ok()?),
+            enum_values,
+        )),
+        WpilibType::Float32 => Some(DecodedValue::Float(
+            f32::from_le_bytes(slice.try_into().ok()?) as f64,
+        )),
+        WpilibType::Float64 => Some(DecodedValue::Float(f64::from_le_bytes(
+            slice.try_into().ok()?,
+        ))),
+        WpilibType::Struct(_) => None,
+    }
+}
+
+fn int_to_decoded(val: i64, enum_values: &[(i64, String)]) -> DecodedValue {
+    if enum_values.is_empty() {
+        DecodedValue::Int(val)
+    } else {
+        let variant = enum_values
+            .iter()
+            .find(|(v, _)| *v == val)
+            .map(|(_, name)| name.clone());
+        DecodedValue::Enum { raw: val, variant }
+    }
+}
+
+fn uint_to_decoded(val: u64, enum_values: &[(i64, String)]) -> DecodedValue {
+    if enum_values.is_empty() {
+        DecodedValue::Uint(val)
+    } else if let Ok(raw) = i64::try_from(val) {
+        let variant = enum_values
+            .iter()
+            .find(|(v, _)| *v == raw)
+            .map(|(_, name)| name.clone());
+        DecodedValue::Enum { raw, variant }
+    } else {
+        DecodedValue::Uint(val)
+    }
 }
 
 /// Decode a WPILib binary struct payload (`struct:<Name>` or `struct:<Name>[]`)
@@ -692,40 +1009,11 @@ fn decode_struct_fields<'a>(
     for field in fields {
         let path = join_path(prefix, &field.name);
         if let Some(bw) = field.bit_width {
-            let storage = field.ty.bitfield_storage_bytes()?;
-            let max_bits = (storage * 8) as u8;
-            let (word_off, shift) = match active_bf {
-                Some((wo, prev_storage, used))
-                    if prev_storage == storage
-                        && used.checked_add(bw).is_some_and(|s| s <= max_bits) =>
-                {
-                    active_bf = Some((wo, storage, used + bw));
-                    (wo, used)
-                }
-                Some((wo, prev_storage, _)) => {
-                    let next_off = wo.checked_add(prev_storage)?;
-                    active_bf = Some((next_off, storage, bw));
-                    (next_off, 0)
-                }
-                None => {
-                    active_bf = Some((offset, storage, bw));
-                    (offset, 0)
-                }
-            };
-            let slice = bytes.get(word_off..word_off.checked_add(storage)?)?;
-            let word = read_le_uint(slice)?;
-            let mask = if bw == 64 { u64::MAX } else { (1u64 << bw) - 1 };
-            let raw = (word >> shift) & mask;
+            let raw = extract_bitfield(bytes, offset, &mut active_bf, &field.ty, bw)?;
             let formatted = if field.ty == WpilibType::Bool {
                 if raw != 0 { "true" } else { "false" }.to_string()
             } else if field.ty.is_signed_int() {
-                let signed = if bw == 64 {
-                    raw as i64
-                } else {
-                    let shift_amt = 64 - bw;
-                    ((raw << shift_amt) as i64) >> shift_amt
-                };
-                format_int_or_enum(signed, &field.enum_values)
+                format_int_or_enum(sign_extend_bitfield(raw, bw), &field.enum_values)
             } else {
                 format_uint_or_enum(raw, &field.enum_values)
             };
@@ -820,6 +1108,50 @@ fn join_path(prefix: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{prefix}.{name}")
+    }
+}
+
+fn extract_bitfield(
+    bytes: &[u8],
+    offset: usize,
+    active_bf: &mut Option<(usize, usize, u8)>,
+    ty: &WpilibType,
+    bw: u8,
+) -> Option<u64> {
+    let storage = ty.bitfield_storage_bytes()?;
+    let max_bits = (storage * 8) as u8;
+    if bw == 0 || bw > max_bits || bw > 64 {
+        return None;
+    }
+    let (word_off, shift) = match *active_bf {
+        Some((wo, prev_storage, used))
+            if prev_storage == storage && used.checked_add(bw).is_some_and(|s| s <= max_bits) =>
+        {
+            *active_bf = Some((wo, storage, used + bw));
+            (wo, used)
+        }
+        Some((wo, prev_storage, _)) => {
+            let next_off = wo.checked_add(prev_storage)?;
+            *active_bf = Some((next_off, storage, bw));
+            (next_off, 0)
+        }
+        None => {
+            *active_bf = Some((offset, storage, bw));
+            (offset, 0)
+        }
+    };
+    let slice = bytes.get(word_off..word_off.checked_add(storage)?)?;
+    let word = read_le_uint(slice)?;
+    let mask = if bw == 64 { u64::MAX } else { (1u64 << bw) - 1 };
+    Some((word >> shift) & mask)
+}
+
+fn sign_extend_bitfield(raw: u64, bw: u8) -> i64 {
+    if bw == 64 {
+        raw as i64
+    } else {
+        let shift_amt = 64 - bw;
+        ((raw << shift_amt) as i64) >> shift_amt
     }
 }
 
@@ -1327,5 +1659,283 @@ mod tests {
             None
         );
         assert_eq!(memo.get("Sub"), Some(&(1, 7)));
+    }
+
+    #[test]
+    fn typed_decode_empty_array_and_schema_helpers() {
+        let schemas = builtin_wpilib_schemas();
+        let names = builtin_wpilib_schema_names();
+        let expected_names: BTreeSet<&str> = schemas.keys().map(String::as_str).collect();
+        assert_eq!(names, expected_names);
+        assert_eq!(schema_byte_size("Pose2d", &schemas), Some(24));
+        assert_eq!(schema_byte_size("SwerveModuleState", &schemas), Some(16));
+        assert_eq!(schema_byte_size("Unknown", &schemas), None);
+
+        let empty = decode_dynamic_struct_typed("struct:Pose2d[]", &[], &schemas, 4)
+            .expect("empty pose array");
+        assert_eq!(
+            empty,
+            DecodedStruct {
+                struct_name: "Pose2d".into(),
+                is_array: true,
+                value: DecodedValue::Array {
+                    items: vec![],
+                    total_len: 0,
+                    truncated: false,
+                },
+                byte_len: 0,
+            }
+        );
+        assert!(decode_dynamic_struct_typed("struct:Unknown[]", &[], &schemas, 4).is_none());
+        assert!(decode_dynamic_struct_typed("struct:Pose2d[]", &[0u8; 25], &schemas, 4).is_none());
+        assert!(decode_dynamic_struct_typed("struct:Pose2d", &[], &schemas, 4).is_none());
+        assert!(decode_dynamic_struct_typed("struct:Pose2d", &[0u8; 25], &schemas, 4).is_none());
+        assert!(decode_dynamic_struct_typed("Pose2d", &[0u8; 24], &schemas, 4).is_none());
+
+        let mut empty_fields = BTreeMap::new();
+        empty_fields.insert("Empty".into(), Vec::new());
+        assert_eq!(schema_byte_size("Empty", &empty_fields), None);
+        assert!(decode_dynamic_struct_typed("struct:Empty[]", &[], &empty_fields, 0).is_none());
+    }
+
+    #[test]
+    fn typed_decode_nested_struct_preserves_full_floats_and_non_finite() {
+        let schemas = builtin_wpilib_schemas();
+        let x = 1.23456789012345f64;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.extend_from_slice(&f64::INFINITY.to_le_bytes());
+        bytes.extend_from_slice(&f64::NEG_INFINITY.to_le_bytes());
+
+        let decoded = decode_dynamic_struct_typed("struct:Pose2d", &bytes, &schemas, 0)
+            .expect("decode pose2d");
+        assert_eq!(decoded.struct_name, "Pose2d");
+        assert!(!decoded.is_array);
+        assert_eq!(decoded.byte_len, 24);
+        assert_eq!(
+            decoded.value,
+            DecodedValue::Struct(vec![
+                (
+                    "translation".into(),
+                    DecodedValue::Struct(vec![
+                        ("x".into(), DecodedValue::Float(x)),
+                        ("y".into(), DecodedValue::Float(f64::INFINITY)),
+                    ]),
+                ),
+                (
+                    "rotation".into(),
+                    DecodedValue::Struct(vec![(
+                        "value".into(),
+                        DecodedValue::Float(f64::NEG_INFINITY)
+                    )]),
+                ),
+            ])
+        );
+
+        let mut nan_bytes = Vec::new();
+        nan_bytes.extend_from_slice(&f64::NAN.to_le_bytes());
+        nan_bytes.extend_from_slice(&0.0f64.to_le_bytes());
+        nan_bytes.extend_from_slice(&0.0f64.to_le_bytes());
+        let nan_decoded = decode_dynamic_struct_typed("struct:Pose2d", &nan_bytes, &schemas, 0)
+            .expect("decode pose2d with nan");
+        match nan_decoded.value {
+            DecodedValue::Struct(fields) => match &fields[0].1 {
+                DecodedValue::Struct(tr) => match tr[0].1 {
+                    DecodedValue::Float(v) => assert!(v.is_nan()),
+                    ref other => panic!("expected Float(NaN), got {other:?}"),
+                },
+                other => panic!("expected nested Struct, got {other:?}"),
+            },
+            other => panic!("expected Struct, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typed_decode_enums_bitfields_char_array_and_primitives() {
+        let mut schemas = builtin_wpilib_schemas();
+        let schema = parse_wpilib_schema(
+            "char name[6]; \
+             char ch; \
+             bool ok; \
+             enum { Off=0, On=1, Err=-1 } int8 state; \
+             enum { Low=0, High=2 } uint8 mode; \
+             uint8 a:3; uint8 b:5; \
+             int8 s:4; \
+             bool flag:1; \
+             float f; \
+             uint64 big",
+        )
+        .unwrap();
+        schemas.insert("TypedPacket".into(), schema);
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"hi\0\0\0\0");
+        bytes.push(b'Z');
+        bytes.push(1);
+        bytes.push((-1i8) as u8); // state = Err
+        bytes.push(9u8); // mode = unknown (9)
+        bytes.push((19u8 << 3) | 5u8); // a = 5, b = 19
+        bytes.push(0x1Fu8); // s = -1 (bits 0..4), flag = true (bit 4; same 1-byte storage)
+        bytes.extend_from_slice(&1.5f32.to_le_bytes());
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+
+        let decoded = decode_dynamic_struct_typed("struct:TypedPacket", &bytes, &schemas, 0)
+            .expect("decode typed packet");
+        assert_eq!(
+            decoded.value,
+            DecodedValue::Struct(vec![
+                ("name".into(), DecodedValue::Str("hi".into())),
+                ("ch".into(), DecodedValue::Str("Z".into())),
+                ("ok".into(), DecodedValue::Bool(true)),
+                (
+                    "state".into(),
+                    DecodedValue::Enum {
+                        raw: -1,
+                        variant: Some("Err".into()),
+                    }
+                ),
+                (
+                    "mode".into(),
+                    DecodedValue::Enum {
+                        raw: 9,
+                        variant: None,
+                    }
+                ),
+                ("a".into(), DecodedValue::Uint(5)),
+                ("b".into(), DecodedValue::Uint(19)),
+                ("s".into(), DecodedValue::Int(-1)),
+                ("flag".into(), DecodedValue::Bool(true)),
+                ("f".into(), DecodedValue::Float(1.5)),
+                ("big".into(), DecodedValue::Uint(u64::MAX)),
+            ])
+        );
+    }
+
+    #[test]
+    fn typed_decode_arrays_respect_max_elems_and_unlimited_zero() {
+        let mut schemas = builtin_wpilib_schemas();
+        schemas.insert(
+            "Batch".into(),
+            parse_wpilib_schema("int32 vals[5]; Rotation2d rots[3]").unwrap(),
+        );
+        let mut bytes = Vec::new();
+        for v in 10..15i32 {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        for r in [0.1f64, 0.2, 0.3] {
+            bytes.extend_from_slice(&r.to_le_bytes());
+        }
+
+        let capped = decode_dynamic_struct_typed("struct:Batch", &bytes, &schemas, 2)
+            .expect("decode capped batch");
+        assert_eq!(
+            capped.value,
+            DecodedValue::Struct(vec![
+                (
+                    "vals".into(),
+                    DecodedValue::Array {
+                        items: vec![DecodedValue::Int(10), DecodedValue::Int(11)],
+                        total_len: 5,
+                        truncated: true,
+                    },
+                ),
+                (
+                    "rots".into(),
+                    DecodedValue::Array {
+                        items: vec![
+                            DecodedValue::Struct(vec![("value".into(), DecodedValue::Float(0.1))]),
+                            DecodedValue::Struct(vec![("value".into(), DecodedValue::Float(0.2))]),
+                        ],
+                        total_len: 3,
+                        truncated: true,
+                    },
+                ),
+            ])
+        );
+
+        let unlimited = decode_dynamic_struct_typed("struct:Batch", &bytes, &schemas, 0)
+            .expect("decode unlimited batch");
+        match unlimited.value {
+            DecodedValue::Struct(fields) => {
+                assert_eq!(
+                    fields[0].1,
+                    DecodedValue::Array {
+                        items: (10..15i64).map(DecodedValue::Int).collect(),
+                        total_len: 5,
+                        truncated: false,
+                    }
+                );
+                assert_eq!(
+                    fields[1].1,
+                    DecodedValue::Array {
+                        items: vec![
+                            DecodedValue::Struct(vec![("value".into(), DecodedValue::Float(0.1))]),
+                            DecodedValue::Struct(vec![("value".into(), DecodedValue::Float(0.2))]),
+                            DecodedValue::Struct(vec![("value".into(), DecodedValue::Float(0.3))]),
+                        ],
+                        total_len: 3,
+                        truncated: false,
+                    }
+                );
+            }
+            other => panic!("expected Struct, got {other:?}"),
+        }
+
+        // Top-level struct array truncation vs unlimited.
+        let mut arr_bytes = Vec::new();
+        for i in 0..4 {
+            arr_bytes.extend_from_slice(&(i as f64).to_le_bytes());
+        }
+        let arr_capped =
+            decode_dynamic_struct_typed("struct:Rotation2d[]", &arr_bytes, &schemas, 2)
+                .expect("decode capped array");
+        assert_eq!(arr_capped.byte_len, 32);
+        assert_eq!(
+            arr_capped.value,
+            DecodedValue::Array {
+                items: vec![
+                    DecodedValue::Struct(vec![("value".into(), DecodedValue::Float(0.0))]),
+                    DecodedValue::Struct(vec![("value".into(), DecodedValue::Float(1.0))]),
+                ],
+                total_len: 4,
+                truncated: true,
+            }
+        );
+        let arr_all = decode_dynamic_struct_typed("struct:Rotation2d[]", &arr_bytes, &schemas, 0)
+            .expect("decode unlimited array");
+        assert_eq!(
+            arr_all.value,
+            DecodedValue::Array {
+                items: (0..4)
+                    .map(|i| DecodedValue::Struct(vec![(
+                        "value".into(),
+                        DecodedValue::Float(i as f64)
+                    )]))
+                    .collect(),
+                total_len: 4,
+                truncated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn typed_decode_rejects_cycles_and_deep_nesting() {
+        let mut schemas = BTreeMap::new();
+        schemas.insert("A".into(), parse_wpilib_schema("B b").unwrap());
+        schemas.insert("B".into(), parse_wpilib_schema("A a").unwrap());
+        assert_eq!(schema_byte_size("A", &schemas), None);
+        assert!(decode_dynamic_struct_typed("struct:A", &[0u8; 8], &schemas, 0).is_none());
+        assert!(decode_dynamic_struct_typed("struct:A[]", &[], &schemas, 0).is_none());
+
+        let mut deep = BTreeMap::new();
+        for i in 0..20 {
+            deep.insert(
+                format!("N{i}"),
+                parse_wpilib_schema(&format!("N{} next", i + 1)).unwrap(),
+            );
+        }
+        deep.insert("N20".into(), parse_wpilib_schema("uint8 x").unwrap());
+        assert_eq!(schema_byte_size("N0", &deep), None);
+        assert!(decode_dynamic_struct_typed("struct:N0", &[0u8; 1], &deep, 0).is_none());
     }
 }
