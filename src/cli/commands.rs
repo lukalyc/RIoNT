@@ -21,6 +21,8 @@ use crate::cli::session::{
 };
 
 const WATCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+/// Cross-platform upper bound for finite CLI durations (`0s` still means unbounded in `watch`).
+const MAX_CLI_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// Shared connection and timing flags for NT4-backed CLI subcommands.
 ///
@@ -40,13 +42,19 @@ pub struct NtArgs {
     pub settle: String,
 }
 
-/// Validate `--timeout` and `--settle`, requiring `timeout > 0` and `settle <= timeout`.
+/// Validate `--timeout` and `--settle`, requiring `0 < timeout <= MAX_CLI_DURATION` and `settle <= timeout`.
 pub fn validate_nt_timing(args: &NtArgs) -> Result<(Duration, Duration), CliError> {
     let timeout = parse_duration_arg(&args.timeout).map_err(CliError::usage)?;
     if timeout.is_zero() {
         return Err(CliError::usage("--timeout must be greater than zero"));
     }
+    if timeout > MAX_CLI_DURATION {
+        return Err(CliError::usage("--timeout duration is too large"));
+    }
     let settle = parse_duration_arg(&args.settle).map_err(CliError::usage)?;
+    if settle > MAX_CLI_DURATION {
+        return Err(CliError::usage("--settle duration is too large"));
+    }
     if settle > timeout {
         return Err(CliError::usage("--settle cannot exceed --timeout"));
     }
@@ -823,14 +831,17 @@ pub async fn cmd_watch(
 
     let start = Instant::now();
     let now_before_spawn = tokio::time::Instant::now();
+    if timeout > MAX_CLI_DURATION {
+        return Err(CliError::usage("--timeout duration is too large"));
+    }
     let connect_deadline = now_before_spawn
         .checked_add(timeout)
         .ok_or_else(|| CliError::usage("--timeout duration is too large"))?;
-    if now_before_spawn.checked_add(settle).is_none() {
+    if settle > MAX_CLI_DURATION || now_before_spawn.checked_add(settle).is_none() {
         return Err(CliError::usage("--settle duration is too large"));
     }
     if let Some(d) = max_duration {
-        if now_before_spawn.checked_add(d).is_none() {
+        if d > MAX_CLI_DURATION || now_before_spawn.checked_add(d).is_none() {
             return Err(CliError::usage("--duration is too large"));
         }
     }
@@ -2614,22 +2625,28 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn watch_duration_overflow_returns_usage_error() {
-        let err = cmd_watch(
-            nt_args(Some("127.0.0.1:5810")),
-            vec!["SmartDashboard/kP".into()],
-            "10000000000000000000s".into(),
-            None,
-            false,
-            false,
-            "20ms".into(),
-            false,
-            32,
-            false,
-            false,
-        )
-        .await
-        .expect_err("overflow duration must fail");
-        assert_eq!(err.exit_code, crate::cli::session::EXIT_USAGE);
+        for raw_duration in ["10000000000000000000s", "18446744073709551615ms"] {
+            let err = cmd_watch(
+                nt_args(Some("127.0.0.1:5810")),
+                vec!["SmartDashboard/kP".into()],
+                raw_duration.into(),
+                None,
+                false,
+                false,
+                "20ms".into(),
+                false,
+                32,
+                false,
+                false,
+            )
+            .await
+            .expect_err("overflow duration must fail");
+            assert_eq!(
+                err.exit_code,
+                crate::cli::session::EXIT_USAGE,
+                "duration {raw_duration} must return EXIT_USAGE"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
