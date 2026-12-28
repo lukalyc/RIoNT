@@ -2,6 +2,7 @@ pub mod commands;
 pub mod glob;
 pub mod json;
 pub mod session;
+pub mod skill;
 
 pub use commands::NtArgs;
 
@@ -12,7 +13,7 @@ pub use commands::NtArgs;
     name = "riont",
     version,
     about = "RIONT — Robot Inspection Over Network Tables",
-    long_about = "RIONT — Robot Inspection Over Network Tables.\n\nRun `riont [target]` in a terminal for the interactive TUI, or use a read-only headless subcommand (`status`, `tree`, `ls`, `get`, `watch`, `choosers`, `schema`) for compact JSON/NDJSON output.\n\nExit codes: 0 ok, 2 usage/read-only error, 3 connection/timeout failure, 4 topic/schema not found.",
+    long_about = "RIONT — Robot Inspection Over Network Tables.\n\nRun `riont [target]` in a terminal for the interactive TUI, use a read-only headless NT4 subcommand (`status`, `tree`, `ls`, `get`, `watch`, `choosers`, `schema`) for compact JSON/NDJSON output, or run `riont skill` to print, install, check, or remove the built-in `SKILL.md`.\n\nExit codes: 0 ok, 1 local I/O error, 2 usage/read-only error, 3 connection/timeout failure, 4 topic/schema not found.",
     args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
@@ -45,7 +46,7 @@ pub enum Command {
         /// Unhide internal '.' / '$' metadata topics.
         #[arg(long = "include-internal")]
         include_internal: bool,
-        /// Maximum number of topics to include (0 = unlimited).
+        /// Maximum number of tree nodes (directories and leaf topics) to include (0 = unlimited).
         #[arg(long, default_value_t = 200)]
         limit: usize,
         /// Pretty-print JSON output (compact single-line by default).
@@ -58,7 +59,7 @@ pub enum Command {
         nt: NtArgs,
         /// Optional glob pattern to filter topic names.
         pattern: Option<String>,
-        /// Case-insensitive substring filter applied to topic names.
+        /// Case-insensitive substring or fuzzy topic-name filter.
         #[arg(long)]
         search: Option<String>,
         /// Filter topics by NT4 type name.
@@ -110,7 +111,7 @@ pub enum Command {
         /// Stop watching after this duration (0s = unlimited).
         #[arg(long, default_value = "5s")]
         duration: String,
-        /// Stop after emitting this many update events.
+        /// Stop after emitting this many events (`snapshot`, `update`, and `removed` combined).
         #[arg(long)]
         count: Option<usize>,
         /// Skip initial snapshot events on connect.
@@ -156,6 +157,11 @@ pub enum Command {
         #[arg(long)]
         pretty: bool,
     },
+    /// Manage or print the built-in AI agent skill (`SKILL.md`).
+    Skill {
+        #[command(subcommand)]
+        action: skill::SkillCommand,
+    },
 }
 
 /// Mutating verbs explicitly rejected because headless CLI v1 is read-only.
@@ -187,6 +193,10 @@ pub fn reject_write_verb_if_present(first_arg: Option<&str>) -> Option<i32> {
 
 /// Execute a parsed headless subcommand and return the process exit code.
 pub fn run_headless(cmd: Command) -> i32 {
+    if let Command::Skill { action } = cmd {
+        // `skill::run` is purely local/synchronous and never calls `Config::load()`.
+        return skill::run(action);
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -293,6 +303,7 @@ pub fn run_headless(cmd: Command) -> i32 {
                 builtin_only,
                 pretty,
             } => commands::cmd_schema(nt, name, builtin_only, pretty).await,
+            Command::Skill { .. } => unreachable!("handled synchronously before runtime init"),
         }
     });
 
@@ -587,10 +598,40 @@ mod tests {
     }
 
     #[test]
+    fn parse_skill_subcommands() {
+        let cases: &[&[&str]] = &[
+            &["riont", "skill", "print"],
+            &["riont", "skill", "status", "--pretty"],
+            &[
+                "riont",
+                "skill",
+                "install",
+                "--global",
+                "--agent",
+                "claude",
+                "--agent",
+                "cursor",
+                "--dry-run",
+            ],
+            &["riont", "skill", "install", "--project", "-y", "--force"],
+            &["riont", "skill", "uninstall", "--dir", "/tmp/x"],
+        ];
+        for args in cases {
+            let cli = Cli::try_parse_from(*args)
+                .unwrap_or_else(|err| panic!("failed to parse {args:?}: {err}"));
+            assert!(
+                matches!(cli.command, Some(Command::Skill { .. })),
+                "expected Skill for {args:?}, got {:?}",
+                cli.command
+            );
+        }
+    }
+
+    #[test]
     fn help_and_version_match_packaging_contract() {
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("RIONT"));
-        assert!(!help.contains("skill"));
+        assert!(help.contains("skill"));
         assert_eq!(
             Cli::command().render_version().trim(),
             format!("riont {}", env!("CARGO_PKG_VERSION"))

@@ -10,6 +10,14 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ### Added
 
+- **Built-in AI Agent Skill & installer (`riont skill`).** Print, install,
+  check, or remove the embedded `SKILL.md` (`print`, `install`, `status`,
+  `uninstall`) so coding agents can use the read-only headless CLI.
+  `install` prompts for the current directory (warning and confirming if
+  `.agents` is missing), global agent directories (`agents`, `claude`,
+  `codex`, `cursor`, `gemini`, `antigravity`), or a custom `--dir`. Tracks
+  integrity (`installed`/`outdated`/`modified`), refuses to overwrite local
+  edits without `--force`, and uninstalls cleanly.
 - **Read-only headless CLI (v1).** Run `status`, `tree`, `ls`, `get`, `watch`,
   `choosers`, or `schema` from scripts or AI agents to inspect live
   NetworkTables data without launching the TUI. Emits compact JSON (NDJSON for

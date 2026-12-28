@@ -94,6 +94,13 @@ overrides remain in `config.json`.
    regeneration via `release.yml` and `scripts/release.sh`).
 10. **Wide-viewport harness coverage.** ✅ **Done** — the harness runs
     wide (200x50) and short (90x20) scenarios alongside 120x36.
+11. **Agent-first read-only headless CLI & built-in skill.** ✅ **Done**
+    (pending release in `[Unreleased]`) — `status`, `tree`, `ls`, `get`,
+    `watch`, `choosers`, and `schema` emit compact JSON/NDJSON with zero side
+    effects, alongside `riont skill` (`print`, `install`, `status`,
+    `uninstall`) for the embedded `SKILL.md`. v1 stays strictly read-only in
+    line with the Mission and Non-goals above (fast topic inspection, no
+    logging/analysis or remote robot control).
 
 ## Parked — revisit after a full season of use
 
