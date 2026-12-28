@@ -177,6 +177,13 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ### Fixed
 
+- **Team-number and IPv6 target resolution.** Fixed team numbers like `105`
+  and `1008` resolving with invalid leading zeros (`10.1.05.2` / `10.10.08.2`),
+  expanded support to 5-digit FRC teams (`1`–`25599`), and added IPv6 host
+  handling (for example `::1` and `[::1]:5810`).
+- **Stricter `Pose2d`, `ChassisSpeeds`, and `Twist2d` decoding.** Rejected
+  payloads with trailing bytes or infinite (`Inf`/`-Inf`) components, matching
+  `Pose3d` and `Pose2d[]` validation.
 - **Invalid `config.json` after `$EDITOR` no longer wipes active settings.**
   If you save invalid JSON in the editor, RIONT keeps your previous valid
   configuration in memory and shows an error toast reminding you to fix the

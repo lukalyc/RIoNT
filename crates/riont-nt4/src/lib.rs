@@ -132,6 +132,110 @@ pub fn command_channel() -> (
     unbounded_channel()
 }
 
+/// Configuration for a single NT4 session attempt.
+#[derive(Debug, Clone)]
+pub struct SessionOptions {
+    pub client_name: String,
+    pub connect_timeout: Duration,
+    pub subscribe_prefixes: Vec<String>,
+    pub topics_only: bool,
+    pub all_values: bool,
+    pub periodic_s: f64,
+    pub flush_interval: Duration,
+    pub allow_debug_log: bool,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            client_name: "riont".into(),
+            connect_timeout: Duration::from_secs(5),
+            subscribe_prefixes: vec!["".into()],
+            topics_only: false,
+            all_values: true,
+            periodic_s: 0.02,
+            flush_interval: Duration::from_millis(50),
+            allow_debug_log: true,
+        }
+    }
+}
+
+/// Classified failure from a one-shot NT4 session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionError {
+    pub category: &'static str,
+    pub detail: String,
+    pub raw: String,
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.detail)
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+fn session_error(raw: String) -> SessionError {
+    let (category, detail) = classify_disconnect_reason(&raw);
+    SessionError {
+        category,
+        detail,
+        raw,
+    }
+}
+
+/// Normalize a host/IP target to `host:port` (or `[ipv6]:port`), defaulting to `NT_PORT`.
+pub fn normalize_target_port(target: &str) -> String {
+    let target = target.trim();
+    if target.starts_with('[') {
+        if target.contains("]:") {
+            target.to_string()
+        } else {
+            format!("{}:{}", target, NT_PORT)
+        }
+    } else if target.matches(':').count() > 1 {
+        format!("[{}]:{}", target, NT_PORT)
+    } else if target.contains(':') {
+        target.to_string()
+    } else {
+        format!("{}:{}", target, NT_PORT)
+    }
+}
+
+/// Normalize NT4 prefix subscription filters, collapsing empty/root entries to `[""]`.
+fn normalize_subscribe_prefixes(prefixes: &[String]) -> Vec<String> {
+    if prefixes.is_empty()
+        || prefixes.iter().any(|p| {
+            let t = p.trim();
+            t.trim_start_matches('/').is_empty()
+        })
+    {
+        return vec!["".to_string()];
+    }
+    let mut out = Vec::with_capacity(prefixes.len());
+    for p in prefixes {
+        let norm = format!("/{}", p.trim().trim_start_matches('/'));
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Keep only URL-safe ASCII characters (`[A-Za-z0-9-_.]`) for NT4 client names.
+fn sanitize_client_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "riont".into()
+    } else {
+        cleaned
+    }
+}
+
 /// Local epoch time in us (server uses epoch us off-robot, FPGA us on robot).
 fn local_us() -> u64 {
     SystemTime::now()
@@ -184,15 +288,19 @@ struct DebugLog {
 }
 
 impl DebugLog {
+    fn disabled() -> Self {
+        DebugLog {
+            writer: None,
+            verbose: false,
+        }
+    }
+
     fn open_from_env() -> Self {
         let mode = std::env::var("RIONT_DEBUG").unwrap_or_default();
         let enabled = mode == "1" || mode.eq_ignore_ascii_case("verbose");
         let verbose = mode.eq_ignore_ascii_case("verbose");
         if !enabled {
-            return DebugLog {
-                writer: None,
-                verbose: false,
-            };
+            return Self::disabled();
         }
         // Try cwd first (existing convention), then fall back to ~/.config/riont.
         let writer = open_append_log("riont-debug.log")
@@ -293,9 +401,8 @@ pub async fn run_client_with_budget(
     mut commands: UnboundedReceiver<ClientCommand>,
     in_flight_values: Option<Arc<AtomicUsize>>,
 ) {
-    if !target.contains(':') {
-        target = format!("{}:{}", target, NT_PORT);
-    }
+    target = normalize_target_port(&target);
+    let options = SessionOptions::default();
     let retarget_to: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let mut last_reason: Option<String> = None;
     let mut next_pubuid: u64 = 1;
@@ -305,14 +412,18 @@ pub async fn run_client_with_budget(
 
     loop {
         updates.send(NtUpdate::Connecting).ok();
-        let outcome = session(
+        let outcome = session_core(
             &target,
+            &options,
             &updates,
-            &mut commands,
-            &retarget_to,
-            &mut next_pubuid,
-            &session_gen,
-            &mut queued_publishes,
+            Some(SessionControl {
+                commands: &mut commands,
+                retarget_to: &retarget_to,
+                next_pubuid: &mut next_pubuid,
+                session_gen: &session_gen,
+                queued_publishes: &mut queued_publishes,
+            }),
+            None,
             &mut debug_log,
             in_flight_values.as_ref(),
         )
@@ -368,11 +479,7 @@ pub async fn run_client_with_budget(
             }
         }
         if let Some(t) = retarget_to.lock().unwrap().take() {
-            target = if t.contains(':') {
-                t
-            } else {
-                format!("{}:{}", t, NT_PORT)
-            };
+            target = normalize_target_port(&t);
         }
         session_gen.fetch_add(1, Ordering::SeqCst);
     }
@@ -445,24 +552,106 @@ fn negotiate_is_v41(resp_proto: Option<&HeaderValue>) -> bool {
         .is_some_and(|s| s.trim() == NT_SUBPROTOCOL_V41)
 }
 
-// Session owns the full NT4 state machine and borrows loop-scoped handles directly.
-#[allow(clippy::too_many_arguments)]
-async fn session(
+struct SessionControl<'a> {
+    commands: &'a mut UnboundedReceiver<ClientCommand>,
+    retarget_to: &'a Arc<Mutex<Option<String>>>,
+    next_pubuid: &'a mut u64,
+    session_gen: &'a Arc<std::sync::atomic::AtomicU64>,
+    queued_publishes: &'a mut Vec<ClientCommand>,
+}
+
+async fn wait_shutdown(shutdown: Option<&mut tokio::sync::oneshot::Receiver<()>>) -> bool {
+    match shutdown {
+        Some(rx) => rx.await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_command(control: Option<&mut SessionControl<'_>>) -> ClientCommand {
+    match control {
+        Some(ctrl) => match ctrl.commands.recv().await {
+            Some(cmd) => cmd,
+            None => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
+}
+
+/// Run a single NT4 session attempt with explicit options and cooperative shutdown.
+///
+/// Unlike [`run_client`], this function performs no reconnect backoff. It returns
+/// `Ok("shutdown")` when `shutdown` fires (during connect or while active), and
+/// returns a classified [`SessionError`] on connect failure or unexpected drop.
+///
+/// Headless/CLI callers should override `options.client_name` (to avoid colliding
+/// with a running TUI's `"riont"` client identity) and set `options.allow_debug_log`
+/// to `false` (to avoid writing `riont-debug.log` in the working directory when
+/// `RIONT_DEBUG=1`).
+pub async fn run_session_once(
+    target: String,
+    options: SessionOptions,
+    updates: UnboundedSender<NtUpdate>,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> Result<String, SessionError> {
+    let shutdown_rx = match shutdown.try_recv() {
+        Ok(()) => return Ok("shutdown".into()),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => None,
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Some(&mut shutdown),
+    };
+    let target = normalize_target_port(&target);
+    let mut debug_log = if options.allow_debug_log {
+        DebugLog::open_from_env()
+    } else {
+        DebugLog::disabled()
+    };
+    updates.send(NtUpdate::Connecting).ok();
+    let outcome = session_core(
+        &target,
+        &options,
+        &updates,
+        None,
+        shutdown_rx,
+        &mut debug_log,
+        None,
+    )
+    .await;
+    debug_msg!(debug_log, "one-shot session ended: {:?}", outcome);
+    debug_log.flush();
+    match outcome {
+        Ok(reason) if reason == "shutdown" => Ok(reason),
+        Ok(raw) | Err(raw) => Err(session_error(raw)),
+    }
+}
+
+async fn session_core(
     target: &str,
+    options: &SessionOptions,
     updates: &UnboundedSender<NtUpdate>,
-    commands: &mut UnboundedReceiver<ClientCommand>,
-    retarget_to: &Arc<Mutex<Option<String>>>,
-    next_pubuid: &mut u64,
-    session_gen: &Arc<std::sync::atomic::AtomicU64>,
-    queued_publishes: &mut Vec<ClientCommand>,
+    mut control: Option<SessionControl<'_>>,
+    mut shutdown: Option<&mut tokio::sync::oneshot::Receiver<()>>,
     debug_log: &mut DebugLog,
     in_flight_values: Option<&Arc<AtomicUsize>>,
 ) -> Result<String, String> {
-    let my_gen = session_gen.load(Ordering::SeqCst);
+    let my_gen = control
+        .as_ref()
+        .map_or(0, |c| c.session_gen.load(Ordering::SeqCst));
+    let shutdown_closed = match shutdown.as_mut() {
+        Some(rx) => match rx.try_recv() {
+            Ok(()) => return Ok("shutdown".into()),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => true,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
+        },
+        None => false,
+    };
+    if shutdown_closed {
+        shutdown = None;
+    }
+
     debug_msg!(debug_log, "session start: {}", target);
     debug_log.flush();
 
-    let url = format!("ws://{}/nt/riont", target);
+    let client_name = sanitize_client_name(&options.client_name);
+    let url = format!("ws://{}/nt/{}", target, client_name);
     let mut request = url
         .into_client_request()
         .map_err(|e| format!("bad request: {}", e))?;
@@ -474,7 +663,7 @@ async fn session(
     // Enable TCP_NODELAY so small control/RTT/publish frames don't stall on Nagle.
     let connect_fut = tokio_tungstenite::connect_async_with_config(request, None, true);
     tokio::pin!(connect_fut);
-    let connect_timeout = tokio::time::sleep(Duration::from_secs(5));
+    let connect_timeout = tokio::time::sleep(options.connect_timeout);
     tokio::pin!(connect_timeout);
 
     let (ws, resp) = loop {
@@ -485,21 +674,32 @@ async fn session(
             _ = &mut connect_timeout => {
                 return Err("connect timeout".into());
             }
-            Some(cmd) = commands.recv() => match cmd {
-                ClientCommand::Reconnect => {
-                    session_gen.fetch_add(1, Ordering::SeqCst);
-                    return Err("reconnect requested".into());
+            signaled = wait_shutdown(shutdown.as_deref_mut()) => {
+                if signaled {
+                    return Ok("shutdown".into());
                 }
-                ClientCommand::Retarget(t) => {
-                    queued_publishes.clear();
-                    *retarget_to.lock().unwrap() = Some(t);
-                    session_gen.fetch_add(1, Ordering::SeqCst);
-                    return Err("retarget".into());
+                shutdown = None;
+            }
+            cmd = recv_command(control.as_mut()) => {
+                let Some(ctrl) = control.as_mut() else {
+                    continue;
+                };
+                match cmd {
+                    ClientCommand::Reconnect => {
+                        ctrl.session_gen.fetch_add(1, Ordering::SeqCst);
+                        return Err("reconnect requested".into());
+                    }
+                    ClientCommand::Retarget(t) => {
+                        ctrl.queued_publishes.clear();
+                        *ctrl.retarget_to.lock().unwrap() = Some(t);
+                        ctrl.session_gen.fetch_add(1, Ordering::SeqCst);
+                        return Err("retarget".into());
+                    }
+                    pub_cmd @ ClientCommand::Publish { .. } => {
+                        queue_publish(ctrl.queued_publishes, pub_cmd);
+                    }
                 }
-                pub_cmd @ ClientCommand::Publish { .. } => {
-                    queue_publish(queued_publishes, pub_cmd);
-                }
-            },
+            }
         }
     };
     let is_v41 = negotiate_is_v41(resp.headers().get("Sec-WebSocket-Protocol"));
@@ -528,16 +728,17 @@ async fn session(
         }
     }
 
-    // Subscribe to everything, all values, fast periodic.
+    // Subscribe using the configured prefixes and delivery options.
     let subscribe = json!([{
         "method": "subscribe",
         "params": {
-            "topics": [""],
+            "topics": normalize_subscribe_prefixes(&options.subscribe_prefixes),
             "subuid": 1,
             "options": {
                 "prefix": true,
-                "all": true,
-                "periodic": 0.02
+                "all": options.all_values,
+                "topicsonly": options.topics_only,
+                "periodic": options.periodic_s
             }
         }
     }]);
@@ -547,7 +748,6 @@ async fn session(
     debug_msg!(debug_log, "subscribe sent");
     debug_log.flush();
 
-    let was_connected = true;
     let server_info = if is_v41 { "NT4.1 server" } else { "NT4 server" };
     updates
         .send(NtUpdate::Connected {
@@ -560,7 +760,14 @@ async fn session(
     let mut published_topics: HashMap<String, (u64, &'static str)> = HashMap::new();
     let mut buf_values: Vec<(String, NtValue, u64)> = Vec::with_capacity(128);
     let mut overflow_latest: HashMap<String, (NtValue, u64)> = HashMap::new();
-    let mut flush = tokio::time::interval(Duration::from_millis(50));
+    // Clamp to [1ms, 3600s] so tokio::time::interval_at never panics on Duration::ZERO
+    // or overflows Instant::now() + Duration::MAX, and delay the first tick by one period
+    // so long flush intervals don't fire immediately.
+    let flush_period = options
+        .flush_interval
+        .clamp(Duration::from_millis(1), Duration::from_secs(3600));
+    let mut flush =
+        tokio::time::interval_at(tokio::time::Instant::now() + flush_period, flush_period);
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let rtt_period = Duration::from_millis(1000);
     let mut rtt = tokio::time::interval_at(tokio::time::Instant::now() + rtt_period, rtt_period);
@@ -578,44 +785,52 @@ async fn session(
     let mut pending: Vec<Pending> = Vec::new();
 
     // Flush publishes buffered during connect/backoff, retaining unsent items on failure.
-    let mut to_flush = std::mem::take(queued_publishes).into_iter();
-    let mut failed_cmd: Option<(ClientCommand, String)> = None;
-    for cmd in to_flush.by_ref() {
-        if let ClientCommand::Publish { topic, value } = cmd {
-            if let Err(e) = send_publish(
-                &mut sink,
-                &mut published_topics,
-                &mut pending,
-                next_pubuid,
-                target,
-                session_gen,
-                my_gen,
-                updates,
-                debug_log,
-                topic.clone(),
-                value.clone(),
-                clock_synced,
-                clock_offset_us,
-            )
-            .await
-            {
-                debug_msg!(debug_log, "queued publish failed: {}", e);
-                failed_cmd = Some((ClientCommand::Publish { topic, value }, e));
-                break;
+    if let Some(ctrl) = control.as_mut() {
+        let mut to_flush = std::mem::take(ctrl.queued_publishes).into_iter();
+        let mut failed_cmd: Option<(ClientCommand, String)> = None;
+        for cmd in to_flush.by_ref() {
+            if let ClientCommand::Publish { topic, value } = cmd {
+                if let Err(e) = send_publish(
+                    &mut sink,
+                    &mut published_topics,
+                    &mut pending,
+                    ctrl.next_pubuid,
+                    target,
+                    ctrl.session_gen,
+                    my_gen,
+                    updates,
+                    debug_log,
+                    topic.clone(),
+                    value.clone(),
+                    clock_synced,
+                    clock_offset_us,
+                )
+                .await
+                {
+                    debug_msg!(debug_log, "queued publish failed: {}", e);
+                    failed_cmd = Some((ClientCommand::Publish { topic, value }, e));
+                    break;
+                }
             }
         }
-    }
-    if let Some((cmd, err)) = failed_cmd {
-        queue_publish(queued_publishes, cmd);
-        for rest in to_flush {
-            queue_publish(queued_publishes, rest);
+        if let Some((cmd, err)) = failed_cmd {
+            queue_publish(ctrl.queued_publishes, cmd);
+            for rest in to_flush {
+                queue_publish(ctrl.queued_publishes, rest);
+            }
+            debug_log.flush();
+            return Ok(err);
         }
-        debug_log.flush();
-        return Ok(err);
     }
 
     let reason = loop {
         tokio::select! {
+            signaled = wait_shutdown(shutdown.as_deref_mut()) => {
+                if signaled {
+                    break "shutdown".into();
+                }
+                shutdown = None;
+            }
             msg = stream.next() => {
                 let wsmsg = match msg {
                     Some(Ok(m)) => m,
@@ -736,16 +951,19 @@ async fn session(
                 }
                 debug_log.flush();
             }
-            Some(cmd) = commands.recv() => {
+            cmd = recv_command(control.as_mut()) => {
+                let Some(ctrl) = control.as_mut() else {
+                    continue;
+                };
                 match cmd {
                     ClientCommand::Reconnect => {
-                        session_gen.fetch_add(1, Ordering::SeqCst);
+                        ctrl.session_gen.fetch_add(1, Ordering::SeqCst);
                         break "reconnect requested".into();
                     }
                     ClientCommand::Retarget(t) => {
-                        queued_publishes.clear();
-                        *retarget_to.lock().unwrap() = Some(t);
-                        session_gen.fetch_add(1, Ordering::SeqCst);
+                        ctrl.queued_publishes.clear();
+                        *ctrl.retarget_to.lock().unwrap() = Some(t);
+                        ctrl.session_gen.fetch_add(1, Ordering::SeqCst);
                         break "retarget".into();
                     }
                     ClientCommand::Publish { topic, value } => {
@@ -753,9 +971,9 @@ async fn session(
                             &mut sink,
                             &mut published_topics,
                             &mut pending,
-                            next_pubuid,
+                            ctrl.next_pubuid,
                             target,
-                            session_gen,
+                            ctrl.session_gen,
                             my_gen,
                             updates,
                             debug_log,
@@ -778,11 +996,14 @@ async fn session(
     if !buf_values.is_empty() || !overflow_latest.is_empty() {
         send_values_batch(updates, buf_values, in_flight_values, &mut overflow_latest);
     }
-    if was_connected {
-        Ok(reason)
-    } else {
-        Err(reason)
+    if reason == "shutdown" {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            sink.send(WsMessage::Close(None)),
+        )
+        .await;
     }
+    Ok(reason)
 }
 
 // Borrows session-local publisher/clock state directly to avoid a one-off wrapper struct.
@@ -940,7 +1161,12 @@ async fn read_back(
 ) -> Option<NtValue> {
     let wire = format!("/{}", topic.trim_start_matches('/'));
     let seq = VERIFY_CLIENT_SEQ.fetch_add(1, Ordering::SeqCst);
-    let url = format!("ws://{}/nt/riont-verify-{}", target, seq);
+    let url = format!(
+        "ws://{}/nt/riont-verify-{}-{}",
+        target,
+        std::process::id(),
+        seq
+    );
     let mut request = url.into_client_request().ok()?;
     request.headers_mut().insert(
         "Sec-WebSocket-Protocol",
@@ -2988,5 +3214,364 @@ mod tests {
         assert_eq!(bytes.len(), 16);
         assert_eq!(f64::from_le_bytes(bytes[0..8].try_into().unwrap()), 3.5);
         assert_eq!(f64::from_le_bytes(bytes[8..16].try_into().unwrap()), 0.75);
+    }
+
+    #[test]
+    fn normalize_target_port_handles_ipv4_hosts_and_ipv6() {
+        assert_eq!(normalize_target_port("10.12.34.2"), "10.12.34.2:5810");
+        assert_eq!(normalize_target_port("127.0.0.1:1234"), "127.0.0.1:1234");
+        assert_eq!(
+            normalize_target_port("  roborio-1234-frc.local  "),
+            "roborio-1234-frc.local:5810"
+        );
+        assert_eq!(normalize_target_port("::1"), "[::1]:5810");
+        assert_eq!(normalize_target_port("  ::1  "), "[::1]:5810");
+        assert_eq!(normalize_target_port("[::1]:5810"), "[::1]:5810");
+        assert_eq!(normalize_target_port("[::1]:9999"), "[::1]:9999");
+        assert_eq!(normalize_target_port("[::1]"), "[::1]:5810");
+        assert_eq!(normalize_target_port("  [::1]  "), "[::1]:5810");
+    }
+
+    #[test]
+    fn normalize_subscribe_prefixes_deduplicates_and_collapses_root() {
+        assert_eq!(normalize_subscribe_prefixes(&[]), vec![""]);
+        assert_eq!(normalize_subscribe_prefixes(&["".into()]), vec![""]);
+        assert_eq!(normalize_subscribe_prefixes(&["/".into()]), vec![""]);
+        assert_eq!(normalize_subscribe_prefixes(&["//".into()]), vec![""]);
+        assert_eq!(normalize_subscribe_prefixes(&["  /  ".into()]), vec![""]);
+        assert_eq!(
+            normalize_subscribe_prefixes(&[
+                "SmartDashboard/kP".into(),
+                "/SmartDashboard/kP".into(),
+                "Drive/".into(),
+            ]),
+            vec!["/SmartDashboard/kP", "/Drive/"]
+        );
+        assert_eq!(
+            normalize_subscribe_prefixes(&["SmartDashboard/kP".into(), "/".into()]),
+            vec![""]
+        );
+    }
+
+    #[test]
+    fn sanitize_client_name_filters_and_falls_back() {
+        assert_eq!(sanitize_client_name("riont-cli_1.2"), "riont-cli_1.2");
+        assert_eq!(sanitize_client_name("ri ont/cli?x=1"), "riontclix1");
+        assert_eq!(sanitize_client_name("   ///   "), "riont");
+        assert_eq!(sanitize_client_name("."), "riont");
+        assert_eq!(sanitize_client_name(".."), "riont");
+        assert_eq!(sanitize_client_name("../"), "riont");
+        assert_eq!(sanitize_client_name(""), "riont");
+    }
+
+    #[tokio::test]
+    async fn run_session_once_uses_custom_url_subscribe_options_and_sends_close() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_path = Arc::new(Mutex::new(None::<String>));
+        let path_slot = captured_path.clone();
+        let (sub_tx, sub_rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // tungstenite's accept_hdr_async callback requires returning its Response error type.
+            #[allow(clippy::result_large_err)]
+            let ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                      mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    *path_slot.lock().unwrap() = Some(req.uri().path().to_string());
+                    resp.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        HeaderValue::from_static(NT_SUBPROTOCOL_V41),
+                    );
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let (mut sink, mut rx) = ws.split();
+            let mut sub_tx = Some(sub_tx);
+            let mut saw_close = false;
+            while let Some(Ok(msg)) = rx.next().await {
+                match msg {
+                    WsMessage::Text(t) => {
+                        if let Some(tx) = sub_tx.take() {
+                            let val: serde_json::Value = serde_json::from_str(&t).unwrap();
+                            let _ = tx.send(val);
+                        }
+                    }
+                    WsMessage::Ping(p) => {
+                        let _ = sink.send(WsMessage::Pong(p)).await;
+                    }
+                    WsMessage::Close(_) => {
+                        saw_close = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            saw_close
+        });
+
+        let (utx, mut urx) = channel();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let opts = SessionOptions {
+            client_name: "riont-cli-test".into(),
+            connect_timeout: Duration::from_secs(2),
+            subscribe_prefixes: vec!["SmartDashboard/kP".into(), "/SmartDashboard/kP".into()],
+            topics_only: true,
+            all_values: false,
+            periodic_s: 0.1,
+            flush_interval: Duration::ZERO,
+            allow_debug_log: false,
+        };
+        let client = tokio::spawn(run_session_once(addr.to_string(), opts, utx, shutdown_rx));
+
+        let sub = tokio::time::timeout(Duration::from_secs(3), sub_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut saw_connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !saw_connected {
+            if let Ok(Some(NtUpdate::Connected { .. })) =
+                tokio::time::timeout(Duration::from_millis(200), urx.recv()).await
+            {
+                saw_connected = true;
+            }
+        }
+        assert!(saw_connected, "expected Connected update");
+
+        shutdown_tx.send(()).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(3), client)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res, Ok("shutdown".into()));
+
+        let saw_close = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saw_close, "expected WebSocket Close frame on shutdown");
+        assert_eq!(
+            captured_path.lock().unwrap().as_deref(),
+            Some("/nt/riont-cli-test")
+        );
+        let params = &sub[0]["params"];
+        assert_eq!(sub[0]["method"], "subscribe");
+        assert_eq!(params["topics"], json!(["/SmartDashboard/kP"]));
+        assert_eq!(params["subuid"], 1);
+        assert_eq!(params["options"]["prefix"], true);
+        assert_eq!(params["options"]["topicsonly"], true);
+        assert_eq!(params["options"]["all"], false);
+        assert_eq!(params["options"]["periodic"], 0.1);
+    }
+
+    #[tokio::test]
+    async fn run_session_once_flushes_buffered_values_on_shutdown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // tungstenite's accept_hdr_async callback requires returning its Response error type.
+            #[allow(clippy::result_large_err)]
+            let ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    resp.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        HeaderValue::from_static(NT_SUBPROTOCOL_V41),
+                    );
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let (mut sink, mut rx) = ws.split();
+            let mut sent_data = false;
+            let mut saw_close = false;
+            while let Some(Ok(msg)) = rx.next().await {
+                match msg {
+                    WsMessage::Text(_) if !sent_data => {
+                        sent_data = true;
+                        let announce = json!([{
+                            "method": "announce",
+                            "params": {
+                                "name": "/SmartDashboard/kP",
+                                "id": 7,
+                                "type": "double",
+                                "properties": {}
+                            }
+                        }]);
+                        sink.send(WsMessage::Text(announce.to_string()))
+                            .await
+                            .unwrap();
+                        let mut buf = Vec::new();
+                        let val = Mv::Array(vec![
+                            Mv::Integer(7.into()),
+                            Mv::Integer(1000.into()),
+                            Mv::Integer(DT_DOUBLE.into()),
+                            Mv::F64(0.42),
+                        ]);
+                        write_value(&mut buf, &val).unwrap();
+                        sink.send(WsMessage::Binary(buf)).await.unwrap();
+                        let sentinel = json!([{
+                            "method": "announce",
+                            "params": {
+                                "name": "/SmartDashboard/Sentinel",
+                                "id": 8,
+                                "type": "double",
+                                "properties": {}
+                            }
+                        }]);
+                        sink.send(WsMessage::Text(sentinel.to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    WsMessage::Ping(p) => {
+                        let _ = sink.send(WsMessage::Pong(p)).await;
+                    }
+                    WsMessage::Close(_) => {
+                        saw_close = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            saw_close
+        });
+
+        let (utx, mut urx) = channel();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let opts = SessionOptions {
+            client_name: "riont-cli-test".into(),
+            connect_timeout: Duration::from_secs(2),
+            subscribe_prefixes: vec!["SmartDashboard/kP".into()],
+            topics_only: false,
+            all_values: true,
+            periodic_s: 0.02,
+            flush_interval: Duration::from_secs(10),
+            allow_debug_log: false,
+        };
+        let client = tokio::spawn(run_session_once(addr.to_string(), opts, utx, shutdown_rx));
+
+        let mut saw_sentinel = false;
+        let mut saw_val_before_shutdown = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !saw_sentinel {
+            if let Ok(Some(upd)) =
+                tokio::time::timeout(Duration::from_millis(200), urx.recv()).await
+            {
+                match upd {
+                    NtUpdate::Values(_) => saw_val_before_shutdown = true,
+                    NtUpdate::TopicMeta { ref name, .. } if name == "SmartDashboard/Sentinel" => {
+                        saw_sentinel = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_sentinel, "expected sentinel TopicMeta");
+        assert!(
+            !saw_val_before_shutdown,
+            "10s flush interval should not have flushed value before shutdown"
+        );
+
+        shutdown_tx.send(()).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(3), client)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res, Ok("shutdown".into()));
+
+        let mut saw_flushed_val = false;
+        while let Ok(upd) = urx.try_recv() {
+            if let NtUpdate::Values(batch) = upd {
+                if batch.iter().any(|(n, v, ts)| {
+                    n == "SmartDashboard/kP" && *v == NtValue::Double(0.42) && *ts == 1000
+                }) {
+                    saw_flushed_val = true;
+                }
+            }
+        }
+        assert!(
+            saw_flushed_val,
+            "expected buffered value to flush on shutdown"
+        );
+
+        let saw_close = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saw_close, "expected WebSocket Close frame on shutdown");
+    }
+
+    #[tokio::test]
+    async fn run_session_once_returns_refused_without_backoff() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let (utx, _urx) = channel();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let opts = SessionOptions {
+            connect_timeout: Duration::from_secs(5),
+            allow_debug_log: false,
+            ..SessionOptions::default()
+        };
+        let started = Instant::now();
+        let err = run_session_once(addr.to_string(), opts, utx, shutdown_rx)
+            .await
+            .expect_err("closed port must fail");
+        let elapsed = started.elapsed();
+        assert_eq!(err.category, "refused", "got {err:?}");
+        assert!(!err.detail.is_empty());
+        assert!(!err.raw.is_empty());
+        #[cfg(not(windows))]
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "refused connection waited too long: {elapsed:?}"
+        );
+        #[cfg(windows)]
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "refused connection waited too long: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_session_once_returns_timeout_near_connect_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let (utx, _urx) = channel();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let timeout = Duration::from_millis(200);
+        let opts = SessionOptions {
+            connect_timeout: timeout,
+            allow_debug_log: false,
+            ..SessionOptions::default()
+        };
+        let started = Instant::now();
+        let err = run_session_once(addr.to_string(), opts, utx, shutdown_rx)
+            .await
+            .expect_err("stalled handshake must time out");
+        let elapsed = started.elapsed();
+        server.abort();
+        assert_eq!(err.category, "timeout", "got {err:?}");
+        assert_eq!(err.raw, "connect timeout");
+        assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(2),
+            "unexpected timeout duration: {elapsed:?}"
+        );
     }
 }

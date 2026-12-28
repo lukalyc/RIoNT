@@ -125,24 +125,25 @@ pub fn quaternion_to_yaw(qw: f64, qx: f64, qy: f64, qz: f64) -> f64 {
     (2.0 * (qw * qz + qx * qy)).atan2(qw * qw + qx * qx - qy * qy - qz * qz)
 }
 
-/// Decode a WPILib `struct:Pose2d` binary payload (24-byte little-endian
+/// Decode a WPILib `struct:Pose2d` binary payload (exact 24-byte little-endian
 /// x, y, radians) into an `NtValue::Pose2d`. When a `structSchema` property
 /// was advertised it must declare the three fields in the canonical order
 /// we know how to read — otherwise the payload is left as raw bytes rather
-/// than guessed at. NaN payloads are rejected as corrupt.
+/// than guessed at. Wrong byte length or any non-finite field rejects the
+/// payload as corrupt.
 pub fn decode_pose2d(bytes: &[u8], struct_schema: Option<&str>) -> Option<NtValue> {
     if let Some(schema) = struct_schema {
         if !schema_matches_canonical(schema) {
             return None;
         }
     }
-    if bytes.len() < 24 {
+    if bytes.len() != 24 {
         return None;
     }
     let x = f64::from_le_bytes(bytes[0..8].try_into().ok()?);
     let y = f64::from_le_bytes(bytes[8..16].try_into().ok()?);
     let radians = f64::from_le_bytes(bytes[16..24].try_into().ok()?);
-    if x.is_nan() || y.is_nan() || radians.is_nan() {
+    if !x.is_finite() || !y.is_finite() || !radians.is_finite() {
         return None;
     }
     Some(NtValue::Pose2d { x, y, radians })
@@ -282,11 +283,11 @@ fn schema_declares_in_order(schema: &str, fields: &[&str]) -> bool {
     true
 }
 
-/// Decode a WPILib `struct:ChassisSpeeds` binary payload (24-byte
+/// Decode a WPILib `struct:ChassisSpeeds` binary payload (exact 24-byte
 /// little-endian vx, vy, omega — m/s body-frame + rad/s) into an
 /// `NtValue::ChassisSpeeds`. Same paranoia as [`decode_pose2d`]: an
 /// advertised schema must declare the three fields in canonical order,
-/// and NaN payloads are rejected as corrupt.
+/// and non-finite payloads are rejected as corrupt.
 pub fn decode_chassis_speeds(bytes: &[u8], struct_schema: Option<&str>) -> Option<NtValue> {
     if let Some(schema) = struct_schema {
         if !schema_matches_chassis_speeds(schema) {
@@ -311,15 +312,15 @@ pub fn decode_twist2d(bytes: &[u8], struct_schema: Option<&str>) -> Option<NtVal
 }
 
 /// Shared body of the 24-byte three-f64 struct decoders: exact length,
-/// little-endian fields, NaN rejected as corrupt.
+/// little-endian fields, non-finite values rejected as corrupt.
 fn decode_3_f64(bytes: &[u8]) -> Option<(f64, f64, f64)> {
-    if bytes.len() < 24 {
+    if bytes.len() != 24 {
         return None;
     }
     let a = f64::from_le_bytes(bytes[0..8].try_into().ok()?);
     let b = f64::from_le_bytes(bytes[8..16].try_into().ok()?);
     let c = f64::from_le_bytes(bytes[16..24].try_into().ok()?);
-    if a.is_nan() || b.is_nan() || c.is_nan() {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
         return None;
     }
     Some((a, b, c))
@@ -704,5 +705,21 @@ mod tests {
             "double vx;double vy;double dtheta"
         ));
         assert!(!schema_matches_twist2d("double dx;double dy;double omega"));
+    }
+
+    #[test]
+    fn pose2d_chassis_speeds_and_twist2d_reject_infinity_and_extra_bytes() {
+        assert!(decode_pose2d(&[0u8; 25], None).is_none());
+        assert!(decode_pose2d(&pack3(f64::INFINITY, 0.0, 0.0), None).is_none());
+        assert!(decode_pose2d(&pack3(0.0, f64::NEG_INFINITY, 0.0), None).is_none());
+        assert!(decode_pose2d(&pack3(0.0, 0.0, f64::INFINITY), None).is_none());
+
+        assert!(decode_chassis_speeds(&[0u8; 25], None).is_none());
+        assert!(decode_chassis_speeds(&pack3(f64::INFINITY, 0.0, 0.0), None).is_none());
+        assert!(decode_chassis_speeds(&pack3(0.0, 0.0, f64::NEG_INFINITY), None).is_none());
+
+        assert!(decode_twist2d(&[0u8; 25], None).is_none());
+        assert!(decode_twist2d(&pack3(0.0, f64::INFINITY, 0.0), None).is_none());
+        assert!(decode_twist2d(&pack3(f64::NEG_INFINITY, 0.0, 0.0), None).is_none());
     }
 }
