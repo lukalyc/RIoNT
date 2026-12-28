@@ -1,4 +1,5 @@
 mod app;
+mod cli;
 mod config;
 // `field` is the product-side facade over the riont-field engine crate.
 mod field;
@@ -64,18 +65,6 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_terminal();
     }
-}
-
-/// CLI: `riont 9986` (team number) or `riont 172.22.11.2` (direct IP).
-#[derive(clap::Parser)]
-#[command(
-    name = "riont",
-    version,
-    about = "RIONT — Robot Inspection Over Network Tables"
-)]
-struct Cli {
-    /// Team number, IP, or IP:port. Falls back to common tether addresses.
-    target: Option<String>,
 }
 
 fn trace_enabled() -> bool {
@@ -184,11 +173,53 @@ fn install_panic_hook() {
 }
 
 fn main() -> anyhow::Result<()> {
+    let first_arg = std::env::args_os().nth(1);
+    if let Some(code) =
+        cli::reject_write_verb_if_present(first_arg.as_deref().and_then(|s| s.to_str()))
+    {
+        std::process::exit(code);
+    }
+    let parsed = match <cli::Cli as clap::Parser>::try_parse() {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return Ok(());
+            }
+            cli::json::write_error_json(
+                "usage",
+                None,
+                None,
+                err.to_string().trim(),
+                Some("Run `riont --help` for usage."),
+            );
+            std::process::exit(cli::session::EXIT_USAGE);
+        }
+    };
+    if let Some(cmd) = parsed.command {
+        let code = cli::run_headless(cmd);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::env::var("RIONT_HEADLESS").as_deref() != Ok("1")
+    {
+        eprintln!(
+            "riont: interactive TUI requires a terminal (TTY).\n\
+For headless agent/script use, run one of: status, tree, ls, get, watch, choosers, schema\n\
+Run `riont --help` for usage."
+        );
+        std::process::exit(cli::session::EXIT_USAGE);
+    }
     install_panic_hook();
     trace!("main start");
-    let cli = <Cli as clap::Parser>::parse();
     let (loaded_cfg, loaded_err) = config::Config::load();
-    let target = match cli.target {
+    let target = match parsed.target {
         Some(t) => crate::app::resolve_target(&t),
         // No argument: fall back to the last successfully connected target
         // (config.json), then the USB tether address.
