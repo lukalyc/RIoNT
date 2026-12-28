@@ -10,6 +10,13 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ### Added
 
+- **Read-only headless CLI (v1).** Run `status`, `tree`, `ls`, `get`, `watch`,
+  `choosers`, or `schema` from scripts or AI agents to inspect live
+  NetworkTables data without launching the TUI. Emits compact JSON (NDJSON for
+  `watch`) with decoded WPILib structs, FMS/chooser state, and explicit
+  `NaN`/`Infinity` floats; it is read-only (no writes), non-TTY-safe, and has
+  zero side effects (does not modify `config.json` or write debug logs to the
+  working directory).
 - **Interactive Settings Table (`,`, `Settings: Open Settings Table`).** Press
   `,` from the dashboard, `e` from `Settings: View Settings`, or run
   `Settings: Open Settings Table` from the command palette to adjust theme

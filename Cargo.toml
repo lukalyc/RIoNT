@@ -24,7 +24,7 @@ riont-store = { path = "crates/riont-store" }
 riont-field = { path = "crates/riont-field" }
 ratatui = "0.29"
 crossterm = "0.28"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "io-util", "process"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "io-util", "process", "signal"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 fuzzy-matcher = "0.3"
