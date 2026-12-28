@@ -13,7 +13,7 @@ pub use commands::NtArgs;
     name = "riont",
     version,
     about = "RIONT — Robot Inspection Over Network Tables",
-    long_about = "RIONT — Robot Inspection Over Network Tables.\n\nRun `riont [target]` in a terminal for the interactive TUI, or use a read-only headless subcommand (`status`, `tree`, `ls`, `get`, `watch`, `choosers`, `schema`, `skill`) for compact JSON/NDJSON output.\n\nExit codes: 0 ok, 2 usage/read-only error, 3 connection/timeout failure, 4 topic/schema not found.",
+    long_about = "RIONT — Robot Inspection Over Network Tables.\n\nRun `riont [target]` in a terminal for the interactive TUI, use a read-only headless NT4 subcommand (`status`, `tree`, `ls`, `get`, `watch`, `choosers`, `schema`) for compact JSON/NDJSON output, or run `riont skill` to print, install, check, or remove the built-in `SKILL.md`.\n\nExit codes: 0 ok, 1 local I/O error, 2 usage/read-only error, 3 connection/timeout failure, 4 topic/schema not found.",
     args_conflicts_with_subcommands = true
 )]
 pub struct Cli {

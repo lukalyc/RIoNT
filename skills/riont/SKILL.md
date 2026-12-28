@@ -1,6 +1,6 @@
 ---
 name: riont
-description: "Inspect live FRC NetworkTables (NT4/NT4.1) telemetry using the read-only headless `riont` CLI. Use whenever checking a running roboRIO or WPILib simulation, SmartDashboard, Shuffleboard, AdvantageKit, Limelight or PhotonVision topics, Pose2d/Pose3d odometry, swerve module states, FMSInfo (alliance, enabled/auto/test/e-stop mode), SendableChooser selections, live PID gains, topic update rates (Hz), struct schemas, or NT4 connectivity issues — even if the user only says \"check the robot\", \"what's on NT\", or \"is sim publishing\". Always use this skill instead of launching the interactive TUI or writing ad-hoc Python NT4 scripts. Do not use for offline .wpilog/.hoot log analysis or pure robot-code edits with no running NT4 server."
+description: "Inspect live FRC NetworkTables (NT4/NT4.1) telemetry using the read-only headless `riont` CLI. Use whenever checking a running roboRIO or WPILib simulation, SmartDashboard, Shuffleboard, AdvantageKit, Limelight or PhotonVision topics, Pose2d/Pose3d odometry, swerve module states, FMSInfo (alliance, enabled/auto/test/e-stop mode), SendableChooser selections, live PID gains, topic update rates (Hz), struct schemas, or NT4 connectivity issues — even if the user only says \"check the robot\", \"what's on NT\", or \"is sim publishing\". Always use this skill instead of launching the interactive TUI or writing ad-hoc Python NT4 scripts. Do not use for offline .wpilog/.hoot log analysis or pure robot-code edits unrelated to live NT4 topics or struct schemas."
 ---
 
 # RIONT — Headless NT4 Inspection
@@ -12,7 +12,7 @@ Use the read-only headless `riont` subcommands to inspect live FRC NetworkTables
 - **Strictly read-only:** Headless `riont` v1 cannot mutate NetworkTables. Mutating verbs (`set`, `put`, `publish`, `write`, `delete`, `unset`) are rejected with exit code `2` and `read_only` error JSON on stderr. Never invent write subcommands; if asked to change a value, read and report the current value and direct the user to the interactive `riont` TUI or robot code.
 - **Never launch bare `riont` or `riont <target>`:** That starts the raw-mode interactive TUI (exits `2` on non-TTY stdin, hangs interactive shells).
 - **Never set `RIONT_HEADLESS=1`:** That is an internal TUI test-harness bypass, not an agent mode.
-- **Zero side effects:** Headless NT4 subcommands do not modify `config.json` or write debug logs to the working directory. (`skill install`/`uninstall` only write or remove the `SKILL.md` file when invoked.)
+- **Zero side effects:** Headless NT4 subcommands do not modify `config.json` or write debug logs to the working directory. (`skill install` creates missing parent directories and writes `SKILL.md`; `skill uninstall` removes `SKILL.md` and an empty `riont/` directory.)
 
 ## Target selection & cross-platform quoting
 
@@ -26,7 +26,7 @@ Always pass `-t`/`--target` explicitly instead of relying on saved state. Resolu
 | Custom port / host | `host:port` (e.g. `127.0.0.1:5814`) | `host:port` |
 
 - **Prefer slashless topic paths** (`SmartDashboard/kP`, `Swerve/**`). RIONT strips leading/trailing `/` automatically, and omitting the leading `/` stops Windows Git Bash / MSYS2 from rewriting paths like `/SmartDashboard/kP` into Windows filesystem paths.
-- **Quote spaces and globs:** Always single-quote patterns such as `'Swerve/**'` or `'SmartDashboard/Auto Chooser/*'`. Globs support `*` (non-`/` chars), `**` (recursive across `/`), and `?` (single non-`/` char); `***` and empty/root-only patterns fail with exit code `2`.
+- **Quote spaces and globs:** Always single-quote patterns such as `'Swerve/**'` or `'SmartDashboard/Auto Chooser/*'`. Globs support `*` (non-`/` chars), `**` (recursive across `/`), and `?` (single non-`/` char); `***` fails with exit code `2` everywhere, and empty/root-only patterns fail with exit code `2` on `get`/`watch` (`ls` treats them as unfiltered).
 
 ## Progressive discovery funnel
 
@@ -78,9 +78,9 @@ All single-shot NT4 commands emit compact single-line JSON by default; pass `--p
 | `watch` | `<patterns>...` (req.) | `--duration 5s` (`0s` = unbounded), `--count <n>`, `--no-initial`, `--changes-only`, `--interval 20ms`, `--max-array 32`, `--full`, `--raw`, `--include-internal` |
 | `choosers` | — | `--pretty` |
 | `schema` | `[name]` | `--builtin-only` (offline), `--pretty` |
-| `skill` | `print` \| `install` \| `status` \| `uninstall` | Local/offline `SKILL.md` management: `--project`, `--global --agent <agents\|claude\|codex\|cursor\|gemini\|antigravity\|all>`, `--dir <path>`, `-y`/`--yes`, `--force`, `--dry-run` |
+| `skill` | `print` \| `install` \| `status` \| `uninstall` | Local/offline `SKILL.md` management: `print` (no flags); `status` (`--pretty`); `install`/`uninstall` (`--project`, `--global`, `--agent <agents\|claude\|codex\|cursor\|gemini\|antigravity\|all>` which implies `--global`, `--dir <path>`, `-y`/`--yes`, `--force`, `--dry-run`; `-y`/`--yes` on `uninstall` does not bypass `--force`) |
 
-- **Durations** (`--timeout`, `--settle`, `--duration`, `--sample`, `--interval`) require an explicit unit: `ms`, `s`, or `m` (e.g. `250ms`, `1.5s`, `1m`). Bare numbers fail with exit `2`. Non-zero durations are capped at 1 year (365 days). `--timeout`, `--sample`, and `--interval` must be `> 0`; `--settle` and `--sample` cannot exceed `--timeout`.
+- **Durations** (`--timeout`, `--settle`, `--duration`, `--sample`, `--interval`) require an explicit unit: `ms`, `s`, or `m` (e.g. `250ms`, `1.5s`, `1m`). Bare numbers fail with exit `2`. `--timeout`, `--settle`, `--duration`, and `--sample` are capped at 1 year (365 days). `--timeout`, `--sample`, and `--interval` must be `> 0`; `--settle` and `--sample` cannot exceed `--timeout`.
 - **Internal topics** have any path segment starting with `.` or `$` (e.g. `.schema/...`, `.type`, `$meta`). Hidden by default on `tree`, `ls`, and glob patterns; pass `--include-internal` to include them. Exact topic paths in `get`/`watch` always return internal topics.
 
 ## JSON output contracts
@@ -102,8 +102,9 @@ All single-shot NT4 commands emit compact single-line JSON by default; pass `--p
 | Code | Meaning | Output contract |
 | --- | --- | --- |
 | `0` | Success (or clean broken pipe when piped) | JSON / NDJSON on stdout |
-| `2` | Usage error, invalid glob/duration, or rejected write verb | Structured `{error:{...}}` JSON on stderr |
-| `3` | Connection failure, timeout, or mid-watch disconnect | `status` writes `{connected:false,error:{...}}` to stdout; `watch` emits `done` (`reason:"disconnected"`) on stdout; other commands write `{error:{...}}` to stderr |
+| `1` | Local I/O or destination-is-directory error (on `skill` or stdout write failure) | Structured `{error:{...}}` JSON on stderr |
+| `2` | Usage error, invalid glob/duration, rejected write verb, or refused `skill install`/`uninstall` target | Refused `skill install`/`uninstall` targets emit `results` JSON on stdout with `Warning:`/`Hint:` on stderr; other usage errors emit `{error:{...}}` JSON on stderr |
+| `3` | Connection failure, timeout, or mid-watch disconnect | `status` writes `{connected:false,error:{...}}` to stdout; `watch` writes `{error:{...}}` to stderr on initial connect failure and emits `done` (`reason:"disconnected"`) on stdout only on mid-watch disconnect; other commands write `{error:{...}}` to stderr |
 | `4` | Requested topic/pattern or schema not found | `get` still writes stdout JSON with `topics` and `missing`; `schema <name>` writes `{error:{...}}` to stderr |
 
 ## Common FRC recipes

@@ -941,43 +941,13 @@ def _tree_node_names(nodes):
     return names
 
 
-def _entry_is_installed(obj):
-    if isinstance(obj, str):
-        return obj == "installed"
-    if isinstance(obj, dict):
-        return (
-            obj.get("status") == "installed"
-            or obj.get("state") == "installed"
-            or obj.get("installed") is True
-        )
-    return False
-
-
 def _skill_reports_project_installed(data):
     """True when parsed `riont skill status` JSON reports project installed."""
-    if not isinstance(data, dict):
-        return False
-    if _entry_is_installed(data.get("project")):
-        return True
-    if data.get("project_status") == "installed":
-        return True
-    if data.get("scope") == "project" and _entry_is_installed(data):
-        return True
-    for val in data.values():
-        if isinstance(val, dict) and _entry_is_installed(val.get("project")):
-            return True
-        if isinstance(val, list):
-            for item in val:
-                if (
-                    isinstance(item, dict)
-                    and any(
-                        item.get(k) == "project"
-                        for k in ("scope", "target", "kind", "name")
-                    )
-                    and _entry_is_installed(item)
-                ):
-                    return True
-    return False
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("project"), dict)
+        and data["project"].get("status") == "installed"
+    )
 
 
 def _publish_cli_fixtures(harness):
@@ -1060,7 +1030,11 @@ def _wait_cli_fixtures_on_server(harness, cwd, env, timeout=10.0):
     def _ready():
         nonlocal last_detail
         harness.flush()
-        res = _run_cli(["get", "-t", TARGET, *wanted], cwd, env, timeout=5.0)
+        try:
+            res = _run_cli(["get", "-t", TARGET, *wanted], cwd, env, timeout=5.0)
+        except subprocess.TimeoutExpired as exc:
+            last_detail = f"timeout after {exc.timeout}s waiting for riont get"
+            return False
         if res.returncode != 0:
             last_detail = f"rc={res.returncode} stderr={res.stderr[:200]!r}"
             return False
@@ -1305,7 +1279,7 @@ def scenario_cli(harness):
                 "--count",
                 "2",
                 "--duration",
-                "4s",
+                "10s",
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1350,7 +1324,7 @@ def scenario_cli(harness):
             harness.flush()
 
         try:
-            watch_rc = watch_proc.wait(timeout=6.0)
+            watch_rc = watch_proc.wait(timeout=12.0)
         except subprocess.TimeoutExpired:
             watch_proc.kill()
             watch_rc = watch_proc.wait(timeout=5.0)

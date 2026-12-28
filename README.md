@@ -259,7 +259,7 @@ Recent command palette (`:` / `Ctrl-P`) additions include:
 
 ## Headless CLI & AI Agent Skill
 
-RIONT v1 also includes a strictly read-only headless CLI for scripts and AI
+RIONT also includes a strictly read-only headless CLI (v1) for scripts and AI
 agents. Subcommands emit compact single-line JSON (NDJSON for `watch`; pass
 `--pretty` on snapshot commands for indented JSON), work without a TTY, and
 have zero side effects — `config.json` is read-only, no debug logs are
@@ -273,16 +273,17 @@ riont ls 'Swerve/*' --type double # glob / --search / --type filter
 riont get 'SmartDashboard/*'      # current values (decoded structs, explicit NaN/Infinity)
 riont watch 'FMSInfo/*' --count 5 # NDJSON stream (default --duration 5s)
 riont choosers -t 172.22.11.2     # SendableChooser states and options
-riont schema --builtin-only       # built-in & live WPILib struct schemas
+riont schema --builtin-only       # built-in WPILib struct schemas (omit flag for live)
 ```
 
 - **Target selection (`-t` / `--target`):** accepts a sim IP or host:port
   (`127.0.0.1`), USB tether IP (`172.22.11.2`), or team number (`<team>` →
   `10.TE.AM.2`). Fallback order: `--target` → `RIONT_TARGET` → `config.json`
   `last_target` → `172.22.11.2`.
-- **Exit codes:** `0` ok, `2` usage or read-only error (mutating verbs such as
-  `set`, `put`, `publish`, `write`, `delete`, and `unset` are rejected), `3`
-  connection or timeout failure, `4` topic or schema not found.
+- **Exit codes:** `0` ok, `1` local I/O error, `2` usage or read-only error
+  (mutating verbs such as `set`, `put`, `publish`, `write`, `delete`, and
+  `unset` are rejected), `3` connection or timeout failure, `4` topic or
+  schema not found.
 
 ### AI Agent Skill (`riont skill`)
 
@@ -301,7 +302,7 @@ riont skill uninstall                              # cleanly remove installed sk
 
 Interactive `riont skill install` walks through choosing the current
 directory (warning and asking for confirmation if `.agents` does not exist),
-global agent directories, or a custom `--dir`. RIONT tracks file integrity
+global agent directories, or a custom directory path. RIONT tracks file integrity
 (`installed` / `outdated` / `modified`) and refuses to overwrite local edits
 unless `--force` is passed.
 

@@ -24,6 +24,7 @@ const SKILL_FILE_NAME: &str = "SKILL.md";
 const MARKER_PREFIX: &str = "\n<!-- riont-skill-sha256: ";
 const MARKER_SUFFIX: &str = " -->";
 const AGENT_ROOT_NAMES: &[&str] = &[".agents", ".claude", ".codex", ".cursor", ".gemini"];
+const MAX_SKILL_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Global agent skill install targets accepted by `--agent`.
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +87,7 @@ pub enum SkillCommand {
         /// Custom skills parent directory (targets `<dir>/riont/SKILL.md`).
         #[arg(long)]
         dir: Option<String>,
-        /// Automatically confirm prompts where applicable.
+        /// Accepted for CLI symmetry (does not bypass --force for modified files or symlinks).
         #[arg(short = 'y', long)]
         yes: bool,
         /// Remove locally modified files or symlinks.
@@ -423,6 +424,24 @@ fn inspect_skill_file(path: &Path, current_hash: &str) -> Inspection {
         };
     }
 
+    if !meta.is_file() {
+        return Inspection {
+            status: InstallStatus::Error,
+            installed_sha256: None,
+            is_dir: false,
+            error: Some("destination is not a regular file".to_string()),
+        };
+    }
+
+    if meta.len() > MAX_SKILL_FILE_BYTES {
+        return Inspection {
+            status: InstallStatus::Modified,
+            installed_sha256: None,
+            is_dir: false,
+            error: None,
+        };
+    }
+
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(err) => {
@@ -671,11 +690,17 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
     {
         let base =
             home.ok_or_else(|| "cannot expand '~/': home directory is unavailable".to_string())?;
-        return if rest.is_empty() {
-            Ok(base.to_path_buf())
-        } else {
-            Ok(base.join(rest))
-        };
+        let rest = rest.trim_start_matches(['/', '\\']);
+        if rest.is_empty() {
+            return Ok(base.to_path_buf());
+        }
+        if matches!(
+            Path::new(rest).components().next(),
+            Some(Component::Prefix(_) | Component::RootDir)
+        ) {
+            return Err("invalid path after '~/'".to_string());
+        }
+        return Ok(base.join(rest));
     }
     if trimmed.starts_with('~') {
         return Err("expanding '~user' is not supported; pass an explicit path".to_string());
@@ -691,10 +716,7 @@ fn normalize_path(path: &Path) -> PathBuf {
             Component::ParentDir => {
                 if matches!(out.components().next_back(), Some(Component::Normal(_))) {
                     out.pop();
-                } else if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
+                } else if !matches!(out.components().next_back(), Some(Component::RootDir)) {
                     out.push(comp);
                 }
             }
@@ -719,9 +741,16 @@ fn names_equal_for_platform(a: &str, b: &str) -> bool {
 fn path_dedup_key(path: &Path) -> String {
     let norm = normalize_path(path);
     let s = norm.to_string_lossy();
-    if cfg!(any(windows, target_os = "macos")) {
+    #[cfg(windows)]
+    {
         s.replace('\\', "/").to_ascii_lowercase()
-    } else {
+    }
+    #[cfg(target_os = "macos")]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
         s.into_owned()
     }
 }
@@ -777,10 +806,10 @@ fn resolve_custom_dir(
 ) -> Result<SkillTarget, String> {
     let expanded = expand_tilde(raw, home)?;
     let abs = if expanded.is_relative() {
-        match cwd {
-            Some(c) => normalize_path(&c.join(expanded)),
-            None => normalize_path(&expanded),
-        }
+        let c = cwd.ok_or_else(|| {
+            "could not determine current working directory to resolve relative --dir".to_string()
+        })?;
+        normalize_path(&c.join(expanded))
     } else {
         normalize_path(&expanded)
     };
@@ -941,6 +970,35 @@ fn rename_replace(tmp_path: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
+fn check_dest_writable(dest: &Path, replace_symlink: bool) -> io::Result<()> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                if fs::metadata(dest).is_ok_and(|tm| tm.is_dir()) || meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "destination is a directory symlink, not a file",
+                    ));
+                }
+                if !replace_symlink {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "destination is a symlink; refusing to write through it without --force",
+                    ));
+                }
+            } else if meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination is a directory, not a file",
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn atomic_write_lf(dest: &Path, content: &str, replace_symlink: bool) -> io::Result<()> {
     let parent = dest
         .parent()
@@ -957,57 +1015,30 @@ fn atomic_write_lf(dest: &Path, content: &str, replace_symlink: bool) -> io::Res
         .to_string_lossy();
 
     fs::create_dir_all(parent)?;
-
-    if let Ok(meta) = fs::symlink_metadata(dest) {
-        if meta.file_type().is_symlink() && !replace_symlink {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "destination is a symlink; refusing to write through it without --force",
-            ));
-        }
-        if meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "destination is a directory, not a file",
-            ));
-        }
-    }
+    check_dest_writable(dest, replace_symlink)?;
 
     let lf = normalize_lf(content);
     let pid = std::process::id();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!("{file_name}.{pid}.{seq}.tmp"));
 
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644);
+    }
+    // Open with create_new before entering cleanup so we never remove an unowned pre-existing file.
+    let mut file = opts.open(&tmp_path)?;
+
     let write_res = (|| -> io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o644);
-        }
-        let mut file = opts.open(&tmp_path)?;
         file.write_all(lf.as_bytes())?;
         file.sync_all()?;
         drop(file);
 
         // Re-check right before rename so we never write through a symlink.
-        if let Ok(meta) = fs::symlink_metadata(dest) {
-            if meta.file_type().is_symlink() {
-                if !replace_symlink {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "destination is a symlink; refusing to write through it without --force",
-                    ));
-                }
-                fs::remove_file(dest)?;
-            } else if meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "destination is a directory, not a file",
-                ));
-            }
-        }
+        check_dest_writable(dest, replace_symlink)?;
 
         rename_replace(&tmp_path, dest)
     })();
@@ -1019,13 +1050,22 @@ fn atomic_write_lf(dest: &Path, content: &str, replace_symlink: bool) -> io::Res
 }
 
 fn safe_remove_skill(dest: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dest)?;
+    if meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination is a directory, refusing to remove",
+        ));
+    }
     fs::remove_file(dest)?;
-    // Remove only the immediate `riont` directory if empty; never touch `skills/` or `.agents/`.
+    // Remove only the immediate `riont` directory if empty and not a symlink/junction.
     if let Some(parent) = dest.parent() {
         let is_skill_dir = parent
             .file_name()
             .is_some_and(|n| names_equal_for_platform(&n.to_string_lossy(), SKILL_NAME));
-        if is_skill_dir {
+        let is_real_dir =
+            fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        if is_skill_dir && is_real_dir {
             let _ = fs::remove_dir(parent);
         }
     }
@@ -1219,7 +1259,8 @@ fn prompt_global_targets(
             &format!("  {}) {} — {}", idx + 1, def.label, path.display()),
         )?;
     }
-    writeln_io(writer, "  7) Custom directory")?;
+    let custom_idx = GLOBAL_AGENTS.len() + 1;
+    writeln_io(writer, &format!("  {custom_idx}) Custom directory"))?;
 
     loop {
         let outcome = prompt_line(reader, writer, "Choices (e.g. 1,2, all, q to cancel): ")
@@ -1253,7 +1294,7 @@ fn prompt_global_targets(
                 Ok(n) if (1..=GLOBAL_AGENTS.len()).contains(&n) => {
                     selected.push(make_global_target(home, &GLOBAL_AGENTS[n - 1]));
                 }
-                Ok(7) => {
+                Ok(n) if n == custom_idx => {
                     need_custom = true;
                 }
                 _ => {
@@ -1266,7 +1307,7 @@ fn prompt_global_targets(
         if !valid {
             writeln_io(
                 writer,
-                "Please enter numbers 1-7 separated by commas, 'all', or 'q'.",
+                &format!("Please enter numbers 1-{custom_idx} separated by commas, 'all', or 'q'."),
             )?;
             continue;
         }
@@ -1531,35 +1572,12 @@ fn execute_install(
         Err(outcome) => return outcome,
     };
 
-    let (installed_bytes, current_hash) = format_installed_content(EMBEDDED_SKILL);
+    let (installed_content, current_hash) = format_installed_content(EMBEDDED_SKILL);
     let mut results = Vec::with_capacity(targets.len());
     let mut exit_code = EXIT_OK;
+    let mut cancelled = false;
 
     for target in &targets {
-        if let Some(ref root_dir) = target.warn_agent_root {
-            let warn = format_agent_root_warning(root_dir);
-            if let Err(err) = writeln!(writer, "{warn}") {
-                return io_action_err(err);
-            }
-            if env.is_tty && !opts.yes && !opts.dry_run {
-                let prompt = format!("Install into '{}' anyway? [y/N]: ", target.path.display());
-                match prompt_yes_no(reader, writer, &prompt) {
-                    Ok(Some(true)) => {}
-                    Ok(Some(false)) | Ok(None) => {
-                        results.push(result_entry(
-                            target,
-                            inspect_skill_file(&target.path, &current_hash).status,
-                            "skipped",
-                            Some("user declined agent root directory path".to_string()),
-                            None,
-                        ));
-                        continue;
-                    }
-                    Err(err) => return io_action_err(err),
-                }
-            }
-        }
-
         let insp = inspect_skill_file(&target.path, &current_hash);
         if insp.status == InstallStatus::Error {
             exit_code = 1;
@@ -1578,12 +1596,69 @@ fn execute_install(
             continue;
         }
 
+        let mut agent_root_dry_note: Option<String> = None;
+        if let Some(ref root_dir) = target.warn_agent_root {
+            if insp.status != InstallStatus::Installed && !opts.yes {
+                let warn = format_agent_root_warning(root_dir);
+                if let Err(err) = writeln!(writer, "{warn}") {
+                    return io_action_err(err);
+                }
+                if opts.dry_run {
+                    agent_root_dry_note =
+                        Some("agent root directory; real run requires --yes".to_string());
+                } else if env.is_tty {
+                    let prompt =
+                        format!("Install into '{}' anyway? [y/N]: ", target.path.display());
+                    match prompt_yes_no(reader, writer, &prompt) {
+                        Ok(Some(true)) => {}
+                        Ok(Some(false)) => {
+                            results.push(result_entry(
+                                target,
+                                insp.status,
+                                "skipped",
+                                Some("user declined agent root directory path".to_string()),
+                                None,
+                            ));
+                            continue;
+                        }
+                        Ok(None) => {
+                            if let Err(err) = writeln!(writer, "Cancelled.") {
+                                return io_action_err(err);
+                            }
+                            cancelled = true;
+                            break;
+                        }
+                        Err(err) => return io_action_err(err),
+                    }
+                } else {
+                    let hint = format!(
+                        "pass --yes to install directly under an agent root directory, or pass '{}'",
+                        root_dir.join("skills").display()
+                    );
+                    if let Err(err) = writeln!(writer, "Hint: {hint}") {
+                        return io_action_err(err);
+                    }
+                    if exit_code == EXIT_OK {
+                        exit_code = EXIT_USAGE;
+                    }
+                    results.push(result_entry(
+                        target,
+                        insp.status,
+                        "refused",
+                        Some(warn),
+                        Some(hint),
+                    ));
+                    continue;
+                }
+            }
+        }
+
         match insp.status {
             InstallStatus::Installed => {
                 results.push(result_entry(target, insp.status, "up_to_date", None, None));
             }
             InstallStatus::NotInstalled => {
-                let mut note = None;
+                let mut note = agent_root_dry_note;
                 if target.scope == "project" {
                     if let Some(cwd) = env.cwd.as_deref() {
                         let info = inspect_project_agents(cwd);
@@ -1594,15 +1669,17 @@ fn execute_install(
                             }
                             if !opts.yes {
                                 if opts.dry_run {
-                                    note = Some(
-                                        "no .agents directory; real run requires --yes".to_string(),
-                                    );
+                                    let extra = "no .agents directory; real run requires --yes";
+                                    note = Some(match note {
+                                        Some(prev) => format!("{prev}; {extra}"),
+                                        None => extra.to_string(),
+                                    });
                                 } else if env.is_tty {
                                     let prompt =
                                         format!("Create {}? [y/N]: ", target.path.display());
                                     match prompt_yes_no(reader, writer, &prompt) {
                                         Ok(Some(true)) => {}
-                                        Ok(Some(false)) | Ok(None) => {
+                                        Ok(Some(false)) => {
                                             results.push(result_entry(
                                                 target,
                                                 insp.status,
@@ -1612,11 +1689,20 @@ fn execute_install(
                                             ));
                                             continue;
                                         }
+                                        Ok(None) => {
+                                            if let Err(err) = writeln!(writer, "Cancelled.") {
+                                                return io_action_err(err);
+                                            }
+                                            cancelled = true;
+                                            break;
+                                        }
                                         Err(err) => return io_action_err(err),
                                     }
                                 } else {
                                     let hint = "pass --yes to confirm creating .agents".to_string();
-                                    let _ = writeln!(writer, "Hint: {hint}");
+                                    if let Err(err) = writeln!(writer, "Hint: {hint}") {
+                                        return io_action_err(err);
+                                    }
                                     if exit_code == EXIT_OK {
                                         exit_code = EXIT_USAGE;
                                     }
@@ -1643,7 +1729,7 @@ fn execute_install(
                         None,
                     ));
                 } else {
-                    match atomic_write_lf(&target.path, &installed_bytes, false) {
+                    match atomic_write_lf(&target.path, &installed_content, false) {
                         Ok(()) => {
                             results.push(result_entry(
                                 target,
@@ -1668,8 +1754,14 @@ fn execute_install(
             }
             InstallStatus::Outdated => {
                 if opts.dry_run {
-                    let note = (!opts.yes && !opts.force)
-                        .then(|| "real run requires --yes or --force".to_string());
+                    let mut note = agent_root_dry_note;
+                    if !opts.yes && !opts.force {
+                        let extra = "real run requires --yes or --force";
+                        note = Some(match note {
+                            Some(prev) => format!("{prev}; {extra}"),
+                            None => extra.to_string(),
+                        });
+                    }
                     results.push(result_entry(
                         target,
                         insp.status,
@@ -1688,12 +1780,20 @@ fn execute_install(
                     );
                     match prompt_yes_no(reader, writer, &prompt) {
                         Ok(Some(yes)) => yes,
-                        Ok(None) => false,
+                        Ok(None) => {
+                            if let Err(err) = writeln!(writer, "Cancelled.") {
+                                return io_action_err(err);
+                            }
+                            cancelled = true;
+                            break;
+                        }
                         Err(err) => return io_action_err(err),
                     }
                 } else {
                     let hint = "pass --yes to upgrade outdated installs".to_string();
-                    let _ = writeln!(writer, "Hint: {hint}");
+                    if let Err(err) = writeln!(writer, "Hint: {hint}") {
+                        return io_action_err(err);
+                    }
                     if exit_code == EXIT_OK {
                         exit_code = EXIT_USAGE;
                     }
@@ -1716,7 +1816,7 @@ fn execute_install(
                     ));
                     continue;
                 }
-                match atomic_write_lf(&target.path, &installed_bytes, false) {
+                match atomic_write_lf(&target.path, &installed_content, false) {
                     Ok(()) => {
                         results.push(result_entry(target, insp.status, "upgraded", None, None));
                     }
@@ -1740,7 +1840,14 @@ fn execute_install(
                     } else {
                         "would_overwrite"
                     };
-                    let note = (!opts.force).then(|| "real run requires --force".to_string());
+                    let mut note = agent_root_dry_note;
+                    if !opts.force {
+                        let extra = "real run requires --force";
+                        note = Some(match note {
+                            Some(prev) => format!("{prev}; {extra}"),
+                            None => extra.to_string(),
+                        });
+                    }
                     results.push(result_entry(target, insp.status, action, note, None));
                     continue;
                 }
@@ -1760,7 +1867,13 @@ fn execute_install(
                     };
                     match prompt_yes_no(reader, writer, &prompt) {
                         Ok(Some(yes)) => yes,
-                        Ok(None) => false,
+                        Ok(None) => {
+                            if let Err(err) = writeln!(writer, "Cancelled.") {
+                                return io_action_err(err);
+                            }
+                            cancelled = true;
+                            break;
+                        }
                         Err(err) => return io_action_err(err),
                     }
                 } else {
@@ -1774,7 +1887,9 @@ fn execute_install(
                     } else {
                         "destination SKILL.md is locally modified"
                     };
-                    let _ = writeln!(writer, "Hint: {hint}");
+                    if let Err(err) = writeln!(writer, "Hint: {hint}") {
+                        return io_action_err(err);
+                    }
                     if exit_code == EXIT_OK {
                         exit_code = EXIT_USAGE;
                     }
@@ -1797,7 +1912,7 @@ fn execute_install(
                     ));
                     continue;
                 }
-                match atomic_write_lf(&target.path, &installed_bytes, is_symlink) {
+                match atomic_write_lf(&target.path, &installed_content, is_symlink) {
                     Ok(()) => {
                         let action = if is_symlink {
                             "replaced_symlink"
@@ -1822,14 +1937,17 @@ fn execute_install(
         }
     }
 
+    let mut payload = serde_json::Map::new();
+    payload.insert("command".into(), Value::String("install".into()));
+    payload.insert("dry_run".into(), Value::Bool(opts.dry_run));
+    if cancelled {
+        payload.insert("cancelled".into(), Value::Bool(true));
+    }
+    payload.insert("embedded_sha256".into(), Value::String(current_hash));
+    payload.insert("results".into(), Value::Array(results));
     ActionOutcome {
         exit_code,
-        payload: Some(json!({
-            "command": "install",
-            "dry_run": opts.dry_run,
-            "embedded_sha256": current_hash,
-            "results": results,
-        })),
+        payload: Some(Value::Object(payload)),
     }
 }
 
@@ -1842,7 +1960,9 @@ fn execute_uninstall(
     let targets = match resolve_cli_targets("uninstall", opts, env, reader, writer) {
         Ok(Some(t)) => t,
         Ok(None) => {
-            let _ = writeln!(writer, "Cancelled.");
+            if let Err(err) = writeln!(writer, "Cancelled.") {
+                return io_action_err(err);
+            }
             return ActionOutcome {
                 exit_code: EXIT_OK,
                 payload: Some(json!({
@@ -1859,6 +1979,7 @@ fn execute_uninstall(
     let current_hash = embedded_hash();
     let mut results = Vec::with_capacity(targets.len());
     let mut exit_code = EXIT_OK;
+    let mut cancelled = false;
 
     for target in &targets {
         let insp = inspect_skill_file(&target.path, &current_hash);
@@ -1945,7 +2066,13 @@ fn execute_uninstall(
                     };
                     match prompt_yes_no(reader, writer, &prompt) {
                         Ok(Some(yes)) => yes,
-                        Ok(None) => false,
+                        Ok(None) => {
+                            if let Err(err) = writeln!(writer, "Cancelled.") {
+                                return io_action_err(err);
+                            }
+                            cancelled = true;
+                            break;
+                        }
                         Err(err) => return io_action_err(err),
                     }
                 } else {
@@ -1959,7 +2086,9 @@ fn execute_uninstall(
                     } else {
                         "destination SKILL.md is locally modified"
                     };
-                    let _ = writeln!(writer, "Hint: {hint}");
+                    if let Err(err) = writeln!(writer, "Hint: {hint}") {
+                        return io_action_err(err);
+                    }
                     if exit_code == EXIT_OK {
                         exit_code = EXIT_USAGE;
                     }
@@ -2007,13 +2136,16 @@ fn execute_uninstall(
         }
     }
 
+    let mut payload = serde_json::Map::new();
+    payload.insert("command".into(), Value::String("uninstall".into()));
+    payload.insert("dry_run".into(), Value::Bool(opts.dry_run));
+    if cancelled {
+        payload.insert("cancelled".into(), Value::Bool(true));
+    }
+    payload.insert("results".into(), Value::Array(results));
     ActionOutcome {
         exit_code,
-        payload: Some(json!({
-            "command": "uninstall",
-            "dry_run": opts.dry_run,
-            "results": results,
-        })),
+        payload: Some(Value::Object(payload)),
     }
 }
 
@@ -2257,8 +2389,26 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(
+            sha256_hex(&[b'a'; 55]),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        assert_eq!(
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 64]),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 65]),
+            "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"
+        );
+        assert_eq!(
+            sha256_hex(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
         );
     }
 
@@ -2268,9 +2418,18 @@ mod tests {
         assert_eq!(expand_tilde("~", Some(home)).unwrap(), home);
         assert_eq!(expand_tilde(" ~ ", Some(home)).unwrap(), home);
         assert_eq!(expand_tilde("~/", Some(home)).unwrap(), home);
+        assert_eq!(expand_tilde("~///", Some(home)).unwrap(), home);
         assert_eq!(
             expand_tilde("~/foo/bar", Some(home)).unwrap(),
             home.join("foo/bar")
+        );
+        assert_eq!(
+            expand_tilde("~//tmp/foo", Some(home)).unwrap(),
+            home.join("tmp/foo")
+        );
+        assert_eq!(
+            expand_tilde("~/\\foo", Some(home)).unwrap(),
+            home.join("foo")
         );
         assert_eq!(
             expand_tilde("~\\foo", Some(home)).unwrap(),
@@ -2284,6 +2443,24 @@ mod tests {
         assert!(expand_tilde("", Some(home)).is_err());
         assert!(expand_tilde("   ", Some(home)).is_err());
         assert!(expand_tilde("~/foo", None).is_err());
+
+        #[cfg(windows)]
+        {
+            assert!(expand_tilde("~/C:/foo", Some(Path::new(r"C:\Users\tester"))).is_err());
+            assert_eq!(
+                normalize_path(Path::new(r"C:..\foo")),
+                PathBuf::from(r"C:..\foo")
+            );
+            assert_eq!(
+                normalize_path(Path::new(r"C:\..\foo")),
+                PathBuf::from(r"C:\foo")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(normalize_path(Path::new("/../foo")), PathBuf::from("/foo"));
+            assert_eq!(normalize_path(Path::new("../foo")), PathBuf::from("../foo"));
+        }
     }
 
     #[test]
@@ -2680,5 +2857,89 @@ mod tests {
         let res = execute_install(&opts, &env, &mut Cursor::new(b""), &mut Vec::new());
         assert_eq!(res.exit_code, EXIT_USAGE);
         assert!(res.payload.is_none());
+    }
+
+    #[test]
+    fn relative_custom_dir_requires_cwd() {
+        assert!(resolve_custom_dir("skills", None, Some(Path::new("/home/u"))).is_err());
+    }
+
+    #[test]
+    fn non_tty_agent_root_dir_refuses_without_yes_and_allows_with_yes() {
+        let tmp = TempDir::new("agent-root");
+        let cwd = tmp.path().join("proj");
+        let home = tmp.path().join("home");
+        let agent_root = tmp.path().join(".claude");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&agent_root).unwrap();
+
+        let env = env_with(&cwd, &home, false);
+        let mut opts = default_opts();
+        opts.dir = Some(agent_root.to_string_lossy().into_owned());
+
+        let mut stderr = Vec::new();
+        let refused = execute_install(&opts, &env, &mut Cursor::new(b""), &mut stderr);
+        assert_eq!(refused.exit_code, EXIT_USAGE);
+        assert_eq!(refused.payload.unwrap()["results"][0]["action"], "refused");
+        assert!(!agent_root.join("riont/SKILL.md").exists());
+        assert!(String::from_utf8(stderr).unwrap().contains("Warning:"));
+
+        opts.dry_run = true;
+        let dry = execute_install(&opts, &env, &mut Cursor::new(b""), &mut Vec::new());
+        assert_eq!(dry.exit_code, EXIT_OK);
+        assert_eq!(
+            dry.payload.unwrap()["results"][0]["action"],
+            "would_install"
+        );
+        assert!(!agent_root.join("riont/SKILL.md").exists());
+
+        opts.dry_run = false;
+        opts.yes = true;
+        let ok = execute_install(&opts, &env, &mut Cursor::new(b""), &mut Vec::new());
+        assert_eq!(ok.exit_code, EXIT_OK);
+        assert_eq!(ok.payload.unwrap()["results"][0]["action"], "installed");
+        assert!(agent_root.join("riont/SKILL.md").exists());
+    }
+
+    #[test]
+    fn per_target_cancel_stops_remaining_prompts() {
+        let tmp = TempDir::new("multi-cancel");
+        let cwd = tmp.path().join("proj");
+        let home = tmp.path().join("home");
+        let claude_path = global_skill_path(&home, &GLOBAL_AGENTS[1]);
+        let codex_path = global_skill_path(&home, &GLOBAL_AGENTS[2]);
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        fs::write(&claude_path, b"modified claude").unwrap();
+        fs::write(&codex_path, b"modified codex").unwrap();
+
+        let env = env_with(&cwd, &home, true);
+        let mut opts = default_opts();
+        opts.agents = vec![SkillAgentArg::Claude, SkillAgentArg::Codex];
+
+        // 'q' during install cancels immediately without prompting/modifying Codex.
+        let mut stderr = Vec::new();
+        let res = execute_install(&opts, &env, &mut Cursor::new(b"q\n"), &mut stderr);
+        assert_eq!(res.exit_code, EXIT_OK);
+        let payload = res.payload.unwrap();
+        assert_eq!(payload["cancelled"], true);
+        assert!(payload["results"].as_array().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&claude_path).unwrap(), "modified claude");
+        assert_eq!(fs::read_to_string(&codex_path).unwrap(), "modified codex");
+        let stderr_text = String::from_utf8(stderr).unwrap();
+        assert!(stderr_text.contains("Cancelled."));
+        assert!(!stderr_text.contains(".codex"));
+
+        // EOF during uninstall cancels immediately without prompting/deleting Codex.
+        let mut stderr = Vec::new();
+        let res = execute_uninstall(&opts, &env, &mut Cursor::new(b""), &mut stderr);
+        assert_eq!(res.exit_code, EXIT_OK);
+        let payload = res.payload.unwrap();
+        assert_eq!(payload["cancelled"], true);
+        assert!(payload["results"].as_array().unwrap().is_empty());
+        assert!(claude_path.exists());
+        assert!(codex_path.exists());
     }
 }
