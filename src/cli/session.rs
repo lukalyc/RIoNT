@@ -84,7 +84,7 @@ pub fn parse_duration_arg(s: &str) -> Result<Duration, String> {
 
     // Check "ms" before "s" and "m" so millisecond values are not split as "s".
     if let Some(num) = trimmed.strip_suffix("ms") {
-        if num.is_empty() || num.starts_with('-') {
+        if num.is_empty() || num.starts_with('-') || num.starts_with('+') {
             return Err(format!("invalid millisecond duration: {trimmed}"));
         }
         let ms = num
@@ -105,7 +105,7 @@ pub fn parse_duration_arg(s: &str) -> Result<Duration, String> {
         ));
     };
 
-    if num.is_empty() || num.starts_with('-') {
+    if num.is_empty() || num.starts_with('-') || num.starts_with('+') {
         return Err(format!("invalid duration: {trimmed}"));
     }
     let val = num
@@ -120,7 +120,14 @@ pub fn parse_duration_arg(s: &str) -> Result<Duration, String> {
     if !secs.is_finite() {
         return Err(format!("duration overflow: {trimmed}"));
     }
-    Duration::try_from_secs_f64(secs).map_err(|_| format!("duration overflow: {trimmed}"))
+    let dur =
+        Duration::try_from_secs_f64(secs).map_err(|_| format!("duration overflow: {trimmed}"))?;
+    if val > 0.0 && dur.is_zero() {
+        return Err(format!(
+            "duration rounds to zero (sub-nanosecond): {trimmed}"
+        ));
+    }
+    Ok(dur)
 }
 
 /// Normalized NT4 `host:port` target together with where it came from.
@@ -170,7 +177,7 @@ pub fn disconnect_hint(category: &str, target: &str, target_source: &str) -> Str
     if target_source == "config" && matches!(category, "timeout" | "unreachable" | "refused") {
         return "target came from saved config.json last_target — pass --target 127.0.0.1 for sim, --target 172.22.11.2 for USB tether, or --target <team> for radio".to_string();
     }
-    if target.starts_with("10.") && category == "timeout" {
+    if target.starts_with("10.") && matches!(category, "timeout" | "unreachable") {
         return "check robot radio / DS network connection, or pass --target 172.22.11.2 (USB) or --target 127.0.0.1 (sim)".to_string();
     }
     if target == DEFAULT_TARGET || target.starts_with("172.22.11.2:") {
@@ -212,12 +219,21 @@ pub fn apply_store_update(store: &mut Store, update: NtUpdate, now: Instant) -> 
                 t.id = id;
             }
             if let Some(dt) = data_type {
+                if t.data_type != dt {
+                    changed = true;
+                }
                 t.data_type = dt;
             }
             if let Some(p) = persistent {
+                if t.persistent != p {
+                    changed = true;
+                }
                 t.persistent = p;
             }
             if let Some(r) = retained {
+                if t.retained != r {
+                    changed = true;
+                }
                 t.retained = r;
             }
             if let Some(ts) = type_str {
@@ -258,8 +274,9 @@ pub fn apply_store_update(store: &mut Store, update: NtUpdate, now: Instant) -> 
         }
         NtUpdate::TopicRemoved(name) => {
             let key = name.strip_prefix('/').unwrap_or(&name);
+            let existed = store.topics.contains_key(key);
             store.remove_topic(key);
-            true
+            existed
         }
         NtUpdate::Connecting
         | NtUpdate::Connected { .. }
@@ -314,6 +331,7 @@ fn exact_ready_status(store: &Store, exact: &[String]) -> (bool, bool) {
                 .type_str
                 .as_deref()
                 .and_then(|t| t.strip_prefix("struct:"))
+                .map(|s| s.strip_suffix("[]").unwrap_or(s))
             {
                 if !struct_name.is_empty() && !store.schemas.contains_key(struct_name) {
                     any_missing_schema = true;
@@ -593,6 +611,7 @@ mod tests {
             Duration::from_millis(1500)
         );
         assert_eq!(parse_duration_arg("0s").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration_arg("0.0s").unwrap(), Duration::ZERO);
         assert_eq!(parse_duration_arg("1m").unwrap(), Duration::from_secs(60));
         assert_eq!(parse_duration_arg("0.5m").unwrap(), Duration::from_secs(30));
         assert_eq!(parse_duration_arg("0m").unwrap(), Duration::ZERO);
@@ -610,6 +629,9 @@ mod tests {
             "-1s",
             "-5ms",
             "-0.5m",
+            "+5ms",
+            "+1s",
+            "1e-10s",
             "NaNs",
             "infs",
             "10x",
@@ -679,10 +701,12 @@ mod tests {
             assert!(h.contains("--target 172.22.11.2"), "{cat}: {h}");
             assert!(h.contains("--target <team>"), "{cat}: {h}");
         }
-        let radio = disconnect_hint("timeout", "10.12.34.2:5810", "flag");
-        assert!(radio.contains("radio"), "{radio}");
-        assert!(radio.contains("172.22.11.2"), "{radio}");
-        assert!(radio.contains("127.0.0.1"), "{radio}");
+        for cat in ["timeout", "unreachable"] {
+            let radio = disconnect_hint(cat, "10.12.34.2:5810", "flag");
+            assert!(radio.contains("radio"), "{cat}: {radio}");
+            assert!(radio.contains("172.22.11.2"), "{cat}: {radio}");
+            assert!(radio.contains("127.0.0.1"), "{cat}: {radio}");
+        }
 
         let usb = disconnect_hint("timeout", "172.22.11.2:5810", "default");
         assert!(usb.contains("USB tether"), "{usb}");
@@ -831,13 +855,46 @@ mod tests {
             now,
         ));
 
-        // TopicRemoved returns true and removes normalized key.
+        // persistent / retained / data_type changes return true; identical repeats return false.
+        assert!(apply_store_update(
+            &mut store,
+            NtUpdate::TopicMeta {
+                name: "SmartDashboard/Speed".into(),
+                id: 1,
+                data_type: Some(NtType::Double),
+                persistent: Some(true),
+                retained: Some(true),
+                type_str: None,
+                struct_schema: None,
+            },
+            now,
+        ));
+        assert!(!apply_store_update(
+            &mut store,
+            NtUpdate::TopicMeta {
+                name: "SmartDashboard/Speed".into(),
+                id: 1,
+                data_type: Some(NtType::Double),
+                persistent: Some(true),
+                retained: Some(true),
+                type_str: None,
+                struct_schema: None,
+            },
+            now,
+        ));
+
+        // TopicRemoved returns true when removing an existing normalized key, false if unknown.
         assert!(apply_store_update(
             &mut store,
             NtUpdate::TopicRemoved("/SmartDashboard/Speed".into()),
             now,
         ));
         assert!(!store.topics.contains_key("SmartDashboard/Speed"));
+        assert!(!apply_store_update(
+            &mut store,
+            NtUpdate::TopicRemoved("/No/Such/Topic".into()),
+            now,
+        ));
 
         // Non-store updates return false.
         assert!(!apply_store_update(&mut store, NtUpdate::Connecting, now));

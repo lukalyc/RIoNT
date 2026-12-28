@@ -25,10 +25,11 @@ pub struct Cli {
 /// Read-only headless subcommands emitting JSON or NDJSON.
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
-    /// Show NT4 connection status and summary metadata.
+    /// Show NT4 connection status and summary metadata (writes failure JSON to stdout with exit code 3).
     Status {
         #[command(flatten)]
         nt: NtArgs,
+        /// Pretty-print JSON output (compact single-line by default).
         #[arg(long)]
         pretty: bool,
     },
@@ -36,13 +37,18 @@ pub enum Command {
     Tree {
         #[command(flatten)]
         nt: NtArgs,
+        /// Optional topic prefix to root the tree at.
         prefix: Option<String>,
+        /// Maximum directory depth to expand (0 = unlimited).
         #[arg(long, default_value_t = 2)]
         depth: usize,
+        /// Unhide internal '.' / '$' metadata topics.
         #[arg(long = "include-internal")]
         include_internal: bool,
+        /// Maximum number of topics to include (0 = unlimited).
         #[arg(long, default_value_t = 200)]
         limit: usize,
+        /// Pretty-print JSON output (compact single-line by default).
         #[arg(long)]
         pretty: bool,
     },
@@ -50,15 +56,21 @@ pub enum Command {
     Ls {
         #[command(flatten)]
         nt: NtArgs,
+        /// Optional glob pattern to filter topic names.
         pattern: Option<String>,
+        /// Case-insensitive substring filter applied to topic names.
         #[arg(long)]
         search: Option<String>,
+        /// Filter topics by NT4 type name.
         #[arg(long = "type")]
         type_filter: Option<String>,
+        /// Unhide internal '.' / '$' metadata topics.
         #[arg(long = "include-internal")]
         include_internal: bool,
+        /// Maximum number of topics to return (0 = unlimited).
         #[arg(long, default_value_t = 200)]
         limit: usize,
+        /// Pretty-print JSON output (compact single-line by default).
         #[arg(long)]
         pretty: bool,
     },
@@ -66,43 +78,60 @@ pub enum Command {
     Get {
         #[command(flatten)]
         nt: NtArgs,
+        /// One or more topic names or glob patterns to read.
         #[arg(required = true)]
         patterns: Vec<String>,
+        /// Unhide internal '.' / '$' metadata topics.
         #[arg(long = "include-internal")]
         include_internal: bool,
+        /// Maximum array elements to emit before truncating (0 = unlimited).
         #[arg(long = "max-array", default_value_t = 32)]
         max_array: usize,
+        /// Disable both array-element and 256-byte raw hex caps.
         #[arg(long)]
         full: bool,
+        /// Attach `raw_hex` on dynamically decoded struct values.
         #[arg(long)]
         raw: bool,
+        /// Keep collecting for this window to compute `hz` (omitted otherwise).
         #[arg(long)]
         sample: Option<String>,
+        /// Pretty-print JSON output (compact single-line by default).
         #[arg(long)]
         pretty: bool,
     },
-    /// Stream topic updates as NDJSON.
+    /// Stream topic updates as compact NDJSON (bounded to 5s by default).
     Watch {
         #[command(flatten)]
         nt: NtArgs,
+        /// One or more topic names or glob patterns to watch.
         #[arg(required = true)]
         patterns: Vec<String>,
+        /// Stop watching after this duration (0s = unlimited).
         #[arg(long, default_value = "5s")]
         duration: String,
+        /// Stop after emitting this many update events.
         #[arg(long)]
         count: Option<usize>,
+        /// Skip initial snapshot events on connect.
         #[arg(long = "no-initial")]
         no_initial: bool,
+        /// Skip events whose value did not change.
         #[arg(long = "changes-only")]
         changes_only: bool,
+        /// NT4 periodic subscription rate.
         #[arg(long, default_value = "20ms")]
         interval: String,
+        /// Unhide internal '.' / '$' metadata topics.
         #[arg(long = "include-internal")]
         include_internal: bool,
+        /// Maximum array elements to emit before truncating (0 = unlimited).
         #[arg(long = "max-array", default_value_t = 32)]
         max_array: usize,
+        /// Disable both array-element and 256-byte raw hex caps.
         #[arg(long)]
         full: bool,
+        /// Attach `raw_hex` on dynamically decoded struct values.
         #[arg(long)]
         raw: bool,
     },
@@ -110,6 +139,7 @@ pub enum Command {
     Choosers {
         #[command(flatten)]
         nt: NtArgs,
+        /// Pretty-print JSON output (compact single-line by default).
         #[arg(long)]
         pretty: bool,
     },
@@ -117,34 +147,42 @@ pub enum Command {
     Schema {
         #[command(flatten)]
         nt: NtArgs,
+        /// Optional schema name to inspect.
         name: Option<String>,
+        /// Run offline without connecting to NT4, listing built-in schemas only.
         #[arg(long = "builtin-only")]
         builtin_only: bool,
+        /// Pretty-print JSON output (compact single-line by default).
         #[arg(long)]
         pretty: bool,
     },
 }
 
 /// Mutating verbs explicitly rejected because headless CLI v1 is read-only.
-pub const READ_ONLY_REJECTED_VERBS: &[&str] = &["set", "put", "publish", "write"];
+pub const READ_ONLY_REJECTED_VERBS: &[&str] =
+    &["set", "put", "publish", "write", "delete", "unset"];
+
+/// Return the canonical rejected mutating verb if `first_arg` matches one case-insensitively.
+pub fn is_read_only_rejected_verb(first_arg: Option<&str>) -> Option<&'static str> {
+    let verb = first_arg?;
+    READ_ONLY_REJECTED_VERBS
+        .iter()
+        .copied()
+        .find(|v| verb.eq_ignore_ascii_case(v))
+}
 
 /// Intercept mutating verbs before clap treats them as a positional TUI target.
 pub fn reject_write_verb_if_present(first_arg: Option<&str>) -> Option<i32> {
     let verb = first_arg?;
-    if READ_ONLY_REJECTED_VERBS
-        .iter()
-        .any(|v| verb.eq_ignore_ascii_case(v))
-    {
-        json::write_error_json(
-            "read_only",
-            None,
-            None,
-            &format!("'{verb}' is unavailable: RIONT headless CLI v1 is strictly read-only"),
-            Some("Use the interactive `riont` TUI to edit values, or inspect with `riont get`."),
-        );
-        return Some(session::EXIT_USAGE);
-    }
-    None
+    is_read_only_rejected_verb(Some(verb))?;
+    json::write_error_json(
+        "read_only",
+        None,
+        None,
+        &format!("'{verb}' is unavailable: RIONT headless CLI v1 is strictly read-only"),
+        Some("Use the interactive `riont` TUI to edit values, or inspect with `riont get`."),
+    );
+    Some(session::EXIT_USAGE)
 }
 
 /// Execute a parsed headless subcommand and return the process exit code.
@@ -526,18 +564,26 @@ mod tests {
 
     #[test]
     fn write_verb_guard() {
-        for verb in [
-            "set", "SET", "put", "Put", "publish", "PUBLISH", "write", "Write",
+        for (verb, expected) in [
+            ("set", "set"),
+            ("SET", "set"),
+            ("put", "put"),
+            ("Put", "put"),
+            ("publish", "publish"),
+            ("PUBLISH", "publish"),
+            ("write", "write"),
+            ("Write", "write"),
+            ("delete", "delete"),
+            ("DELETE", "delete"),
+            ("unset", "unset"),
+            ("Unset", "unset"),
         ] {
-            assert_eq!(
-                reject_write_verb_if_present(Some(verb)),
-                Some(session::EXIT_USAGE)
-            );
+            assert_eq!(is_read_only_rejected_verb(Some(verb)), Some(expected));
         }
-        assert_eq!(reject_write_verb_if_present(None), None);
-        assert_eq!(reject_write_verb_if_present(Some("9986")), None);
-        assert_eq!(reject_write_verb_if_present(Some("localhost")), None);
-        assert_eq!(reject_write_verb_if_present(Some("status")), None);
+        assert_eq!(is_read_only_rejected_verb(None), None);
+        assert_eq!(is_read_only_rejected_verb(Some("9986")), None);
+        assert_eq!(is_read_only_rejected_verb(Some("localhost")), None);
+        assert_eq!(is_read_only_rejected_verb(Some("status")), None);
     }
 
     #[test]

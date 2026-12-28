@@ -20,7 +20,7 @@ use crate::cli::session::{
     EXIT_NOT_FOUND, EXIT_OK,
 };
 
-const WATCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+const WATCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Shared connection and timing flags for NT4-backed CLI subcommands.
 ///
@@ -29,12 +29,13 @@ const WATCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 #[derive(clap::Args, Debug, Clone)]
 pub struct NtArgs {
     /// Robot/sim target: team number (e.g. 9986), IP, or host:port.
+    /// Fallback order: --target -> RIONT_TARGET -> config.json last_target -> 172.22.11.2.
     #[arg(short = 't', long = "target")]
     pub target: Option<String>,
-    /// Total wall-clock timeout with explicit unit (e.g. 3s, 500ms).
+    /// Total wall-clock timeout requiring an explicit unit (ms, s, or m; e.g. 3s, 500ms).
     #[arg(long = "timeout", default_value = "3s")]
     pub timeout: String,
-    /// Quiet window after topology/first-value arrival (e.g. 200ms).
+    /// Quiet window after topology/first-value arrival requiring an explicit unit (ms, s, or m; e.g. 200ms).
     #[arg(long = "settle", default_value = "200ms")]
     pub settle: String,
 }
@@ -109,9 +110,7 @@ fn build_targeted_prefixes(entries: &[PatternEntry]) -> Vec<String> {
             return vec!["".into()];
         };
         push_unique(&mut prefixes, format!("/{prefix}"));
-        if let Some(type_topic) = parent_dir_type_topic(&entry.norm) {
-            push_unique(&mut prefixes, type_topic);
-        } else if let Some(type_topic) = parent_dir_type_topic(&prefix) {
+        if let Some(type_topic) = parent_dir_type_topic(&prefix) {
             push_unique(&mut prefixes, type_topic);
         }
     }
@@ -260,31 +259,66 @@ fn insert_tree_topic(root: &mut TreeDir, prefix: &str, full_path: &str, type_lab
     }
 }
 
-fn emit_tree_children(
+/// Select up to `limit` tree nodes breadth-first (level-by-level) so large
+/// subtrees cannot starve sibling top-level tables.
+fn select_tree_nodes_bfs(
+    root: &TreeDir,
+    max_depth: usize,
+    limit: usize,
+) -> (BTreeSet<String>, BTreeSet<String>, bool) {
+    let mut included_dirs = BTreeSet::new();
+    let mut included_leaves = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root, 1usize));
+    let mut emitted = 0usize;
+    let mut truncated = false;
+
+    'bfs: while let Some((dir, current_depth)) = queue.pop_front() {
+        for subdir in dir.subdirs.values() {
+            if limit > 0 && emitted >= limit {
+                truncated = true;
+                break 'bfs;
+            }
+            emitted += 1;
+            included_dirs.insert(subdir.path.clone());
+            if max_depth == 0 || current_depth < max_depth {
+                queue.push_back((subdir, current_depth + 1));
+            }
+        }
+        for (path, _) in dir.leaves.values() {
+            if limit > 0 && emitted >= limit {
+                truncated = true;
+                break 'bfs;
+            }
+            emitted += 1;
+            included_leaves.insert(path.clone());
+        }
+    }
+
+    (included_dirs, included_leaves, truncated)
+}
+
+fn build_tree_children(
     dir: &TreeDir,
     current_depth: usize,
     max_depth: usize,
-    limit: usize,
-    emitted: &mut usize,
-    truncated: &mut bool,
+    included_dirs: &BTreeSet<String>,
+    included_leaves: &BTreeSet<String>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     for subdir in dir.subdirs.values() {
-        if limit > 0 && *emitted >= limit {
-            *truncated = true;
-            return out;
+        if !included_dirs.contains(&subdir.path) {
+            continue;
         }
-        *emitted += 1;
         let children = if max_depth > 0 && current_depth >= max_depth {
             Vec::new()
         } else {
-            emit_tree_children(
+            build_tree_children(
                 subdir,
                 current_depth + 1,
                 max_depth,
-                limit,
-                emitted,
-                truncated,
+                included_dirs,
+                included_leaves,
             )
         };
         out.push(json!({
@@ -297,11 +331,9 @@ fn emit_tree_children(
     }
 
     for (name, (path, type_label)) in &dir.leaves {
-        if limit > 0 && *emitted >= limit {
-            *truncated = true;
-            return out;
+        if !included_leaves.contains(path) {
+            continue;
         }
-        *emitted += 1;
         out.push(json!({
             "path": path,
             "name": name,
@@ -364,9 +396,8 @@ pub async fn cmd_tree(
         insert_tree_topic(&mut root, prefix_str, name, type_label);
     }
 
-    let mut emitted = 0usize;
-    let mut truncated = false;
-    let nodes = emit_tree_children(&root, 1, depth, limit, &mut emitted, &mut truncated);
+    let (included_dirs, included_leaves, truncated) = select_tree_nodes_bfs(&root, depth, limit);
+    let nodes = build_tree_children(&root, 1, depth, &included_dirs, &included_leaves);
 
     let payload = json!({
         "target": target.address,
@@ -394,6 +425,7 @@ pub async fn cmd_ls(
 ) -> Result<i32, CliError> {
     let (timeout, settle) = validate_nt_timing(&nt)?;
     let compiled = match pattern.as_deref() {
+        Some(raw) if normalize_topic_path(raw).is_empty() => None,
         Some(raw) => {
             let glob = CompiledGlob::validate_glob(raw).map_err(CliError::usage)?;
             let norm = glob.normalized().to_string();
@@ -425,6 +457,7 @@ pub async fn cmd_ls(
     let search_low = search_raw.map(str::to_ascii_lowercase);
     let matcher = SkimMatcherV2::default();
 
+    let mut hidden_internal = 0usize;
     let mut matched: Vec<(i64, &str, &TopicData)> = Vec::new();
     for (name, td) in &snap.store.topics {
         if let Some((norm, glob)) = &compiled {
@@ -438,6 +471,7 @@ pub async fn cmd_ls(
             }
         }
         if !include_internal && is_internal_topic(name) {
+            hidden_internal += 1;
             continue;
         }
         let nt_type = td.data_type.as_str();
@@ -495,6 +529,7 @@ pub async fn cmd_ls(
         "target_source": target.source,
         "total_matched": total_matched,
         "returned": returned,
+        "hidden_internal": hidden_internal,
         "truncated": truncated,
         "topics": topics,
     });
@@ -562,7 +597,7 @@ pub async fn cmd_get(
             if let Some((key, _)) = snap.store.topics.get_key_value(&entry.norm) {
                 matched_names.insert(key.as_str());
             } else {
-                missing.push(entry.raw.clone());
+                push_unique(&mut missing, entry.raw.clone());
             }
         } else {
             let mut found = false;
@@ -576,7 +611,7 @@ pub async fn cmd_get(
                 }
             }
             if !found {
-                missing.push(entry.raw.clone());
+                push_unique(&mut missing, entry.raw.clone());
             }
         }
     }
@@ -678,7 +713,13 @@ fn exact_watch_ready(store: &Store, exact_names: &BTreeSet<String>) -> bool {
 
 fn change_fingerprint(encoded: &Value) -> Value {
     let mut fp = Map::new();
-    for key in ["value", "decoded", "raw_hex"] {
+    for key in [
+        "value",
+        "decoded",
+        "raw_hex",
+        "value_len",
+        "value_truncated",
+    ] {
         if let Some(v) = encoded.get(key) {
             fp.insert(key.to_string(), v.clone());
         }
@@ -780,7 +821,25 @@ pub async fn cmd_watch(
         return Err(CliError::usage("--interval must be greater than zero"));
     }
 
+    let start = Instant::now();
+    let now_before_spawn = tokio::time::Instant::now();
+    let connect_deadline = now_before_spawn
+        .checked_add(timeout)
+        .ok_or_else(|| CliError::usage("--timeout duration is too large"))?;
+    if now_before_spawn.checked_add(settle).is_none() {
+        return Err(CliError::usage("--settle duration is too large"));
+    }
+    if let Some(d) = max_duration {
+        if now_before_spawn.checked_add(d).is_none() {
+            return Err(CliError::usage("--duration is too large"));
+        }
+    }
+
     let mut term_sig = TermSignal::new()?;
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let mut ctrl_c_enabled = true;
+
     let target = load_target_readonly(nt.target.as_deref());
     let effective_max_array = if full { 0 } else { max_array };
     let subscribe_prefixes = build_targeted_prefixes(&entries);
@@ -814,10 +873,6 @@ pub async fn cmd_watch(
         shutdown_rx,
     ));
 
-    let start = Instant::now();
-    let connect_deadline = tokio::time::Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| CliError::usage("timeout duration is too large"))?;
     let mut duration_deadline: Option<tokio::time::Instant> = None;
     let mut settle_deadline: Option<tokio::time::Instant> = None;
 
@@ -833,6 +888,233 @@ pub async fn cmd_watch(
     let mut last_emitted_json: HashMap<String, Value> = HashMap::new();
     let mut exit_reason = "disconnected";
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_initial_snapshot(
+        store: &Store,
+        entries: &[PatternEntry],
+        include_internal: bool,
+        no_initial: bool,
+        changes_only: bool,
+        effective_max_array: usize,
+        raw: bool,
+        start: Instant,
+        count: Option<usize>,
+        seq: &mut u64,
+        emitted: &mut usize,
+        last_emitted_json: &mut HashMap<String, Value>,
+    ) -> Result<(bool, bool), CliError> {
+        let now = Instant::now();
+        let matching: Vec<String> = store
+            .topics
+            .iter()
+            .filter(|(name, td)| {
+                td.current.is_some() && matches_watch_pattern(name, entries, include_internal)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+
+        if no_initial {
+            if changes_only {
+                for name in matching {
+                    if let Some(td) = store.topics.get(&name) {
+                        let ev = build_watch_topic_event(
+                            "snapshot",
+                            0,
+                            0,
+                            &name,
+                            td,
+                            store,
+                            effective_max_array,
+                            raw,
+                            now,
+                        );
+                        last_emitted_json.insert(name, change_fingerprint(&ev));
+                    }
+                }
+            }
+            return Ok((false, false));
+        }
+
+        for name in matching {
+            let Some(td) = store.topics.get(&name) else {
+                continue;
+            };
+            *seq += 1;
+            let recv_ms = start.elapsed().as_millis() as u64;
+            let ev = build_watch_topic_event(
+                "snapshot",
+                *seq,
+                recv_ms,
+                &name,
+                td,
+                store,
+                effective_max_array,
+                raw,
+                now,
+            );
+            if changes_only {
+                last_emitted_json.insert(name, change_fingerprint(&ev));
+            }
+            if !emit_json(&ev, false)? {
+                return Ok((true, false));
+            }
+            *emitted += 1;
+            if count == Some(*emitted) {
+                return Ok((false, true));
+            }
+        }
+        Ok((false, false))
+    }
+
+    enum WatchUpdateOutcome {
+        Continue,
+        Disconnected,
+        CountReached,
+        BrokenPipe,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_watch_update(
+        upd: NtUpdate,
+        store: &mut Store,
+        entries: &[PatternEntry],
+        include_internal: bool,
+        changes_only: bool,
+        effective_max_array: usize,
+        raw: bool,
+        start: Instant,
+        settle: Duration,
+        max_duration: Option<Duration>,
+        count: Option<usize>,
+        connected: &mut bool,
+        initial_settled: bool,
+        settle_deadline: &mut Option<tokio::time::Instant>,
+        duration_deadline: &mut Option<tokio::time::Instant>,
+        last_diag: &mut Option<String>,
+        seq: &mut u64,
+        emitted: &mut usize,
+        last_emitted_json: &mut HashMap<String, Value>,
+    ) -> Result<WatchUpdateOutcome, CliError> {
+        match upd {
+            NtUpdate::Connected { .. } => {
+                let now_tokio = tokio::time::Instant::now();
+                *connected = true;
+                *settle_deadline = now_tokio.checked_add(settle);
+                *duration_deadline = max_duration.and_then(|d| now_tokio.checked_add(d));
+            }
+            NtUpdate::Disconnected => {
+                if *connected {
+                    return Ok(WatchUpdateOutcome::Disconnected);
+                }
+            }
+            NtUpdate::LinkDiagnostic { detail, .. } => {
+                *last_diag = Some(detail);
+            }
+            NtUpdate::Values(batch) => {
+                let now = Instant::now();
+                let updated_names: Vec<String> = if initial_settled {
+                    let mut seen = BTreeSet::new();
+                    let mut ordered = Vec::new();
+                    for (name, _, _) in &batch {
+                        let key = name.strip_prefix('/').unwrap_or(name);
+                        if seen.insert(key.to_string()) {
+                            ordered.push(key.to_string());
+                        }
+                    }
+                    ordered
+                } else {
+                    Vec::new()
+                };
+
+                let changed = apply_store_update(store, NtUpdate::Values(batch), now);
+                if !initial_settled {
+                    if changed && *connected {
+                        *settle_deadline = tokio::time::Instant::now().checked_add(settle);
+                    }
+                    return Ok(WatchUpdateOutcome::Continue);
+                }
+
+                for name in updated_names {
+                    if !matches_watch_pattern(&name, entries, include_internal) {
+                        continue;
+                    }
+                    let Some(td) = store.topics.get(&name) else {
+                        continue;
+                    };
+                    let preview_ev = build_watch_topic_event(
+                        "update",
+                        *seq + 1,
+                        start.elapsed().as_millis() as u64,
+                        &name,
+                        td,
+                        store,
+                        effective_max_array,
+                        raw,
+                        now,
+                    );
+                    let fp = if changes_only {
+                        let fp = change_fingerprint(&preview_ev);
+                        if last_emitted_json.get(&name) == Some(&fp) {
+                            continue;
+                        }
+                        Some(fp)
+                    } else {
+                        None
+                    };
+                    *seq += 1;
+                    if let Some(fp) = fp {
+                        last_emitted_json.insert(name, fp);
+                    }
+                    if !emit_json(&preview_ev, false)? {
+                        return Ok(WatchUpdateOutcome::BrokenPipe);
+                    }
+                    *emitted += 1;
+                    if count == Some(*emitted) {
+                        return Ok(WatchUpdateOutcome::CountReached);
+                    }
+                }
+            }
+            NtUpdate::TopicRemoved(raw_name) => {
+                let key = raw_name.strip_prefix('/').unwrap_or(&raw_name).to_string();
+                let changed =
+                    apply_store_update(store, NtUpdate::TopicRemoved(raw_name), Instant::now());
+                if !initial_settled {
+                    if changed && *connected {
+                        *settle_deadline = tokio::time::Instant::now().checked_add(settle);
+                    }
+                    return Ok(WatchUpdateOutcome::Continue);
+                }
+                if !matches_watch_pattern(&key, entries, include_internal) {
+                    return Ok(WatchUpdateOutcome::Continue);
+                }
+                if changes_only {
+                    last_emitted_json.remove(&key);
+                }
+                *seq += 1;
+                let ev = json!({
+                    "event": "removed",
+                    "seq": *seq,
+                    "recv_ms": start.elapsed().as_millis() as u64,
+                    "topic": key,
+                });
+                if !emit_json(&ev, false)? {
+                    return Ok(WatchUpdateOutcome::BrokenPipe);
+                }
+                *emitted += 1;
+                if count == Some(*emitted) {
+                    return Ok(WatchUpdateOutcome::CountReached);
+                }
+            }
+            other => {
+                let changed = apply_store_update(store, other, Instant::now());
+                if !initial_settled && changed && *connected {
+                    *settle_deadline = tokio::time::Instant::now().checked_add(settle);
+                }
+            }
+        }
+        Ok(WatchUpdateOutcome::Continue)
+    }
+
     loop {
         if connected && count == Some(0) {
             exit_reason = "count";
@@ -846,84 +1128,36 @@ pub async fn cmd_watch(
             if settle_due || exact_ready {
                 initial_settled = true;
                 settle_deadline = None;
-                let now = Instant::now();
-                let matching: Vec<String> = store
-                    .topics
-                    .iter()
-                    .filter(|(name, td)| {
-                        td.current.is_some()
-                            && matches_watch_pattern(name, &entries, include_internal)
-                    })
-                    .map(|(name, _)| name.clone())
-                    .collect();
-
-                if no_initial {
-                    if changes_only {
-                        for name in matching {
-                            if let Some(td) = store.topics.get(&name) {
-                                let ev = build_watch_topic_event(
-                                    "snapshot",
-                                    0,
-                                    0,
-                                    &name,
-                                    td,
-                                    &store,
-                                    effective_max_array,
-                                    raw,
-                                    now,
-                                );
-                                last_emitted_json.insert(name, change_fingerprint(&ev));
-                            }
-                        }
-                    }
-                } else {
-                    for name in matching {
-                        let Some(td) = store.topics.get(&name) else {
-                            continue;
-                        };
-                        seq += 1;
-                        let recv_ms = start.elapsed().as_millis() as u64;
-                        let ev = build_watch_topic_event(
-                            "snapshot",
-                            seq,
-                            recv_ms,
-                            &name,
-                            td,
-                            &store,
-                            effective_max_array,
-                            raw,
-                            now,
-                        );
-                        last_emitted_json.insert(name, change_fingerprint(&ev));
-                        match emit_json(&ev, false) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                let _ = shutdown_watch_session(
-                                    shutdown_tx,
-                                    &mut session_handle,
-                                    session_done,
-                                )
+                match emit_initial_snapshot(
+                    &store,
+                    &entries,
+                    include_internal,
+                    no_initial,
+                    changes_only,
+                    effective_max_array,
+                    raw,
+                    start,
+                    count,
+                    &mut seq,
+                    &mut emitted,
+                    &mut last_emitted_json,
+                ) {
+                    Ok((true, _)) => {
+                        let _ =
+                            shutdown_watch_session(shutdown_tx, &mut session_handle, session_done)
                                 .await;
-                                return Ok(EXIT_OK);
-                            }
-                            Err(e) => {
-                                let _ = shutdown_watch_session(
-                                    shutdown_tx,
-                                    &mut session_handle,
-                                    session_done,
-                                )
-                                .await;
-                                return Err(e);
-                            }
-                        }
-                        emitted += 1;
-                        if count == Some(emitted) {
-                            exit_reason = "count";
-                            break;
-                        }
+                        return Ok(EXIT_OK);
                     }
-                    if exit_reason == "count" {
+                    Ok((false, true)) => {
+                        exit_reason = "count";
                         break;
+                    }
+                    Ok((false, false)) => {}
+                    Err(e) => {
+                        let _ =
+                            shutdown_watch_session(shutdown_tx, &mut session_handle, session_done)
+                                .await;
+                        return Err(e);
                     }
                 }
             }
@@ -941,9 +1175,12 @@ pub async fn cmd_watch(
         };
 
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                exit_reason = "signal";
-                break;
+            res = &mut ctrl_c, if ctrl_c_enabled => {
+                if res.is_ok() {
+                    exit_reason = "signal";
+                    break;
+                }
+                ctrl_c_enabled = false;
             }
             _ = term_sig.recv() => {
                 exit_reason = "signal";
@@ -951,10 +1188,102 @@ pub async fn cmd_watch(
             }
             join_res = &mut session_handle, if !session_done => {
                 session_done = true;
-                if !connected {
-                    early_session_err = Some(session_error_from_join(join_res, last_diag.take()));
+                // Drain updates that were queued before the session task exited.
+                let mut count_hit = false;
+                while let Ok(upd) = rx.try_recv() {
+                    match handle_watch_update(
+                        upd,
+                        &mut store,
+                        &entries,
+                        include_internal,
+                        changes_only,
+                        effective_max_array,
+                        raw,
+                        start,
+                        settle,
+                        max_duration,
+                        count,
+                        &mut connected,
+                        initial_settled,
+                        &mut settle_deadline,
+                        &mut duration_deadline,
+                        &mut last_diag,
+                        &mut seq,
+                        &mut emitted,
+                        &mut last_emitted_json,
+                    ) {
+                        Ok(WatchUpdateOutcome::Continue)
+                        | Ok(WatchUpdateOutcome::Disconnected) => {}
+                        Ok(WatchUpdateOutcome::CountReached) => {
+                            count_hit = true;
+                            break;
+                        }
+                        Ok(WatchUpdateOutcome::BrokenPipe) => {
+                            let _ = shutdown_watch_session(
+                                shutdown_tx,
+                                &mut session_handle,
+                                session_done,
+                            )
+                            .await;
+                            return Ok(EXIT_OK);
+                        }
+                        Err(e) => {
+                            let _ = shutdown_watch_session(
+                                shutdown_tx,
+                                &mut session_handle,
+                                session_done,
+                            )
+                            .await;
+                            return Err(e);
+                        }
+                    }
+                }
+                if count_hit {
+                    exit_reason = "count";
+                } else if connected {
+                    if !initial_settled && count != Some(0) {
+                        match emit_initial_snapshot(
+                            &store,
+                            &entries,
+                            include_internal,
+                            no_initial,
+                            changes_only,
+                            effective_max_array,
+                            raw,
+                            start,
+                            count,
+                            &mut seq,
+                            &mut emitted,
+                            &mut last_emitted_json,
+                        ) {
+                            Ok((true, _)) => {
+                                let _ = shutdown_watch_session(
+                                    shutdown_tx,
+                                    &mut session_handle,
+                                    session_done,
+                                )
+                                .await;
+                                return Ok(EXIT_OK);
+                            }
+                            Ok((false, true)) => exit_reason = "count",
+                            Ok((false, false)) => exit_reason = "disconnected",
+                            Err(e) => {
+                                let _ = shutdown_watch_session(
+                                    shutdown_tx,
+                                    &mut session_handle,
+                                    session_done,
+                                )
+                                .await;
+                                return Err(e);
+                            }
+                        }
+                    } else if count == Some(0) {
+                        exit_reason = "count";
+                    } else {
+                        exit_reason = "disconnected";
+                    }
                 } else {
-                    exit_reason = "disconnected";
+                    early_session_err = Some(session_error_from_join(join_res, last_diag.take()));
                 }
                 break;
             }
@@ -966,135 +1295,38 @@ pub async fn cmd_watch(
                         }
                         break;
                     }
-                    Some(NtUpdate::Connected { .. }) => {
-                        let now_tokio = tokio::time::Instant::now();
-                        connected = true;
-                        settle_deadline = Some(now_tokio.checked_add(settle).unwrap_or(now_tokio));
-                        duration_deadline = max_duration.map(|d| now_tokio.checked_add(d).unwrap_or(now_tokio));
-                    }
-                    Some(NtUpdate::Disconnected) => {
-                        if connected {
-                            exit_reason = "disconnected";
-                            break;
-                        }
-                    }
-                    Some(NtUpdate::LinkDiagnostic { detail, .. }) => {
-                        last_diag = Some(detail);
-                    }
-                    Some(NtUpdate::Values(batch)) => {
-                        let now = Instant::now();
-                        let updated_names: Vec<String> = if initial_settled {
-                            let mut seen = BTreeSet::new();
-                            let mut ordered = Vec::new();
-                            for (name, _, _) in &batch {
-                                let key = name.strip_prefix('/').unwrap_or(name);
-                                if seen.insert(key.to_string()) {
-                                    ordered.push(key.to_string());
-                                }
+                    Some(upd) => {
+                        match handle_watch_update(
+                            upd,
+                            &mut store,
+                            &entries,
+                            include_internal,
+                            changes_only,
+                            effective_max_array,
+                            raw,
+                            start,
+                            settle,
+                            max_duration,
+                            count,
+                            &mut connected,
+                            initial_settled,
+                            &mut settle_deadline,
+                            &mut duration_deadline,
+                            &mut last_diag,
+                            &mut seq,
+                            &mut emitted,
+                            &mut last_emitted_json,
+                        ) {
+                            Ok(WatchUpdateOutcome::Continue) => {}
+                            Ok(WatchUpdateOutcome::Disconnected) => {
+                                exit_reason = "disconnected";
+                                break;
                             }
-                            ordered
-                        } else {
-                            Vec::new()
-                        };
-
-                        let changed = apply_store_update(&mut store, NtUpdate::Values(batch), now);
-                        if !initial_settled {
-                            if changed && connected {
-                                settle_deadline = Some(
-                                    tokio::time::Instant::now()
-                                        .checked_add(settle)
-                                        .unwrap_or_else(tokio::time::Instant::now),
-                                );
-                            }
-                            continue;
-                        }
-
-                        for name in updated_names {
-                            if !matches_watch_pattern(&name, &entries, include_internal) {
-                                continue;
-                            }
-                            let Some(td) = store.topics.get(&name) else {
-                                continue;
-                            };
-                            let preview_ev = build_watch_topic_event(
-                                "update",
-                                seq + 1,
-                                start.elapsed().as_millis() as u64,
-                                &name,
-                                td,
-                                &store,
-                                effective_max_array,
-                                raw,
-                                now,
-                            );
-                            let fp = change_fingerprint(&preview_ev);
-                            if changes_only && last_emitted_json.get(&name) == Some(&fp) {
-                                continue;
-                            }
-                            seq += 1;
-                            last_emitted_json.insert(name, fp);
-                            match emit_json(&preview_ev, false) {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    let _ = shutdown_watch_session(
-                                        shutdown_tx,
-                                        &mut session_handle,
-                                        session_done,
-                                    )
-                                    .await;
-                                    return Ok(EXIT_OK);
-                                }
-                                Err(e) => {
-                                    let _ = shutdown_watch_session(
-                                        shutdown_tx,
-                                        &mut session_handle,
-                                        session_done,
-                                    )
-                                    .await;
-                                    return Err(e);
-                                }
-                            }
-                            emitted += 1;
-                            if count == Some(emitted) {
+                            Ok(WatchUpdateOutcome::CountReached) => {
                                 exit_reason = "count";
                                 break;
                             }
-                        }
-                        if exit_reason == "count" {
-                            break;
-                        }
-                    }
-                    Some(NtUpdate::TopicRemoved(raw_name)) => {
-                        let key = raw_name.strip_prefix('/').unwrap_or(&raw_name).to_string();
-                        let changed = apply_store_update(
-                            &mut store,
-                            NtUpdate::TopicRemoved(raw_name),
-                            Instant::now(),
-                        );
-                        if !initial_settled {
-                            if changed && connected {
-                                settle_deadline = Some(
-                                    tokio::time::Instant::now()
-                                        .checked_add(settle)
-                                        .unwrap_or_else(tokio::time::Instant::now),
-                                );
-                            }
-                            continue;
-                        }
-                        if !matches_watch_pattern(&key, &entries, include_internal) {
-                            continue;
-                        }
-                        last_emitted_json.remove(&key);
-                        seq += 1;
-                        let ev = json!({
-                            "event": "removed",
-                            "seq": seq,
-                            "recv_ms": start.elapsed().as_millis() as u64,
-                            "topic": key,
-                        });
-                        match emit_json(&ev, false) {
-                            Ok(true) => {}
-                            Ok(false) => {
+                            Ok(WatchUpdateOutcome::BrokenPipe) => {
                                 let _ = shutdown_watch_session(
                                     shutdown_tx,
                                     &mut session_handle,
@@ -1112,21 +1344,6 @@ pub async fn cmd_watch(
                                 .await;
                                 return Err(e);
                             }
-                        }
-                        emitted += 1;
-                        if count == Some(emitted) {
-                            exit_reason = "count";
-                            break;
-                        }
-                    }
-                    Some(other) => {
-                        let changed = apply_store_update(&mut store, other, Instant::now());
-                        if !initial_settled && changed && connected {
-                            settle_deadline = Some(
-                                tokio::time::Instant::now()
-                                    .checked_add(settle)
-                                    .unwrap_or_else(tokio::time::Instant::now),
-                            );
                         }
                     }
                 }
@@ -1153,6 +1370,15 @@ pub async fn cmd_watch(
         shutdown_watch_session(shutdown_tx, &mut session_handle, session_done).await;
 
     if !connected {
+        if exit_reason == "signal" {
+            let done = json!({
+                "event": "done",
+                "reason": "signal",
+                "events": emitted,
+            });
+            let _ = emit_json(&done, false)?;
+            return Ok(EXIT_OK);
+        }
         let se = if let Some(se) = early_session_err {
             se
         } else if let Some(jr) = join_after_shutdown {
@@ -1194,7 +1420,9 @@ pub async fn cmd_watch(
         "reason": exit_reason,
         "events": emitted,
     });
-    let _ = emit_json(&done, false)?;
+    if !emit_json(&done, false)? {
+        return Ok(EXIT_OK);
+    }
     if exit_reason == "disconnected" {
         Ok(EXIT_CONNECT)
     } else {
@@ -1341,10 +1569,9 @@ pub async fn cmd_schema(
     };
 
     if let Some(raw_name) = name {
-        let query = raw_name
-            .trim()
-            .strip_prefix("struct:")
-            .unwrap_or(raw_name.trim());
+        let trimmed = raw_name.trim();
+        let without_prefix = trimmed.strip_prefix("struct:").unwrap_or(trimmed);
+        let query = without_prefix.strip_suffix("[]").unwrap_or(without_prefix);
         let Some(fields) = store.schemas.get(query) else {
             return Err(match target {
                 Some(ref t) => CliError::not_found(t, format!("schema not found: {query}")),
@@ -2155,13 +2382,18 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn watch_count_and_changes_only_emit_ndjson_and_done() {
         let updates = vec![
-            (1, MockVal::Double(1.5), Duration::from_millis(60)), // duplicate -> skipped
-            (1, MockVal::Double(3.25), Duration::from_millis(60)), // changed -> emitted
+            (1, MockVal::Double(1.5), Duration::from_millis(250)), // duplicate -> skipped
+            (1, MockVal::Double(3.25), Duration::from_millis(100)), // changed -> emitted
         ];
         let srv = spawn_mock_server(fixture_topics(), updates).await;
+        let args = NtArgs {
+            target: Some(srv.addr.clone()),
+            timeout: "3s".into(),
+            settle: "80ms".into(),
+        };
         let (res, lines) = capture_stdout(|| {
             cmd_watch(
-                nt_args(Some(&srv.addr)),
+                args,
                 vec!["SmartDashboard/kP".into()],
                 "3s".into(),
                 Some(2),
@@ -2304,5 +2536,126 @@ mod tests {
         let (r8, _) = capture_stdout(|| cmd_status(nt_args(Some(&srv.addr)), false)).await;
         assert_eq!(r8.expect("status with explicit target"), EXIT_OK);
         assert!(!absent.exists(), "CLI must not create config file");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tree_limit_is_breadth_first() {
+        let mut topics = Vec::new();
+        let mut id = 1u64;
+        for i in 0..210 {
+            topics.push(MockTopic {
+                id,
+                name: format!("/AdvantageKit/Signal_{i:03}"),
+                type_str: "double".into(),
+                persistent: false,
+                retained: true,
+                val: MockVal::Double(i as f64),
+            });
+            id += 1;
+        }
+        for name in [
+            "/Drive/Pose",
+            "/FMSInfo/IsRedAlliance",
+            "/SmartDashboard/kP",
+            "/Vision/tx",
+        ] {
+            topics.push(MockTopic {
+                id,
+                name: name.into(),
+                type_str: "double".into(),
+                persistent: false,
+                retained: true,
+                val: MockVal::Double(0.0),
+            });
+            id += 1;
+        }
+
+        let srv = spawn_mock_server(topics, vec![]).await;
+        let (res, lines) =
+            capture_stdout(|| cmd_tree(nt_args(Some(&srv.addr)), None, 2, false, 200, false)).await;
+        assert_eq!(res.expect("tree ok"), EXIT_OK);
+        let v: Value = serde_json::from_str(&lines[0]).expect("json");
+        assert_eq!(v["truncated"], true);
+        let top_names: Vec<&str> = v["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .map(|n| n["name"].as_str().expect("name"))
+            .collect();
+        for expected in [
+            "AdvantageKit",
+            "Drive",
+            "FMSInfo",
+            "SmartDashboard",
+            "Vision",
+        ] {
+            assert!(
+                top_names.contains(&expected),
+                "expected top-level {expected} in {top_names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_targeted_prefixes_avoids_wildcards_in_type_topic() {
+        let entries =
+            compile_patterns(vec!["SmartDashboard/Field/*/Robot".into()]).expect("compile pattern");
+        let prefixes = build_targeted_prefixes(&entries);
+        assert_eq!(
+            prefixes,
+            vec![
+                "/SmartDashboard/Field",
+                "/SmartDashboard/.type",
+                "/.schema/struct:",
+            ]
+        );
+        assert!(prefixes.iter().all(|p| !p.contains('*')));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn watch_duration_overflow_returns_usage_error() {
+        let err = cmd_watch(
+            nt_args(Some("127.0.0.1:5810")),
+            vec!["SmartDashboard/kP".into()],
+            "10000000000000000000s".into(),
+            None,
+            false,
+            false,
+            "20ms".into(),
+            false,
+            32,
+            false,
+            false,
+        )
+        .await
+        .expect_err("overflow duration must fail");
+        assert_eq!(err.exit_code, crate::cli::session::EXIT_USAGE);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn watch_count_zero_emits_done_immediately() {
+        let srv = spawn_mock_server(fixture_topics(), vec![]).await;
+        let (res, lines) = capture_stdout(|| {
+            cmd_watch(
+                nt_args(Some(&srv.addr)),
+                vec!["SmartDashboard/kP".into()],
+                "3s".into(),
+                Some(0),
+                false,
+                false,
+                "20ms".into(),
+                false,
+                32,
+                false,
+                false,
+            )
+        })
+        .await;
+        assert_eq!(res.expect("watch count 0 ok"), EXIT_OK);
+        assert_eq!(lines.len(), 1);
+        let done: Value = serde_json::from_str(&lines[0]).expect("done json");
+        assert_eq!(done["event"], "done");
+        assert_eq!(done["reason"], "count");
+        assert_eq!(done["events"], 0);
     }
 }

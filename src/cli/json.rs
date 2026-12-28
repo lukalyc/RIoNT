@@ -164,6 +164,7 @@ pub fn encode_topic_json(
             qy,
             qz,
         }) => {
+            let yaw_rad = quaternion_to_yaw(*qw, *qx, *qy, *qz);
             map.insert(
                 "value".into(),
                 json!({
@@ -174,7 +175,9 @@ pub fn encode_topic_json(
                     "qx": json_f64(*qx),
                     "qy": json_f64(*qy),
                     "qz": json_f64(*qz),
-                    "yaw_deg": json_f64(quaternion_to_yaw(*qw, *qx, *qy, *qz).to_degrees()),
+                    "yaw_rad": json_f64(yaw_rad),
+                    "yaw_deg": json_f64(yaw_rad.to_degrees()),
+                    "source": "struct:Pose3d",
                 }),
             );
         }
@@ -670,7 +673,11 @@ mod tests {
         );
         assert_eq!(p3["value"]["x_m"], 1.0);
         assert_eq!(p3["value"]["z_m"], 3.0);
+        assert!(
+            (p3["value"]["yaw_rad"].as_f64().unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-9
+        );
         assert!((p3["value"]["yaw_deg"].as_f64().unwrap() - 90.0).abs() < 1e-9);
+        assert_eq!(p3["value"]["source"], "struct:Pose3d");
 
         // Arrays: truncation vs unlimited (max_array == 0) plus NaN/Inf in DoubleArray.
         make_topic(

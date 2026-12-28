@@ -179,7 +179,26 @@ fn main() -> anyhow::Result<()> {
     {
         std::process::exit(code);
     }
-    let parsed = <cli::Cli as clap::Parser>::parse();
+    let parsed = match <cli::Cli as clap::Parser>::try_parse() {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return Ok(());
+            }
+            cli::json::write_error_json(
+                "usage",
+                None,
+                None,
+                err.to_string().trim(),
+                Some("Run `riont --help` for usage."),
+            );
+            std::process::exit(cli::session::EXIT_USAGE);
+        }
+    };
     if let Some(cmd) = parsed.command {
         let code = cli::run_headless(cmd);
         if code != 0 {
