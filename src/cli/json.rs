@@ -1055,6 +1055,7 @@ mod tests {
             default: Some("A".into()),
             effective: Some("A".into()),
             mismatch: true,
+            kind: riont_store::store::ChooserKind::StringChooser,
         };
         assert_eq!(
             encode_chooser_json(&info),

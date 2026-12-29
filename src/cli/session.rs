@@ -209,6 +209,8 @@ pub fn apply_store_update(store: &mut Store, update: NtUpdate, now: Instant) -> 
             data_type,
             persistent,
             retained,
+            mutable,
+            robust,
             type_str,
             struct_schema,
         } => {
@@ -257,6 +259,7 @@ pub fn apply_store_update(store: &mut Store, update: NtUpdate, now: Instant) -> 
                 }
                 None => {}
             }
+            changed |= store.set_topic_tunable_flags(key, mutable, robust);
             changed
         }
         NtUpdate::Values(batch) => {
@@ -732,6 +735,8 @@ mod tests {
                 data_type: Some(NtType::Double),
                 persistent: None,
                 retained: None,
+                mutable: None,
+                robust: None,
                 type_str: Some("double".into()),
                 struct_schema: None,
             },
@@ -748,6 +753,8 @@ mod tests {
                 data_type: Some(NtType::Double),
                 persistent: None,
                 retained: None,
+                mutable: None,
+                robust: None,
                 type_str: Some("double".into()),
                 struct_schema: None,
             },
@@ -792,6 +799,8 @@ mod tests {
                 data_type: Some(NtType::Raw),
                 persistent: None,
                 retained: None,
+                mutable: None,
+                robust: None,
                 type_str: Some("struct:Custom".into()),
                 struct_schema: Some(Some("double x;".into())),
             },
@@ -805,6 +814,8 @@ mod tests {
                 data_type: Some(NtType::Raw),
                 persistent: None,
                 retained: None,
+                mutable: None,
+                robust: None,
                 type_str: Some("struct:Custom".into()),
                 struct_schema: Some(Some("double x;".into())),
             },
@@ -818,6 +829,8 @@ mod tests {
                 data_type: None,
                 persistent: None,
                 retained: None,
+                mutable: None,
+                robust: None,
                 type_str: None,
                 struct_schema: Some(None),
             },
@@ -864,6 +877,8 @@ mod tests {
                 data_type: Some(NtType::Double),
                 persistent: Some(true),
                 retained: Some(true),
+                mutable: None,
+                robust: None,
                 type_str: None,
                 struct_schema: None,
             },
@@ -877,6 +892,8 @@ mod tests {
                 data_type: Some(NtType::Double),
                 persistent: Some(true),
                 retained: Some(true),
+                mutable: None,
+                robust: None,
                 type_str: None,
                 struct_schema: None,
             },

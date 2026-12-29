@@ -284,6 +284,8 @@ fn apply_nt_update(app: &mut App, update: NtUpdate, in_flight_values: &AtomicUsi
             data_type,
             persistent,
             retained,
+            mutable,
+            robust,
             type_str,
             struct_schema,
         } => {
@@ -309,6 +311,7 @@ fn apply_nt_update(app: &mut App, update: NtUpdate, in_flight_values: &AtomicUsi
                 Some(None) => t.clear_struct_schema(),
                 None => {}
             }
+            app.store.set_topic_tunable_flags(&name, mutable, robust);
         }
         NtUpdate::TopicRemoved(name) => {
             app.store.remove_topic(&name);

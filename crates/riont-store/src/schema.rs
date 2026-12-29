@@ -261,10 +261,7 @@ pub struct WpilibField {
 /// `Translation2d translation;Rotation2d rotation`).
 /// Returns `None` on empty or malformed input; never panics.
 pub fn parse_wpilib_schema(src: &str) -> Option<Vec<WpilibField>> {
-    let mut p = IdlParser {
-        b: src.as_bytes(),
-        i: 0,
-    };
+    let mut p = IdlParser { src, i: 0 };
     let mut fields = Vec::new();
     p.skip_ws();
     p.peek()?;
@@ -293,13 +290,13 @@ pub fn parse_wpilib_schema(src: &str) -> Option<Vec<WpilibField>> {
 }
 
 struct IdlParser<'a> {
-    b: &'a [u8],
+    src: &'a str,
     i: usize,
 }
 
 impl<'a> IdlParser<'a> {
     fn peek(&self) -> Option<u8> {
-        self.b.get(self.i).copied()
+        self.src.as_bytes().get(self.i).copied()
     }
 
     fn skip_ws(&mut self) {
@@ -308,21 +305,28 @@ impl<'a> IdlParser<'a> {
         }
     }
 
+    fn is_ident_start(c: char) -> bool {
+        c.is_ascii_alphabetic()
+            || c == '_'
+            || (!c.is_ascii() && !c.is_whitespace() && !c.is_control())
+    }
+
     fn take_ident(&mut self) -> Option<String> {
         let start = self.i;
-        let first = self.peek()?;
-        if !(first.is_ascii_alphabetic() || first == b'_') {
+        let mut chars = self.src.get(start..)?.chars();
+        let first = chars.next()?;
+        if !Self::is_ident_start(first) {
             return None;
         }
-        self.i += 1;
-        while let Some(c) = self.peek() {
-            if c.is_ascii_alphanumeric() || c == b'_' {
-                self.i += 1;
+        self.i += first.len_utf8();
+        for c in chars {
+            if Self::is_ident_start(c) || c.is_ascii_digit() {
+                self.i += c.len_utf8();
             } else {
                 break;
             }
         }
-        Some(String::from_utf8_lossy(&self.b[start..self.i]).into_owned())
+        Some(self.src[start..self.i].to_string())
     }
 
     fn parse_usize(&mut self) -> Option<usize> {
@@ -337,10 +341,7 @@ impl<'a> IdlParser<'a> {
         if self.i == start {
             return None;
         }
-        std::str::from_utf8(&self.b[start..self.i])
-            .ok()?
-            .parse::<usize>()
-            .ok()
+        self.src[start..self.i].parse::<usize>().ok()
     }
 
     fn parse_i64(&mut self) -> Option<i64> {
@@ -349,8 +350,9 @@ impl<'a> IdlParser<'a> {
             self.i += 1;
         }
         let num_start = self.i;
-        if self.b.get(self.i..self.i + 2) == Some(b"0x")
-            || self.b.get(self.i..self.i + 2) == Some(b"0X")
+        let bytes = self.src.as_bytes();
+        if bytes.get(self.i..self.i + 2) == Some(b"0x")
+            || bytes.get(self.i..self.i + 2) == Some(b"0X")
         {
             self.i += 2;
             let hex_start = self.i;
@@ -364,8 +366,8 @@ impl<'a> IdlParser<'a> {
             if self.i == hex_start {
                 return None;
             }
-            let neg = self.b[start] == b'-';
-            let hex = std::str::from_utf8(&self.b[hex_start..self.i]).ok()?;
+            let neg = bytes[start] == b'-';
+            let hex = &self.src[hex_start..self.i];
             let mag = u64::from_str_radix(hex, 16).ok()?;
             if neg {
                 if mag == (i64::MAX as u64) + 1 {
@@ -387,10 +389,7 @@ impl<'a> IdlParser<'a> {
             if self.i == num_start {
                 return None;
             }
-            std::str::from_utf8(&self.b[start..self.i])
-                .ok()?
-                .parse::<i64>()
-                .ok()
+            self.src[start..self.i].parse::<i64>().ok()
         }
     }
 
@@ -535,6 +534,17 @@ const BUILTIN_WPILIB_SCHEMAS: &[(&str, &str)] = &[
     ("ChassisSpeeds", "double vx;double vy;double omega"),
     ("SwerveModuleState", "double speed;Rotation2d angle"),
     ("SwerveModulePosition", "double distance;Rotation2d angle"),
+    ("ControlWord", "uint64 opModeHash:56;enum{unknown=0,autonomous=1,teleoperated=2,utility=3} uint64 robotMode:2;bool enabled:1;bool eStop:1;bool fmsAttached:1;bool dsAttached:1;"),
+    ("ChassisVelocities", "double vx;double vy;double omega"),
+    ("ChassisAccelerations", "double ax;double ay;double alpha"),
+    ("SwerveModuleVelocity", "double velocity;Rotation2d angle"),
+    ("SwerveModuleAcceleration", "double acceleration;Rotation2d angle"),
+    ("DifferentialDriveWheelVelocities", "double left;double right"),
+    ("DifferentialDriveWheelAccelerations", "double left;double right"),
+    ("MecanumDriveWheelVelocities", "double front_left;double front_right;double rear_left;double rear_right"),
+    ("MecanumDriveWheelAccelerations", "double front_left;double front_right;double rear_left;double rear_right"),
+    ("HolonomicSample", "double time;Pose2d pose;ChassisVelocities velocity;ChassisAccelerations acceleration"),
+    ("DifferentialSample", "double time;Pose2d pose;ChassisVelocities velocity;ChassisAccelerations acceleration;double leftVelocity;double rightVelocity"),
 ];
 
 /// Pre-seeded canonical WPILib struct schemas used before or without
@@ -950,13 +960,11 @@ fn struct_byte_size<'a>(
     for field in fields {
         if let Some(bw) = field.bit_width {
             let storage = field.ty.bitfield_storage_bytes()?;
-            let max_bits = (storage * 8) as u8;
             match active_bf {
                 Some((prev_storage, used))
-                    if prev_storage == storage
-                        && used.checked_add(bw).is_some_and(|s| s <= max_bits) =>
+                    if bitfield_can_pack(prev_storage, used, &field.ty, storage, bw) =>
                 {
-                    active_bf = Some((storage, used + bw));
+                    active_bf = Some((prev_storage, used + bw));
                 }
                 Some((prev_storage, _)) => {
                     total = total.checked_add(prev_storage)?;
@@ -1111,6 +1119,25 @@ fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
+/// Matches WPILib `StructDescriptor::CalculateOffsets`: a 1-bit `bool`
+/// bitfield adopts the active unit's storage width when space remains, instead
+/// of flushing the word.
+fn bitfield_can_pack(
+    prev_storage: usize,
+    used: u8,
+    ty: &WpilibType,
+    storage: usize,
+    bw: u8,
+) -> bool {
+    let eff_storage = if *ty == WpilibType::Bool && bw == 1 {
+        prev_storage
+    } else {
+        storage
+    };
+    let max_bits = (eff_storage * 8) as u8;
+    prev_storage == eff_storage && used.checked_add(bw).is_some_and(|s| s <= max_bits)
+}
+
 fn extract_bitfield(
     bytes: &[u8],
     offset: usize,
@@ -1123,24 +1150,24 @@ fn extract_bitfield(
     if bw == 0 || bw > max_bits || bw > 64 {
         return None;
     }
-    let (word_off, shift) = match *active_bf {
+    let (word_off, eff_storage, shift) = match *active_bf {
         Some((wo, prev_storage, used))
-            if prev_storage == storage && used.checked_add(bw).is_some_and(|s| s <= max_bits) =>
+            if bitfield_can_pack(prev_storage, used, ty, storage, bw) =>
         {
-            *active_bf = Some((wo, storage, used + bw));
-            (wo, used)
+            *active_bf = Some((wo, prev_storage, used + bw));
+            (wo, prev_storage, used)
         }
         Some((wo, prev_storage, _)) => {
             let next_off = wo.checked_add(prev_storage)?;
             *active_bf = Some((next_off, storage, bw));
-            (next_off, 0)
+            (next_off, storage, 0)
         }
         None => {
             *active_bf = Some((offset, storage, bw));
-            (offset, 0)
+            (offset, storage, 0)
         }
     };
-    let slice = bytes.get(word_off..word_off.checked_add(storage)?)?;
+    let slice = bytes.get(word_off..word_off.checked_add(eff_storage)?)?;
     let word = read_le_uint(slice)?;
     let mask = if bw == 64 { u64::MAX } else { (1u64 << bw) - 1 };
     Some((word >> shift) & mask)
@@ -1940,5 +1967,230 @@ mod tests {
         deep.insert("N20".into(), parse_wpilib_schema("uint8 x").unwrap());
         assert_eq!(schema_byte_size("N0", &deep), None);
         assert!(decode_dynamic_struct_typed("struct:N0", &[0u8; 1], &deep, 0).is_none());
+    }
+
+    #[test]
+    fn control_word_packs_to_8_bytes_and_decodes_both_apis() {
+        let schemas = builtin_wpilib_schemas();
+        assert_eq!(schema_byte_size("ControlWord", &schemas), Some(8));
+
+        let op_mode_hash = 0x01_23_45_67_89_AB_CDu64;
+        for (mode_raw, mode_name) in [
+            (0u64, "unknown"),
+            (1u64, "autonomous"),
+            (2u64, "teleoperated"),
+            (3u64, "utility"),
+        ] {
+            let enabled = mode_raw % 2 == 1;
+            let e_stop = mode_raw == 2;
+            let fms_attached = mode_raw >= 2;
+            let ds_attached = mode_raw != 0;
+            let word = op_mode_hash
+                | (mode_raw << 56)
+                | (u64::from(enabled) << 58)
+                | (u64::from(e_stop) << 59)
+                | (u64::from(fms_attached) << 60)
+                | (u64::from(ds_attached) << 61);
+            let bytes = word.to_le_bytes();
+
+            let typed = decode_dynamic_struct_typed("struct:ControlWord", &bytes, &schemas, 0)
+                .expect("typed ControlWord decode");
+            assert_eq!(typed.byte_len, 8);
+            assert_eq!(
+                typed.value,
+                DecodedValue::Struct(vec![
+                    ("opModeHash".into(), DecodedValue::Uint(op_mode_hash)),
+                    (
+                        "robotMode".into(),
+                        DecodedValue::Enum {
+                            raw: mode_raw as i64,
+                            variant: Some(mode_name.into()),
+                        }
+                    ),
+                    ("enabled".into(), DecodedValue::Bool(enabled)),
+                    ("eStop".into(), DecodedValue::Bool(e_stop)),
+                    ("fmsAttached".into(), DecodedValue::Bool(fms_attached)),
+                    ("dsAttached".into(), DecodedValue::Bool(ds_attached)),
+                ])
+            );
+
+            let flat = decode_dynamic_struct("struct:ControlWord", &bytes, &schemas)
+                .expect("flat ControlWord decode");
+            assert_eq!(
+                flat,
+                vec![
+                    ("opModeHash".into(), op_mode_hash.to_string()),
+                    ("robotMode".into(), mode_name.into()),
+                    ("enabled".into(), enabled.to_string()),
+                    ("eStop".into(), e_stop.to_string()),
+                    ("fmsAttached".into(), fms_attached.to_string()),
+                    ("dsAttached".into(), ds_attached.to_string()),
+                ]
+            );
+        }
+
+        // Verify each bool bit position independently to guard against transposition.
+        for (bit, target_idx) in [(58, 2), (59, 3), (60, 4), (61, 5)] {
+            let bytes = (1u64 << bit).to_le_bytes();
+            let typed = decode_dynamic_struct_typed("struct:ControlWord", &bytes, &schemas, 0)
+                .expect("typed single-bit ControlWord");
+            match typed.value {
+                DecodedValue::Struct(fields) => {
+                    for (idx, (_, val)) in fields.iter().enumerate().take(6).skip(2) {
+                        assert_eq!(*val, DecodedValue::Bool(idx == target_idx));
+                    }
+                }
+                other => panic!("expected Struct, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn bitfield_bool_packing_edge_cases() {
+        let mut schemas = BTreeMap::new();
+        schemas.insert(
+            "BoolBeforeU64".into(),
+            parse_wpilib_schema("bool a:1;uint64 b:56;").unwrap(),
+        );
+        schemas.insert(
+            "BoolInsideU32".into(),
+            parse_wpilib_schema("uint32 a:4;bool b:1;uint32 c:4;").unwrap(),
+        );
+        schemas.insert(
+            "BoolAfterFullU64".into(),
+            parse_wpilib_schema("uint64 a:64;bool b:1;").unwrap(),
+        );
+
+        assert_eq!(schema_byte_size("BoolBeforeU64", &schemas), Some(9));
+        let mut b1 = vec![1u8];
+        let b_val = 0xAB_CD_EF_01_23_45_67u64;
+        b1.extend_from_slice(&b_val.to_le_bytes());
+        assert_eq!(
+            decode_dynamic_struct_typed("struct:BoolBeforeU64", &b1, &schemas, 0)
+                .unwrap()
+                .value,
+            DecodedValue::Struct(vec![
+                ("a".into(), DecodedValue::Bool(true)),
+                ("b".into(), DecodedValue::Uint(b_val)),
+            ])
+        );
+
+        assert_eq!(schema_byte_size("BoolInsideU32", &schemas), Some(4));
+        let word32 = 10u32 | (1u32 << 4) | (13u32 << 5);
+        assert_eq!(
+            decode_dynamic_struct_typed("struct:BoolInsideU32", &word32.to_le_bytes(), &schemas, 0)
+                .unwrap()
+                .value,
+            DecodedValue::Struct(vec![
+                ("a".into(), DecodedValue::Uint(10)),
+                ("b".into(), DecodedValue::Bool(true)),
+                ("c".into(), DecodedValue::Uint(13)),
+            ])
+        );
+        assert_eq!(
+            decode_dynamic_struct("struct:BoolInsideU32", &word32.to_le_bytes(), &schemas).unwrap(),
+            vec![
+                ("a".into(), "10".into()),
+                ("b".into(), "true".into()),
+                ("c".into(), "13".into()),
+            ]
+        );
+
+        assert_eq!(schema_byte_size("BoolAfterFullU64", &schemas), Some(9));
+        let mut b3 = Vec::new();
+        b3.extend_from_slice(&u64::MAX.to_le_bytes());
+        b3.push(1u8);
+        assert_eq!(
+            decode_dynamic_struct_typed("struct:BoolAfterFullU64", &b3, &schemas, 0)
+                .unwrap()
+                .value,
+            DecodedValue::Struct(vec![
+                ("a".into(), DecodedValue::Uint(u64::MAX)),
+                ("b".into(), DecodedValue::Bool(true)),
+            ])
+        );
+    }
+
+    #[test]
+    fn wpilib_schema_parses_and_decodes_utf8_identifiers() {
+        let fields = parse_wpilib_schema("double θ;double ω").expect("valid UTF-8 schema");
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].name, "θ");
+        assert_eq!(fields[1].name, "ω");
+
+        let mut schemas = BTreeMap::new();
+        schemas.insert("AngleRate".into(), fields);
+        assert_eq!(schema_byte_size("AngleRate", &schemas), Some(16));
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1.25f64.to_le_bytes());
+        bytes.extend_from_slice(&(-3.5f64).to_le_bytes());
+
+        let typed = decode_dynamic_struct_typed("struct:AngleRate", &bytes, &schemas, 0)
+            .expect("typed UTF-8 decode");
+        assert_eq!(
+            typed.value,
+            DecodedValue::Struct(vec![
+                ("θ".into(), DecodedValue::Float(1.25)),
+                ("ω".into(), DecodedValue::Float(-3.5)),
+            ])
+        );
+        let flat =
+            decode_dynamic_struct("struct:AngleRate", &bytes, &schemas).expect("flat UTF-8 decode");
+        assert_eq!(
+            flat,
+            vec![
+                ("θ".into(), "1.2500".into()),
+                ("ω".into(), "-3.5000".into()),
+            ]
+        );
+
+        // Digit continuation works after UTF-8 start char; Unicode ws/control rejected.
+        let numbered = parse_wpilib_schema("double θ1;enum { α=0, β=1 } uint8 ψ2")
+            .expect("UTF-8 ident with digits and enum");
+        assert_eq!(numbered[0].name, "θ1");
+        assert_eq!(numbered[1].name, "ψ2");
+        assert_eq!(
+            numbered[1].enum_values,
+            vec![(0, "α".into()), (1, "β".into())]
+        );
+        assert!(parse_wpilib_schema("double \u{00A0}x").is_none());
+        assert!(parse_wpilib_schema("double \u{0085}x").is_none());
+    }
+
+    #[test]
+    fn all_builtin_wpilib_schemas_parse_with_positive_sizes() {
+        let schemas = builtin_wpilib_schemas();
+        assert_eq!(schemas.len(), BUILTIN_WPILIB_SCHEMAS.len());
+        for &(name, src) in BUILTIN_WPILIB_SCHEMAS {
+            assert!(
+                parse_wpilib_schema(src).is_some(),
+                "builtin schema {name} failed to parse: {src:?}"
+            );
+            assert!(
+                schema_byte_size(name, &schemas).is_some(),
+                "builtin schema {name} has no valid byte size"
+            );
+        }
+
+        for (name, expected_size) in [
+            ("ControlWord", 8),
+            ("ChassisVelocities", 24),
+            ("ChassisAccelerations", 24),
+            ("SwerveModuleVelocity", 16),
+            ("SwerveModuleAcceleration", 16),
+            ("DifferentialDriveWheelVelocities", 16),
+            ("DifferentialDriveWheelAccelerations", 16),
+            ("MecanumDriveWheelVelocities", 32),
+            ("MecanumDriveWheelAccelerations", 32),
+            ("HolonomicSample", 80),
+            ("DifferentialSample", 96),
+        ] {
+            assert_eq!(
+                schema_byte_size(name, &schemas),
+                Some(expected_size),
+                "unexpected byte size for {name}"
+            );
+        }
     }
 }
