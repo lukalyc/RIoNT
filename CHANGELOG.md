@@ -8,6 +8,15 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ## [Unreleased]
 
+### Added
+
+- **Interactive `Success:` completion summaries for `riont skill install` and `uninstall`.**
+  When run in a terminal, `riont skill install` and `uninstall` now print
+  human-readable `Success:` (and `Dry run:` / `Not installed` / `Skipped` /
+  `Refused` / `Error`) lines showing each label and target path after the
+  JSON output, keeping `stdout` pure JSON with no extra summary lines in
+  scripts or pipes.
+
 ### Changed
 
 - **Restructured `README.md` for faster navigation.** Added a clickable top
