@@ -1360,8 +1360,6 @@ fn value_frame_for(val: &Mv, topic_id: Option<u64>) -> Option<NtValue> {
 struct TopicSig {
     type_str: String,
     struct_schema: Option<String>,
-    has_mutable: bool,
-    has_robust: bool,
 }
 
 fn handle_text(
@@ -1412,18 +1410,14 @@ fn handle_text(
                     TopicSig {
                         type_str: type_str.to_string(),
                         struct_schema: struct_schema.clone(),
-                        has_mutable: mutable.is_some(),
-                        has_robust: robust.is_some(),
                     },
                 );
-                let (sig_changed, had_schema, had_mutable, had_robust) = match prev {
+                let (sig_changed, had_schema) = match prev {
                     Some(prev) => (
                         prev.type_str != type_str || prev.struct_schema != struct_schema,
                         prev.struct_schema.is_some(),
-                        prev.has_mutable,
-                        prev.has_robust,
                     ),
-                    None => (false, false, false, false),
+                    None => (false, false),
                 };
                 if sig_changed {
                     overflow_latest.remove(&name);
@@ -1432,16 +1426,6 @@ fn handle_text(
                 let schema_update = match struct_schema {
                     Some(s) => Some(Some(s)),
                     None if had_schema => Some(None),
-                    None => None,
-                };
-                let mutable_update = match mutable {
-                    Some(b) => Some(Some(b)),
-                    None if had_mutable => Some(None),
-                    None => None,
-                };
-                let robust_update = match robust {
-                    Some(b) => Some(Some(b)),
-                    None if had_robust => Some(None),
                     None => None,
                 };
                 topic_by_id.insert(id, name.clone());
@@ -1456,8 +1440,8 @@ fn handle_text(
                         retained: props
                             .and_then(|p| p.get("retained"))
                             .and_then(|v| v.as_bool()),
-                        mutable: mutable_update,
-                        robust: robust_update,
+                        mutable: Some(mutable),
+                        robust: Some(robust),
                         type_str: if type_str.is_empty() {
                             None
                         } else {
@@ -1532,29 +1516,6 @@ fn handle_text(
                     if schema_changed {
                         overflow_latest.remove(&name);
                         buf_values.retain(|(n, _, _)| n != &name);
-                    }
-                }
-                if mutable.is_some() || robust.is_some() {
-                    if let Some(sig) = topic_sig.get_mut(&name) {
-                        if let Some(ref m) = mutable {
-                            sig.has_mutable = m.is_some();
-                        }
-                        if let Some(ref r) = robust {
-                            sig.has_robust = r.is_some();
-                        }
-                    } else {
-                        let set_mutable = matches!(mutable, Some(Some(_)));
-                        let set_robust = matches!(robust, Some(Some(_)));
-                        if set_mutable || set_robust {
-                            topic_sig.insert(
-                                name.clone(),
-                                TopicSig {
-                                    has_mutable: set_mutable,
-                                    has_robust: set_robust,
-                                    ..TopicSig::default()
-                                },
-                            );
-                        }
                     }
                 }
                 updates
@@ -3146,7 +3107,6 @@ mod tests {
             Some(&TopicSig {
                 type_str: "struct:Pose2d".to_string(),
                 struct_schema: Some("float x;".to_string()),
-                ..TopicSig::default()
             })
         );
         assert!(!overflow_latest.contains_key("SmartDashboard/Pose"));
@@ -3239,7 +3199,6 @@ mod tests {
             Some(&TopicSig {
                 type_str: "struct:Pose2d".to_string(),
                 struct_schema: None,
-                ..TopicSig::default()
             })
         );
         assert!(!overflow_latest.contains_key("SmartDashboard/Pose"));
@@ -3359,7 +3318,6 @@ mod tests {
             Some(&TopicSig {
                 type_str: "struct:Pose2d".to_string(),
                 struct_schema: None,
-                ..TopicSig::default()
             })
         );
         assert!(!overflow_latest.contains_key("SmartDashboard/Reann"));
@@ -3848,8 +3806,8 @@ mod tests {
                 ref name,
                 persistent: None,
                 retained: None,
-                mutable: None,
-                robust: None,
+                mutable: Some(None),
+                robust: Some(None),
                 ..
             }) if name == "System/Plain"
         ));
@@ -3958,7 +3916,7 @@ mod tests {
             }) if name == "System/Swap"
         ));
 
-        // Repeating an announce that omits them once cleared emits None.
+        // Repeating an announce that omits them still emits Some(None) (full property map).
         handle_text(
             r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{}}}]"#,
             &mut topic_by_id,
@@ -3973,8 +3931,8 @@ mod tests {
             rx.try_recv(),
             Ok(NtUpdate::TopicMeta {
                 ref name,
-                mutable: None,
-                robust: None,
+                mutable: Some(None),
+                robust: Some(None),
                 ..
             }) if name == "System/Swap"
         ));
@@ -4017,7 +3975,7 @@ mod tests {
             })
         ));
 
-        // Unannounce clears tracked flags so a later announce omitting them emits None.
+        // Fresh announce with {} (e.g. after unannounce or cross-session reconnect) emits Some(None).
         handle_text(
             r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{"mutable":true,"robust":true}}}]"#,
             &mut topic_by_id,
@@ -4054,8 +4012,8 @@ mod tests {
             rx.try_recv(),
             Ok(NtUpdate::TopicMeta {
                 ref name,
-                mutable: None,
-                robust: None,
+                mutable: Some(None),
+                robust: Some(None),
                 ..
             }) if name == "System/Swap"
         ));
