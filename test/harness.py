@@ -675,8 +675,7 @@ def scenario_settings(tui):
     tui.send(":")
     tui.send("remove")
     tui.send("\r")
-    tui.send("j")
-    tui.send("j")
+    tui.send("G")
     tui.send("\r")
     check("target removed with [SUCCESS]", wait_until(
         lambda: "[SUCCESS]" in tui.text() and "Removed" in tui.text(),

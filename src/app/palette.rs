@@ -240,14 +240,14 @@ impl App {
                 // Primary method: background SSH to the robot (no NT topic
                 // involved). The client task spawns it asynchronously and
                 // reports the outcome as a toast.
-                let host = self
-                    .target
-                    .split(':')
-                    .next()
-                    .unwrap_or(&self.target)
+                let host = riont_nt4::split_target_host_port(&self.target)
+                    .0
                     .to_string();
-                let user = self.config.system.ssh_user.clone();
-                let restart = self.config.system.restart_cmd.clone();
+                if helpers::is_loopback_host(&host) {
+                    self.toast(ToastKind::Warn, "cannot SSH restart simulation target");
+                    return UiAction::None;
+                }
+                let (user, restart, _) = self.effective_ssh_restart();
                 self.toast(
                     ToastKind::Info,
                     format!("restart: ssh {}@{}...", user, host),

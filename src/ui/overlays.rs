@@ -446,15 +446,48 @@ pub(super) fn draw_edit(f: &mut Frame, app: &mut App) {
     }
     let mut lines = vec![Line::from(line1)];
 
-    if let Some((_, t)) = crate::app::lookup_store_topic(&app.store, &topic) {
-        let cur = sanitize_inline(
-            &t.current
+    let target_td = crate::app::lookup_store_topic(&app.store, &topic).map(|(_, t)| t);
+    let source_td = app
+        .edit_source_topic
+        .as_deref()
+        .and_then(|s| crate::app::lookup_store_topic(&app.store, s))
+        .map(|(_, t)| t);
+    let type_label = app
+        .edit_type_hint
+        .map(|ty| ty.as_str())
+        .or_else(|| target_td.map(|t| t.data_type.as_str()))
+        .or_else(|| source_td.map(|t| t.data_type.as_str()));
+    let fmt_val = |td: &riont_store::store::TopicData| {
+        sanitize_inline(
+            &td.current
                 .as_ref()
                 .map(|v| v.format_bounded(inner_w))
                 .unwrap_or(std::borrow::Cow::Borrowed("-")),
         )
-        .into_owned();
-        let meta = format!("{} · current: {}", t.data_type.as_str(), cur);
+        .into_owned()
+    };
+    let meta = match (type_label, source_td, target_td) {
+        (Some(ty), Some(src), Some(dst))
+            if app
+                .edit_source_topic
+                .as_deref()
+                .map(|s| s.strip_prefix('/').unwrap_or(s))
+                != Some(topic.strip_prefix('/').unwrap_or(&topic)) =>
+        {
+            if src.current.is_some() && dst.current.is_some() && src.current != dst.current {
+                format!("{ty} · active: {} · tune: {}", fmt_val(src), fmt_val(dst))
+            } else if dst.current.is_some() {
+                format!("{ty} · current: {}", fmt_val(dst))
+            } else {
+                format!("{ty} · current: {}", fmt_val(src))
+            }
+        }
+        (Some(ty), Some(src), None) => format!("{ty} · current: {}", fmt_val(src)),
+        (Some(ty), _, Some(dst)) => format!("{ty} · current: {}", fmt_val(dst)),
+        (Some(ty), None, None) => format!("{ty} · current: -"),
+        (None, _, _) => String::new(),
+    };
+    if !meta.is_empty() {
         if !hint_on_line1 && app.edit_error.is_some() {
             let meta_budget = inner_w.saturating_sub(hint_with_gap.chars().count());
             if inner_w <= hint.chars().count() {
@@ -506,48 +539,99 @@ pub(super) fn draw_connect(f: &mut Frame, app: &mut App) {
     f.render_widget(Clear, area);
     f.buffer_mut().set_style(area, th.surface_style());
 
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let mut input_spans = vec![dim("connect to: ", th)];
-    input_spans.extend(text_input_spans(
-        &app.connect_input,
-        Style::default().add_modifier(Modifier::BOLD),
-        None,
-        None,
-        inner_w.saturating_sub(12),
-    ));
-    let mut lines: Vec<Line> = vec![Line::from(input_spans)];
-    for (i, t) in targets.iter().enumerate() {
-        // No [n] index prefixes: digits are ordinary input (addresses
-        // start with digits), so [n] would advertise a shortcut that
-        // must not exist.
-        let marker = if i == app.connect_cursor && app.connect_input.is_empty() {
-            bold("> ")
-        } else {
-            plain("  ")
-        };
-        lines.push(Line::from(vec![
-            marker,
-            plain(format!("{:<14} ", sanitize_inline(&t.name))),
-            dim(sanitize_inline(&t.ip).into_owned(), th),
-        ]));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(dim(
-        "[Enter] Connect   [Arrows] Select   [Esc]",
-        th,
-    )));
-
+    let list_h = area.height.saturating_sub(4) as usize;
+    let cursor = app.connect_cursor.min(targets.len().saturating_sub(1));
+    let scroll_ind = if targets.len() > list_h {
+        format!(" ({}/{})", cursor + 1, targets.len())
+    } else {
+        String::new()
+    };
+    let title = format!(" [CONNECT TARGET]{} ", scroll_ind);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(th.border_grey))
         .style(th.surface_style())
         .title(Span::styled(
-            " [CONNECT TARGET] ",
+            title,
             Style::default().fg(th.amber).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(area);
     f.render_widget(block, area);
-    f.render_widget(Paragraph::new(lines), inner);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+    let input_area = chunks[0];
+    let list_area = chunks[1];
+    let footer_area = chunks[2];
+
+    if input_area.height > 0 {
+        let inner_w = input_area.width as usize;
+        let mut input_spans = vec![dim("connect to: ", th)];
+        input_spans.extend(text_input_spans(
+            &app.connect_input,
+            Style::default().add_modifier(Modifier::BOLD),
+            None,
+            None,
+            inner_w.saturating_sub(12),
+        ));
+        f.render_widget(Paragraph::new(Line::from(input_spans)), input_area);
+    }
+
+    if list_area.height > 0 {
+        let inner_w = list_area.width as usize;
+        let max_name = targets
+            .iter()
+            .map(|t| sanitize_inline(&t.name).chars().count())
+            .max()
+            .unwrap_or(14);
+        let name_w = max_name.clamp(14, 18);
+        let visible = list_area.height as usize;
+        let start = if targets.len() <= visible {
+            0
+        } else {
+            cursor
+                .saturating_sub(visible.saturating_sub(1))
+                .min(targets.len().saturating_sub(visible))
+        };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (i, t) in targets.iter().enumerate().skip(start).take(visible) {
+            // No [n] index prefixes: digits are ordinary input (addresses
+            // start with digits), so [n] would advertise a shortcut that
+            // must not exist.
+            let marker = if i == cursor && app.connect_input.is_empty() {
+                bold("> ")
+            } else {
+                plain("  ")
+            };
+            let name = sanitize_inline(&t.name);
+            let name_disp = format!("{:<width$}", ellipsize_right(&name, name_w), width = name_w);
+            let ip_budget = inner_w.saturating_sub(2 + name_w + 1);
+            let ip_disp = ellipsize_right(&sanitize_inline(&t.ip), ip_budget);
+            lines.push(Line::from(vec![
+                marker,
+                plain(format!("{name_disp} ")),
+                dim(ip_disp, th),
+            ]));
+        }
+        f.render_widget(Paragraph::new(lines), list_area);
+    }
+
+    if footer_area.height > 0 {
+        let footer = ellipsize_right(
+            "[Enter] Connect   [Arrows] Select   [Esc]",
+            footer_area.width as usize,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(dim(footer, th))).alignment(Alignment::Left),
+            footer_area,
+        );
+    }
 }
 
 /// Focused single-input prompt (Add Robot Target / Save or Rename Preset / Set External Editor).
@@ -576,7 +660,7 @@ pub(super) fn draw_prompt(f: &mut Frame, app: &mut App) {
             };
             let lines = vec![
                 Line::from(dim(
-                    "IP/Team (e.g. \"Practice 10.99.86.2\" or \"118\"):",
+                    "Target (e.g. \"robot.local\", \"Bot 10.99.86.2\", \"118\"):",
                     th,
                 )),
                 Line::from(input_spans),
@@ -883,33 +967,94 @@ pub(super) fn draw_pick_target(f: &mut Frame, app: &mut App) {
     f.render_widget(Clear, area);
     f.buffer_mut().set_style(area, th.surface_style());
 
-    let mut lines = vec![Line::from(dim("select a target to remove", th))];
-    for (i, t) in targets.iter().enumerate() {
-        let name = sanitize_inline(&t.name).into_owned();
-        let ip = sanitize_inline(&t.ip).into_owned();
-        if i == app.picker_cursor {
-            lines.push(Line::from(vec![
-                bold("> "),
-                plain(name),
-                dim(format!("  {}", ip), th),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                plain("  "),
-                dim(name, th),
-                dim(format!("  {}", ip), th),
-            ]));
-        }
-    }
-    lines.push(Line::from(dim("[Enter] Remove   [j/k] Select   [Esc]", th)));
+    let list_h = area.height.saturating_sub(4) as usize;
+    let cursor = app.picker_cursor.min(targets.len().saturating_sub(1));
+    let scroll_ind = if targets.len() > list_h {
+        format!(" ({}/{})", cursor + 1, targets.len())
+    } else {
+        String::new()
+    };
+    let title = format!(" [REMOVE ROBOT TARGET]{} ", scroll_ind);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(th.border_grey))
         .style(th.surface_style())
-        .title(" [REMOVE ROBOT TARGET] ");
+        .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    f.render_widget(Paragraph::new(lines), inner);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+    let header_area = chunks[0];
+    let list_area = chunks[1];
+    let footer_area = chunks[2];
+
+    if header_area.height > 0 {
+        f.render_widget(
+            Paragraph::new(Line::from(dim("select a target to remove", th))),
+            header_area,
+        );
+    }
+
+    if list_area.height > 0 {
+        let inner_w = list_area.width as usize;
+        let max_name = targets
+            .iter()
+            .map(|t| sanitize_inline(&t.name).chars().count())
+            .max()
+            .unwrap_or(14);
+        let name_w = max_name.clamp(14, 18);
+        let visible = list_area.height as usize;
+        let start = if targets.len() <= visible {
+            0
+        } else {
+            cursor
+                .saturating_sub(visible.saturating_sub(1))
+                .min(targets.len().saturating_sub(visible))
+        };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (i, t) in targets.iter().enumerate().skip(start).take(visible) {
+            let clean_name = sanitize_inline(&t.name);
+            let name_disp = format!(
+                "{:<width$}",
+                ellipsize_right(&clean_name, name_w),
+                width = name_w
+            );
+            let ip_budget = inner_w.saturating_sub(2 + name_w + 1);
+            let ip_disp = ellipsize_right(&sanitize_inline(&t.ip), ip_budget);
+            if i == cursor {
+                lines.push(Line::from(vec![
+                    bold("> "),
+                    plain(format!("{name_disp} ")),
+                    dim(ip_disp, th),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    plain("  "),
+                    dim(format!("{name_disp} "), th),
+                    dim(ip_disp, th),
+                ]));
+            }
+        }
+        f.render_widget(Paragraph::new(lines), list_area);
+    }
+
+    if footer_area.height > 0 {
+        let footer = ellipsize_right(
+            "[Enter] Remove   [j/k] Select   [Esc]",
+            footer_area.width as usize,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(dim(footer, th))).alignment(Alignment::Left),
+            footer_area,
+        );
+    }
 }
 
 pub(super) fn draw_pick_preset(f: &mut Frame, app: &mut App) {
@@ -1021,8 +1166,15 @@ pub(super) fn draw_pick_option(f: &mut Frame, app: &mut App) {
             };
             for (i, opt) in opts.iter().enumerate().skip(start).take(visible) {
                 let is_active = app.chooser_active.as_deref() == Some(opt.as_str());
+                let is_pending = !is_active && app.chooser_pending.as_deref() == Some(opt.as_str());
                 let marker = if is_active { "* " } else { "  " };
-                let suffix = if is_active { " (active)" } else { "" };
+                let suffix = if is_active {
+                    " (active)"
+                } else if is_pending {
+                    " (pending)"
+                } else {
+                    ""
+                };
                 let opt_budget = inner_w.saturating_sub(4 + suffix.len());
                 let disp = ellipsize_right(&sanitize_inline(opt), opt_budget);
                 if i == cursor {
@@ -1038,7 +1190,7 @@ pub(super) fn draw_pick_option(f: &mut Frame, app: &mut App) {
                         ),
                         rev_themed(disp, th),
                     ];
-                    if is_active {
+                    if !suffix.is_empty() {
                         spans.push(rev_themed(suffix, th));
                     }
                     lines.push(Line::from(spans));
@@ -1057,6 +1209,8 @@ pub(super) fn draw_pick_option(f: &mut Frame, app: &mut App) {
                     ];
                     if is_active {
                         spans.push(dim(suffix, th));
+                    } else if is_pending {
+                        spans.push(muted(suffix, th));
                     }
                     lines.push(Line::from(spans));
                 }
@@ -1390,12 +1544,45 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
                 plain(ellipsize_left(&path_str, inner_w.saturating_sub(8))),
             ]),
             Line::from(link_spans),
-            Line::from(vec![
-                dim("ui:     ", th),
-                plain(ellipsize_right(&ui_summary, inner_w.saturating_sub(8))),
-            ]),
-            Line::from(""),
         ];
+        let wpilib_gen = app.effective_generation();
+        if app.connected && wpilib_gen != riont_store::store::WpilibGeneration::Unknown {
+            let platform = match wpilib_gen {
+                riont_store::store::WpilibGeneration::Wpilib2027 => "Systemcore",
+                riont_store::store::WpilibGeneration::Wpilib2026 => "roboRIO",
+                riont_store::store::WpilibGeneration::Unknown => unreachable!(),
+            };
+            let wpilib_part = match app.store.wpilib_version() {
+                Some(ver) => format!("WPILib {}", sanitize_inline(ver)),
+                None => match wpilib_gen {
+                    riont_store::store::WpilibGeneration::Wpilib2027 => "WPILib 2027".to_string(),
+                    riont_store::store::WpilibGeneration::Wpilib2026 => "WPILib 2026".to_string(),
+                    riont_store::store::WpilibGeneration::Unknown => unreachable!(),
+                },
+            };
+            let proto = if app.server_info.contains("NT4.1") {
+                Some("NT4.1")
+            } else if app.server_info.contains("NT4.0") {
+                Some("NT4.0")
+            } else if app.server_info.contains("NT4") {
+                Some("NT4")
+            } else {
+                None
+            };
+            let detail = match proto {
+                Some(p) => format!("{platform} ({wpilib_part} · {p})"),
+                None => format!("{platform} ({wpilib_part})"),
+            };
+            lines.push(Line::from(vec![
+                dim("robot:  ", th),
+                plain(ellipsize_right(&detail, inner_w.saturating_sub(8))),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            dim("ui:     ", th),
+            plain(ellipsize_right(&ui_summary, inner_w.saturating_sub(8))),
+        ]));
+        lines.push(Line::from(""));
 
         let targets_hdr = format!("targets ({})", cfg.saved_targets.len());
         let last_text = cfg
@@ -1445,10 +1632,12 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
             dim(ellipsize_right(&slot_summary, presets_budget), th),
         ]));
 
+        let (ssh_user, restart_cmd, auto_adapted) = app.effective_ssh_restart();
+        let auto_suffix = if auto_adapted { " (auto)" } else { "" };
         let sys_detail = format!(
-            "  ssh_user={}  restart_cmd={}",
-            sanitize_inline(&cfg.system.ssh_user),
-            sanitize_inline(&cfg.system.restart_cmd)
+            "  ssh_user={}{auto_suffix}  restart_cmd={}{auto_suffix}",
+            sanitize_inline(&ssh_user),
+            sanitize_inline(&restart_cmd)
         );
         lines.push(Line::from(vec![
             bold("system"),
@@ -1471,7 +1660,6 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
                 th,
             ),
         ]));
-        lines.push(Line::from(""));
         lines.push(Line::from(dim(
             ellipsize_right(
                 "press e for Settings Table · or 'Settings: Open Configuration'",
@@ -2180,16 +2368,24 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
                         ),
                         None => ("none".to_string(), Style::default().fg(th.muted), false),
                     },
-                    SettingsRow::SshUser => (
-                        sanitize_inline(&app.config.system.ssh_user).into_owned(),
-                        Style::default(),
-                        false,
-                    ),
-                    SettingsRow::RestartCmd => (
-                        sanitize_inline(&app.config.system.restart_cmd).into_owned(),
-                        Style::default(),
-                        false,
-                    ),
+                    SettingsRow::SshUser => {
+                        let (user, _, auto_adapted) = app.effective_ssh_restart();
+                        let text = if auto_adapted {
+                            format!("{} (auto)", sanitize_inline(&user))
+                        } else {
+                            sanitize_inline(&user).into_owned()
+                        };
+                        (text, Style::default(), false)
+                    }
+                    SettingsRow::RestartCmd => {
+                        let (_, cmd, auto_adapted) = app.effective_ssh_restart();
+                        let text = if auto_adapted {
+                            format!("{} (auto)", sanitize_inline(&cmd))
+                        } else {
+                            sanitize_inline(&cmd).into_owned()
+                        };
+                        (text, Style::default(), false)
+                    }
                     SettingsRow::OpenConfigFile => {
                         let path_raw = crate::config::Config::path().display().to_string();
                         (

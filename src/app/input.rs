@@ -5,6 +5,8 @@ use super::*;
 use crate::config::SavedTarget;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
+pub(crate) type ChooserInspectInfo = (ChooserKind, Option<String>, Option<String>, Option<String>);
+
 fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
     col >= r.x
         && col < r.x.saturating_add(r.width)
@@ -466,13 +468,7 @@ impl App {
             KeyCode::Enter => {
                 if let Some((path, is_topic)) = self.cursor_path() {
                     if is_topic {
-                        if let Some((dir, options, active)) = self.chooser_for_path(&path) {
-                            self.begin_pick_option(dir, options, active);
-                        } else if self.is_writable(&path) {
-                            self.begin_edit_topic(path);
-                        } else {
-                            self.toast(ToastKind::Error, "topic type not editable");
-                        }
+                        self.open_topic_action(path);
                     } else {
                         self.toggle_fold();
                     }
@@ -509,15 +505,19 @@ impl App {
             KeyCode::Char('e') => {
                 if let Some((path, is_topic)) = self.cursor_path() {
                     if is_topic {
-                        if let Some((dir, options, active)) = self.chooser_for_path(&path) {
-                            self.begin_pick_option(dir, options, active);
-                        } else if self.is_writable(&path) {
-                            self.begin_edit_topic(path);
+                        self.open_topic_action(path);
+                    } else if let Some((dir, kind, options, active, pending, default)) =
+                        self.chooser_for_dir_or_selected(&path)
+                    {
+                        self.begin_pick_option(dir, kind, options, active, pending, default);
+                    } else if let Some((value_topic, tune_topic, editable)) =
+                        self.robust_tunable_info(&path)
+                    {
+                        if !editable {
+                            self.toast(ToastKind::Warn, "topic is read-only");
                         } else {
-                            self.toast(ToastKind::Error, "topic type not editable");
+                            self.begin_edit_robust_tunable(value_topic, tune_topic);
                         }
-                    } else if let Some((dir, options, active)) = self.chooser_for_dir(&path) {
-                        self.begin_pick_option(dir, options, active);
                     }
                 }
             }
@@ -634,13 +634,7 @@ impl App {
                 if let Some(topic) =
                     self.with_watchlist_grouped(|g| g.get(c).map(|(t, _)| t.clone()))
                 {
-                    if let Some((dir, options, active)) = self.chooser_for_path(&topic) {
-                        self.begin_pick_option(dir, options, active);
-                    } else if self.is_writable(&topic) {
-                        self.begin_edit_topic(topic);
-                    } else {
-                        self.toast(ToastKind::Error, "topic type not editable");
-                    }
+                    self.open_topic_action(topic);
                 }
             }
             KeyCode::Char('i') => {
@@ -744,6 +738,35 @@ impl App {
         UiAction::None
     }
 
+    fn open_topic_action(&mut self, path: String) {
+        if let Some((dir, kind, options, active, pending, default)) = self.chooser_for_path(&path) {
+            self.begin_pick_option(dir, kind, options, active, pending, default);
+        } else if let Some((value_topic, tune_topic, editable)) = self.robust_tunable_info(&path) {
+            if !editable {
+                self.toast(ToastKind::Warn, "topic is read-only");
+            } else {
+                self.begin_edit_robust_tunable(value_topic, tune_topic);
+            }
+        } else if self.is_writable(&path) {
+            self.begin_edit_topic(path);
+        } else if lookup_store_topic(&self.store, &path)
+            .is_some_and(|(_, td)| td.data_type.is_writable())
+        {
+            self.toast(ToastKind::Warn, "topic is read-only");
+        } else {
+            self.toast(ToastKind::Error, "topic type not editable");
+        }
+    }
+
+    fn clear_edit_state(&mut self) {
+        self.edit_topic = None;
+        self.edit_source_topic = None;
+        self.edit_type_hint = None;
+        self.edit_retained = false;
+        self.edit_input.clear();
+        self.edit_error = None;
+    }
+
     fn begin_edit_topic(&mut self, topic: String) {
         let (resolved_topic, current_editable) = match lookup_store_topic(&self.store, &topic) {
             Some((k, t)) => (k.clone(), t.current.as_ref().map(|v| v.format_editable())),
@@ -751,6 +774,9 @@ impl App {
         };
         self.mode = Mode::Edit;
         self.edit_topic = Some(resolved_topic);
+        self.edit_source_topic = None;
+        self.edit_type_hint = None;
+        self.edit_retained = false;
         match current_editable {
             Some(s) => self.edit_input.set_selected(s),
             None => self.edit_input.clear(),
@@ -758,7 +784,40 @@ impl App {
         self.edit_error = None;
     }
 
-    fn publish_value(&mut self, topic: String, value: NtValue) -> UiAction {
+    fn begin_edit_robust_tunable(&mut self, value_topic: String, tune_topic: String) {
+        let (resolved_value_topic, value_editable, value_type_hint) =
+            match lookup_store_topic(&self.store, &value_topic) {
+                Some((k, t)) => (
+                    k.clone(),
+                    t.current.as_ref().map(|v| v.format_editable()),
+                    Some(t.data_type),
+                ),
+                None => (value_topic, None, None),
+            };
+        let (resolved_tune_topic, tune_editable) =
+            match lookup_store_topic(&self.store, &tune_topic) {
+                Some((k, t)) => (k.clone(), t.current.as_ref().map(|v| v.format_editable())),
+                None => (tune_topic, None),
+            };
+        let prefill = tune_editable.or(value_editable);
+        self.mode = Mode::Edit;
+        self.edit_topic = Some(resolved_tune_topic);
+        self.edit_source_topic = Some(resolved_value_topic);
+        self.edit_type_hint = value_type_hint;
+        self.edit_retained = true;
+        match prefill {
+            Some(s) => self.edit_input.set_selected(s),
+            None => self.edit_input.clear(),
+        }
+        self.edit_error = None;
+    }
+
+    fn publish_value_with_retained(
+        &mut self,
+        topic: String,
+        value: NtValue,
+        retained: bool,
+    ) -> UiAction {
         // Honesty: the client re-queues offline publishes for the next
         // successful session, so claiming "published" while disconnected would
         // be a lie the pit crew acts on. Warn that it is queued instead.
@@ -794,7 +853,7 @@ impl App {
         UiAction::Client(ClientCommand::Publish {
             topic,
             value,
-            retained: false,
+            retained,
         })
     }
 
@@ -802,32 +861,28 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
-                self.edit_topic = None;
-                self.edit_input.clear();
-                self.edit_error = None;
+                self.clear_edit_state();
             }
             KeyCode::Enter => {
                 let Some(topic) = self.edit_topic.clone() else {
                     self.mode = Mode::Normal;
+                    self.clear_edit_state();
                     return UiAction::None;
                 };
                 if self.edit_input.select_all {
                     self.mode = Mode::Normal;
-                    self.edit_topic = None;
-                    self.edit_input.clear();
-                    self.edit_error = None;
+                    self.clear_edit_state();
                     return UiAction::None;
                 }
-                match parse_value(
-                    self.edit_input.as_str(),
-                    lookup_store_topic(&self.store, &topic).map(|(_, t)| t.data_type),
-                ) {
+                let hint = self
+                    .edit_type_hint
+                    .or_else(|| lookup_store_topic(&self.store, &topic).map(|(_, t)| t.data_type));
+                match parse_value(self.edit_input.as_str(), hint) {
                     Ok(v) => {
+                        let retained = self.edit_retained;
                         self.mode = Mode::Normal;
-                        self.edit_topic = None;
-                        self.edit_input.clear();
-                        self.edit_error = None;
-                        return self.publish_value(topic, v);
+                        self.clear_edit_state();
+                        return self.publish_value_with_retained(topic, v, retained);
                     }
                     Err(e) => {
                         self.edit_error = Some(e);
@@ -844,82 +899,238 @@ impl App {
         UiAction::None
     }
 
-    fn chooser_for_dir(&self, dir: &str) -> Option<(String, Vec<String>, Option<String>)> {
+    #[allow(clippy::type_complexity)]
+    fn chooser_for_dir(
+        &self,
+        dir: &str,
+    ) -> Option<(
+        String,
+        ChooserKind,
+        Vec<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
         let dir_norm = dir.strip_prefix('/').unwrap_or(dir);
         if dir_norm.is_empty() {
             return None;
         }
         let (type_key, type_td) = lookup_store_topic(&self.store, &format!("{dir_norm}/.type"))?;
-        if !matches!(type_td.current.as_ref(), Some(NtValue::Str(s)) if s == "String Chooser") {
-            return None;
-        }
+        let kind = match type_td.current.as_ref() {
+            Some(NtValue::Str(s)) if s == "String Chooser" => ChooserKind::StringChooser,
+            Some(NtValue::Str(s)) if s == "Selectable" => ChooserKind::Selectable,
+            _ => return None,
+        };
         let (opts_key, opts_td) = lookup_store_topic(&self.store, &format!("{dir_norm}/options"))?;
         let options = match opts_td.current.as_ref() {
             Some(NtValue::StringArray(opts)) if !opts.is_empty() => opts.clone(),
             _ => return None,
         };
-        let active = ["selected", "active", "default"]
-            .into_iter()
-            .find_map(|leaf| {
-                let (_, td) = lookup_store_topic(&self.store, &format!("{dir_norm}/{leaf}"))?;
-                match td.current.as_ref() {
-                    Some(NtValue::Str(s)) => Some(s.clone()),
-                    _ => None,
-                }
-            });
+        let lookup_str = |leaf: &str| {
+            let (_, td) = lookup_store_topic(&self.store, &format!("{dir_norm}/{leaf}"))?;
+            match td.current.as_ref() {
+                Some(NtValue::Str(s)) => Some(s.clone()),
+                _ => None,
+            }
+        };
+        let default = lookup_str("default");
+        let (active, pending) = match kind {
+            ChooserKind::StringChooser => {
+                let active = ["selected", "active", "default"]
+                    .into_iter()
+                    .find_map(lookup_str);
+                (active, None)
+            }
+            ChooserKind::Selectable => {
+                let active = lookup_str("selected/value").or_else(|| default.clone());
+                let pending = lookup_str("selected/tune").filter(|s| !s.is_empty());
+                (active, pending)
+            }
+        };
         let has_leading_slash = type_key.starts_with('/')
             || opts_key.starts_with('/')
             || lookup_store_topic(&self.store, &format!("{dir_norm}/selected"))
+                .is_some_and(|(k, _)| k.starts_with('/'))
+            || lookup_store_topic(&self.store, &format!("{dir_norm}/selected/value"))
+                .is_some_and(|(k, _)| k.starts_with('/'))
+            || lookup_store_topic(&self.store, &format!("{dir_norm}/selected/tune"))
                 .is_some_and(|(k, _)| k.starts_with('/'));
         let canonical_dir = if has_leading_slash {
             format!("/{dir_norm}")
         } else {
             dir_norm.to_string()
         };
-        Some((canonical_dir, options, active))
+        Some((canonical_dir, kind, options, active, pending, default))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn chooser_for_dir_or_selected(
+        &self,
+        dir: &str,
+    ) -> Option<(
+        String,
+        ChooserKind,
+        Vec<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
+        if let Some(found) = self.chooser_for_dir(dir) {
+            return Some(found);
+        }
+        let norm = dir.strip_prefix('/').unwrap_or(dir);
+        let parent = norm.strip_suffix("/selected")?;
+        self.chooser_for_dir(parent)
+            .filter(|found| found.1 == ChooserKind::Selectable)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn chooser_for_member_topic(
+        &self,
+        path: &str,
+    ) -> Option<(
+        String,
+        ChooserKind,
+        Vec<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
+        let norm = path.strip_prefix('/').unwrap_or(path);
+        if let Some(parent) = norm
+            .strip_suffix("/selected/value")
+            .or_else(|| norm.strip_suffix("/selected/tune"))
+        {
+            if let Some(found) = self
+                .chooser_for_dir(parent)
+                .filter(|found| found.1 == ChooserKind::Selectable)
+            {
+                return Some(found);
+            }
+        }
+        let (parent, leaf) = norm.rsplit_once('/')?;
+        let found = self.chooser_for_dir(parent)?;
+        let matches_leaf = match found.1 {
+            ChooserKind::StringChooser => {
+                matches!(leaf, "selected" | "active" | "default" | "options")
+            }
+            ChooserKind::Selectable => matches!(leaf, "options" | "default"),
+        };
+        matches_leaf.then_some(found)
     }
 
     pub(crate) fn is_chooser_dir(&self, dir: &str) -> bool {
         self.chooser_for_dir(dir).is_some()
     }
 
-    pub(crate) fn is_chooser_topic(&self, path: &str) -> bool {
-        let norm = path.strip_prefix('/').unwrap_or(path);
-        let Some((parent, leaf)) = norm.rsplit_once('/') else {
+    pub(crate) fn is_chooser_selected_dir(&self, dir: &str) -> bool {
+        let norm = dir.strip_prefix('/').unwrap_or(dir);
+        let Some(parent) = norm.strip_suffix("/selected") else {
             return false;
         };
-        matches!(leaf, "selected" | "active" | "default" | "options")
-            && self.chooser_for_dir(parent).is_some()
+        matches!(
+            self.chooser_for_dir(parent),
+            Some((_, ChooserKind::Selectable, _, _, _, _))
+        )
     }
 
-    fn chooser_for_path(&self, path: &str) -> Option<(String, Vec<String>, Option<String>)> {
-        let norm = path.strip_prefix('/').unwrap_or(path);
-        if let Some((parent, leaf)) = norm.rsplit_once('/') {
-            if matches!(leaf, "selected" | "active" | "default" | "options") {
-                if let Some(found) = self.chooser_for_dir(parent) {
-                    return Some(found);
-                }
-            }
+    #[allow(clippy::type_complexity)]
+    fn chooser_for_path(
+        &self,
+        path: &str,
+    ) -> Option<(
+        String,
+        ChooserKind,
+        Vec<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
+        self.chooser_for_member_topic(path)
+            .or_else(|| self.chooser_for_dir_or_selected(path))
+    }
+
+    pub(crate) fn chooser_info_for_inspect(&self, path_or_dir: &str) -> Option<ChooserInspectInfo> {
+        let (_, kind, _, active, pending, default) = self.chooser_for_path(path_or_dir)?;
+        let pending = pending.filter(|p| !p.is_empty() && active.as_deref() != Some(p.as_str()));
+        Some((kind, active, pending, default))
+    }
+
+    pub(crate) fn robust_tunable_info(&self, path_or_dir: &str) -> Option<(String, String, bool)> {
+        if self.chooser_for_path(path_or_dir).is_some()
+            || self.is_chooser_dir(path_or_dir)
+            || self.is_chooser_selected_dir(path_or_dir)
+        {
+            return None;
         }
-        self.chooser_for_dir(norm)
+        let norm = path_or_dir.strip_prefix('/').unwrap_or(path_or_dir);
+        if norm.is_empty() {
+            return None;
+        }
+        let base = norm
+            .strip_suffix("/value")
+            .or_else(|| norm.strip_suffix("/tune"))
+            .unwrap_or(norm);
+        if base.is_empty() {
+            return None;
+        }
+        let (value_key, value_td) = lookup_store_topic(&self.store, &format!("{base}/value"))?;
+        if !value_td.robust {
+            return None;
+        }
+        let canonical_base = value_key.strip_suffix("/value").unwrap_or(base);
+        let tune_topic = lookup_store_topic(&self.store, &format!("{base}/tune"))
+            .map(|(k, _)| k.clone())
+            .unwrap_or_else(|| format!("{canonical_base}/tune"));
+        Some((value_key.clone(), tune_topic, value_td.is_editable()))
     }
 
-    fn begin_pick_option(&mut self, dir: String, options: Vec<String>, active: Option<String>) {
-        let cursor = active
+    pub(crate) fn is_topic_effectively_editable(&self, path: &str) -> bool {
+        if let Some((_, _, editable)) = self.robust_tunable_info(path) {
+            return editable;
+        }
+        lookup_store_topic(&self.store, path).is_some_and(|(_, td)| td.is_editable())
+    }
+
+    fn begin_pick_option(
+        &mut self,
+        dir: String,
+        kind: ChooserKind,
+        options: Vec<String>,
+        active: Option<String>,
+        pending: Option<String>,
+        default: Option<String>,
+    ) {
+        let pending = pending.filter(|p| !p.is_empty() && active.as_deref() != Some(p.as_str()));
+        let cursor = pending
             .as_deref()
-            .and_then(|a| options.iter().position(|o| o == a))
+            .and_then(|p| options.iter().position(|o| o == p))
+            .or_else(|| {
+                active
+                    .as_deref()
+                    .and_then(|a| options.iter().position(|o| o == a))
+            })
+            .or_else(|| {
+                default
+                    .as_deref()
+                    .and_then(|d| options.iter().position(|o| o == d))
+            })
             .unwrap_or(0);
         self.mode = Mode::PickOption;
         self.chooser_dir = Some(dir);
+        self.chooser_kind = Some(kind);
         self.chooser_options = options;
         self.chooser_active = active;
+        self.chooser_pending = pending;
         self.chooser_cursor = cursor;
     }
 
     fn clear_pick_option(&mut self) {
         self.chooser_dir = None;
+        self.chooser_kind = None;
         self.chooser_options.clear();
         self.chooser_active = None;
+        self.chooser_pending = None;
         self.chooser_cursor = 0;
     }
 
@@ -944,14 +1155,19 @@ impl App {
             }
             KeyCode::Enter => {
                 let dir = self.chooser_dir.clone();
+                let kind = self.chooser_kind.unwrap_or(ChooserKind::StringChooser);
                 let opt = self.chooser_options.get(self.chooser_cursor).cloned();
                 self.mode = Mode::Normal;
                 self.clear_pick_option();
                 if let (Some(dir), Some(opt)) = (dir, opt) {
-                    let topic = lookup_store_topic(&self.store, &format!("{dir}/selected"))
+                    let (leaf, retained) = match kind {
+                        ChooserKind::StringChooser => ("selected", false),
+                        ChooserKind::Selectable => ("selected/tune", true),
+                    };
+                    let topic = lookup_store_topic(&self.store, &format!("{dir}/{leaf}"))
                         .map(|(k, _)| k.clone())
-                        .unwrap_or_else(|| format!("{dir}/selected"));
-                    return self.publish_value(topic, NtValue::Str(opt));
+                        .unwrap_or_else(|| format!("{dir}/{leaf}"));
+                    return self.publish_value_with_retained(topic, NtValue::Str(opt), retained);
                 }
             }
             _ => {}
@@ -1062,6 +1278,8 @@ impl App {
         // explicit pins simply show "-" until re-announced (or forever for
         // topics this robot never has — acceptable, visible as a dead card).
         self.store.clear();
+        self.clear_pick_option();
+        self.clear_edit_state();
         self.fms_red = None;
         self.reconcile_deadline = None;
         self.reconcile_max_deadline = None;
@@ -1119,7 +1337,8 @@ impl App {
                                 let name = if input.parse::<u32>().is_ok() {
                                     format!("Team {}", input)
                                 } else {
-                                    format!("Host {}", addr)
+                                    let host = riont_nt4::split_target_host_port(&addr).0;
+                                    format!("Host {}", host)
                                 };
                                 (name, addr)
                             }
@@ -1252,6 +1471,12 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.picker_cursor = self.picker_cursor.saturating_sub(1);
             }
+            KeyCode::Char('g') => {
+                self.picker_cursor = 0;
+            }
+            KeyCode::Char('G') => {
+                self.picker_cursor = targets.len().saturating_sub(1);
+            }
             KeyCode::Enter => {
                 if let Some(t) = targets.get(self.picker_cursor).cloned() {
                     self.config.saved_targets.retain(|x| x.ip != t.ip);
@@ -1346,10 +1571,6 @@ impl App {
     }
 
     fn is_writable(&self, topic: &str) -> bool {
-        self.store
-            .topics
-            .get(topic)
-            .map(|t| t.data_type.is_writable())
-            .unwrap_or(false)
+        lookup_store_topic(&self.store, topic).is_some_and(|(_, td)| td.is_editable())
     }
 }

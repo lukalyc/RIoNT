@@ -30,7 +30,7 @@ pub(super) fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, now: std::time:
     let th = &app.theme;
     let hud_style = th.hud_style();
     f.buffer_mut().set_style(area, hud_style);
-    let ip = sanitize_inline(app.target.split(':').next().unwrap_or(&app.target)).into_owned();
+    let ip = sanitize_inline(&format_hud_target(&app.target)).into_owned();
     let comm = if app.connected {
         Span::styled(
             format!("CONNECTED ({})", ip),
@@ -323,6 +323,23 @@ fn fmt_hms(total_secs: u64) -> String {
         (total_secs / 60) % 60,
         total_secs % 60
     )
+}
+
+/// Format the HUD target label: strip IPv6 brackets and hide ports except
+/// Systemcore System Server (`6810`) so non-6810 targets keep the exact HUD
+/// width budget.
+fn format_hud_target(target: &str) -> String {
+    let (host, port) = riont_nt4::split_target_host_port(target);
+    match port {
+        Some(p @ 6810) => {
+            if host.contains(':') {
+                format!("[{host}]:{p}")
+            } else {
+                format!("{host}:{p}")
+            }
+        }
+        _ => host.to_string(),
+    }
 }
 
 /// Humanized Δ since last change: `20ms`, `14.2s`, `3.4m`, `1.2h`.

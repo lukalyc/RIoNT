@@ -1,7 +1,7 @@
 //! Application state + vim-style input handling. Pure logic, no rendering.
 
 use riont_nt4::ClientCommand;
-use riont_store::store::{NtValue, Store};
+use riont_store::store::{ChooserKind, NtType, NtValue, Store, WpilibGeneration};
 use std::collections::HashSet;
 
 mod helpers;
@@ -318,6 +318,9 @@ pub struct App {
     pub search_matches: Vec<String>,
     pub search_cursor: usize,
     pub edit_topic: Option<String>,
+    pub(crate) edit_source_topic: Option<String>,
+    pub(crate) edit_type_hint: Option<NtType>,
+    pub(crate) edit_retained: bool,
     pub edit_input: TextInput,
     pub edit_error: Option<String>,
     pub connect_input: TextInput,
@@ -343,10 +346,12 @@ pub struct App {
     pub theme_matches: Vec<usize>,
     pub theme_cursor: usize,
     pub theme_preview_saved: Option<(crate::ui::theme::Theme, u64)>,
-    /// `String Chooser` picker state (`Mode::PickOption`).
+    /// Chooser picker state (`Mode::PickOption`: `String Chooser` / `Selectable`).
     pub chooser_dir: Option<String>,
+    pub(crate) chooser_kind: Option<ChooserKind>,
     pub chooser_options: Vec<String>,
     pub chooser_active: Option<String>,
+    pub(crate) chooser_pending: Option<String>,
     pub chooser_cursor: usize,
     /// Full-value inspection modal state (`Mode::ValueView`).
     pub value_view_topic: Option<String>,
@@ -366,8 +371,10 @@ pub struct App {
     /// Pose-trail dots on field cards (palette `Field: Toggle Trail`).
     pub show_pose_trail: bool,
 
-    /// Alliance color source: `FMSInfo/IsRedAlliance` (exact topic). None
-    /// while the topic is absent — field cards then use a neutral color.
+    /// Alliance color source: `DriverStation/AllianceStationID`,
+    /// `DriverStation/IsRedAlliance`, or `FMSInfo/IsRedAlliance` (in priority
+    /// order). None while absent or unknown (station ID 0) — field cards
+    /// then use a neutral color.
     pub fms_red: Option<bool>,
 
     /// Topic shown in the enlarged field view (Mode::FieldView).
@@ -480,6 +487,9 @@ impl App {
             search_matches: Vec::new(),
             search_cursor: 0,
             edit_topic: None,
+            edit_source_topic: None,
+            edit_type_hint: None,
+            edit_retained: false,
             edit_input: TextInput::new(),
             edit_error: None,
             connect_input: TextInput::new(),
@@ -500,8 +510,10 @@ impl App {
             theme_cursor: 0,
             theme_preview_saved: None,
             chooser_dir: None,
+            chooser_kind: None,
             chooser_options: Vec::new(),
             chooser_active: None,
+            chooser_pending: None,
             chooser_cursor: 0,
             value_view_topic: None,
             value_view_scroll: 0,
@@ -675,14 +687,79 @@ impl App {
     // Update intake (from client task)
     // ------------------------------------------------------------------
 
+    pub(crate) fn effective_generation(&self) -> WpilibGeneration {
+        let store_gen = self.store.wpilib_generation();
+        if store_gen != WpilibGeneration::Unknown {
+            store_gen
+        } else {
+            helpers::infer_generation_from_target(&self.target)
+        }
+    }
+
+    pub(crate) fn effective_ssh_restart(&self) -> (String, String, bool) {
+        let is_2027 = self.effective_generation() == WpilibGeneration::Wpilib2027;
+        let raw_user = self.config.system.ssh_user.trim();
+        let (user, user_adapted) = if is_2027
+            && (raw_user.is_empty()
+                || raw_user.eq_ignore_ascii_case("auto")
+                || raw_user == crate::config::ROBORIO_SSH_USER)
+        {
+            (crate::config::SYSTEMCORE_SSH_USER.to_string(), true)
+        } else if !is_2027 && (raw_user.is_empty() || raw_user.eq_ignore_ascii_case("auto")) {
+            (crate::config::ROBORIO_SSH_USER.to_string(), false)
+        } else {
+            (raw_user.to_string(), false)
+        };
+
+        let raw_cmd = self.config.system.restart_cmd.trim();
+        let (cmd, cmd_adapted) = if is_2027
+            && (raw_cmd.is_empty()
+                || raw_cmd.eq_ignore_ascii_case("auto")
+                || raw_cmd == crate::config::ROBORIO_RESTART_CMD)
+        {
+            (crate::config::SYSTEMCORE_RESTART_CMD.to_string(), true)
+        } else if !is_2027 && (raw_cmd.is_empty() || raw_cmd.eq_ignore_ascii_case("auto")) {
+            (crate::config::ROBORIO_RESTART_CMD.to_string(), false)
+        } else {
+            (raw_cmd.to_string(), false)
+        };
+
+        (user, cmd, user_adapted || cmd_adapted)
+    }
+
+    fn refresh_fms_red(&mut self) {
+        if let Some((_, td)) = lookup_store_topic(&self.store, "DriverStation/AllianceStationID") {
+            if let Some(NtValue::Int(id)) = td.current.as_ref() {
+                self.fms_red = match *id {
+                    1..=3 => Some(true),
+                    4..=6 => Some(false),
+                    _ => None,
+                };
+                return;
+            }
+        }
+        if let Some((_, td)) = lookup_store_topic(&self.store, "DriverStation/IsRedAlliance") {
+            if let Some(NtValue::Boolean(b)) = td.current.as_ref() {
+                self.fms_red = Some(*b);
+                return;
+            }
+        }
+        if let Some((_, td)) = lookup_store_topic(&self.store, "FMSInfo/IsRedAlliance") {
+            if let Some(NtValue::Boolean(b)) = td.current.as_ref() {
+                self.fms_red = Some(*b);
+                return;
+            }
+        }
+        self.fms_red = None;
+    }
+
     pub fn apply_values(&mut self, batch: Vec<(String, NtValue, u64)>, now: std::time::Instant) {
+        let mut fms_dirty = false;
         for (name, v, ts) in batch {
-            // Alliance color for field cards: exact FMS topic, per spec —
-            // never inferred from pose topic names. None = neutral (bench).
-            if name == "FMSInfo/IsRedAlliance" {
-                if let NtValue::Boolean(b) = v {
-                    self.fms_red = Some(b);
-                }
+            // Alliance color for field cards: exact DS/FMS topics, never
+            // inferred from pose topic names. None = neutral (bench).
+            if is_fms_alliance_topic(&name) {
+                fms_dirty = true;
             }
             if self.reconcile_deadline.is_some() {
                 self.session_announced.insert(name.clone());
@@ -691,6 +768,9 @@ impl App {
             if is_new && self.reconcile_deadline.is_some() {
                 self.last_announce_at = Some(now);
             }
+        }
+        if fms_dirty {
+            self.refresh_fms_red();
         }
     }
 
@@ -702,8 +782,8 @@ impl App {
     }
 
     pub fn clear_fms_if_removed(&mut self, name: &str) {
-        if name == "FMSInfo/IsRedAlliance" {
-            self.fms_red = None;
+        if is_fms_alliance_topic(name) {
+            self.refresh_fms_red();
         }
     }
 
@@ -746,9 +826,15 @@ impl App {
             .filter(|k| !announced.contains(*k))
             .cloned()
             .collect();
+        let mut fms_dirty = false;
         for name in stale {
-            self.clear_fms_if_removed(&name);
             self.store.remove_topic(&name);
+            if is_fms_alliance_topic(&name) {
+                fms_dirty = true;
+            }
+        }
+        if fms_dirty {
+            self.refresh_fms_red();
         }
         if self.store.topics.len() != before {
             self.bump_topology_gen();
@@ -979,6 +1065,14 @@ pub(crate) fn is_internal_topic(topic: &str) -> bool {
         .unwrap_or(topic)
         .split('/')
         .any(|seg| seg.starts_with('.') || seg.starts_with('$'))
+}
+
+fn is_fms_alliance_topic(name: &str) -> bool {
+    let norm = name.strip_prefix('/').unwrap_or(name);
+    matches!(
+        norm,
+        "DriverStation/AllianceStationID" | "DriverStation/IsRedAlliance" | "FMSInfo/IsRedAlliance"
+    )
 }
 
 pub(super) fn next_field_map_gen() -> u64 {

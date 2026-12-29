@@ -28,6 +28,11 @@ pub struct SavedTarget {
     pub ip: String,
 }
 
+pub const ROBORIO_SSH_USER: &str = "admin";
+pub const ROBORIO_RESTART_CMD: &str = "/usr/local/frc/bin/frcRunRobot.sh restart";
+pub const SYSTEMCORE_SSH_USER: &str = "systemcore";
+pub const SYSTEMCORE_RESTART_CMD: &str = "sudo systemctl restart robot";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SystemSettings {
     pub ssh_user: String,
@@ -39,8 +44,8 @@ pub struct SystemSettings {
 impl Default for SystemSettings {
     fn default() -> Self {
         SystemSettings {
-            ssh_user: "admin".into(),
-            restart_cmd: "/usr/local/frc/bin/frcRunRobot.sh restart".into(),
+            ssh_user: ROBORIO_SSH_USER.into(),
+            restart_cmd: ROBORIO_RESTART_CMD.into(),
             editor: None,
         }
     }
@@ -217,7 +222,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// Default config when no file exists: the two common bench targets.
+    /// Default config when no file exists: common simulation, Systemcore, and roboRIO bench targets.
     pub fn with_defaults() -> Self {
         Config {
             last_target: None,
@@ -228,8 +233,25 @@ impl Config {
                     ip: "127.0.0.1:5810".into(),
                 },
                 SavedTarget {
-                    name: "USB Tether".into(),
-                    ip: "172.22.11.2".into(),
+                    name: "Systemcore".into(),
+                    ip: "robot.local:5810".into(),
+                },
+                SavedTarget {
+                    name: "Systemcore USB".into(),
+                    ip: if cfg!(target_os = "windows") {
+                        "172.26.0.1:5810"
+                    } else {
+                        "172.27.0.1:5810"
+                    }
+                    .into(),
+                },
+                SavedTarget {
+                    name: "Systemcore Wi-Fi".into(),
+                    ip: "172.30.0.1:5810".into(),
+                },
+                SavedTarget {
+                    name: "roboRIO USB".into(),
+                    ip: "172.22.11.2:5810".into(),
                 },
             ],
             presets: std::collections::BTreeMap::new(),
@@ -339,7 +361,11 @@ impl Config {
     pub fn picker_targets(&self) -> Vec<SavedTarget> {
         let mut v = self.saved_targets.clone();
         if let Some(last) = &self.last_target {
-            if let Some(pos) = v.iter().position(|t| &t.ip == last) {
+            let last_norm = riont_nt4::normalize_target_port(last);
+            if let Some(pos) = v
+                .iter()
+                .position(|t| riont_nt4::normalize_target_port(&t.ip) == last_norm)
+            {
                 let t = v.remove(pos);
                 v.insert(0, t);
             }
@@ -635,5 +661,83 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize");
         let parsed: Config = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed.system.editor.as_deref(), Some("code --wait"));
+    }
+
+    #[test]
+    fn default_saved_targets_and_system_settings_preserve_compat() {
+        let cfg = Config::with_defaults();
+        assert_eq!(cfg.system.ssh_user, ROBORIO_SSH_USER);
+        assert_eq!(cfg.system.restart_cmd, ROBORIO_RESTART_CMD);
+        assert_eq!(cfg.system.editor, None);
+
+        let expected_sc_usb = if cfg!(target_os = "windows") {
+            "172.26.0.1:5810"
+        } else {
+            "172.27.0.1:5810"
+        };
+        assert_eq!(
+            cfg.saved_targets,
+            vec![
+                SavedTarget {
+                    name: "Simulation".into(),
+                    ip: "127.0.0.1:5810".into(),
+                },
+                SavedTarget {
+                    name: "Systemcore".into(),
+                    ip: "robot.local:5810".into(),
+                },
+                SavedTarget {
+                    name: "Systemcore USB".into(),
+                    ip: expected_sc_usb.into(),
+                },
+                SavedTarget {
+                    name: "Systemcore Wi-Fi".into(),
+                    ip: "172.30.0.1:5810".into(),
+                },
+                SavedTarget {
+                    name: "roboRIO USB".into(),
+                    ip: "172.22.11.2:5810".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn picker_targets_promotes_mru_with_normalized_ports() {
+        let mut cfg = Config::with_defaults();
+        cfg.saved_targets = vec![
+            SavedTarget {
+                name: "Sim".into(),
+                ip: "127.0.0.1:5810".into(),
+            },
+            SavedTarget {
+                name: "Legacy USB".into(),
+                ip: "172.22.11.2".into(),
+            },
+            SavedTarget {
+                name: "Systemcore".into(),
+                ip: "robot.local:5810".into(),
+            },
+            SavedTarget {
+                name: "IPv6".into(),
+                ip: "::1".into(),
+            },
+        ];
+
+        // Saved without port, last_target has explicit default port.
+        cfg.last_target = Some("172.22.11.2:5810".into());
+        assert_eq!(cfg.picker_targets()[0].name, "Legacy USB");
+
+        // Saved with explicit default port, last_target omits port.
+        cfg.last_target = Some("robot.local".into());
+        assert_eq!(cfg.picker_targets()[0].name, "Systemcore");
+
+        // Bare IPv6 saved target matches bracketed last_target with default port.
+        cfg.last_target = Some("[::1]:5810".into());
+        assert_eq!(cfg.picker_targets()[0].name, "IPv6");
+
+        // Explicit non-default port does not match :5810 saved target.
+        cfg.last_target = Some("172.22.11.2:6810".into());
+        assert_eq!(cfg.picker_targets()[0].name, "Sim");
     }
 }

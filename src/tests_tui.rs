@@ -4213,7 +4213,7 @@ fn edit_long_topic_keeps_input_and_hints_visible_and_add_target_layout() {
     assert_eq!(rect.height, 6);
     let prompt_text = prompt_lines.join("\n");
     assert!(
-        prompt_text.contains("IP/Team (e.g. \"Practice 10.99.86.2\" or \"118\"):"),
+        prompt_text.contains("Target (e.g. \"robot.local\", \"Bot 10.99.86.2\", \"118\"):"),
         "{prompt_text}"
     );
     assert!(
@@ -6520,4 +6520,573 @@ fn settings_table_mouse_scroll_and_responsive_borders() {
     let _ = zero.render();
     assert!(zero.app.layout.overlay_rect.is_none());
     assert!(zero.app.layout.settings_table_row_rects.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// WPILib 2027 / Systemcore seamless TUI support
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hud_formats_ipv6_and_non_default_ports() {
+    for (target, expected_addr) in [
+        ("[::1]:5810", "::1"),
+        ("172.27.0.1:6810", "172.27.0.1:6810"),
+        ("[::1]:6810", "[::1]:6810"),
+    ] {
+        let mut t = Tui::new();
+        t.app.target = target.into();
+        t.app.set_connected(target.into());
+        let l0 = t.render().remove(0);
+        assert!(
+            l0.contains(&format!("[CONNECTED ({expected_addr})]")),
+            "target={target}: {l0}"
+        );
+        assert!(
+            !l0.contains("[Systemcore]"),
+            "unexpected [Systemcore] badge for {target}: {l0}"
+        );
+        assert!(
+            !l0.contains("Systemcore"),
+            "unexpected Systemcore label for {target}: {l0}"
+        );
+    }
+
+    let mut offline = Tui::new();
+    offline.app.target = "[::1]:6810".into();
+    offline.app.set_disconnected();
+    let l0 = offline.render().remove(0);
+    assert!(l0.contains("DISCONNECTED"), "{l0}");
+    assert!(l0.contains("[::1]:6810"), "{l0}");
+    assert!(!l0.contains("Systemcore"), "{l0}");
+}
+
+#[test]
+fn connect_picker_scrolls_aligns_and_settings_view_fits_90x20() {
+    use crate::config::{Config, SavedTarget};
+
+    let sys_usb_ip = if cfg!(target_os = "windows") {
+        "172.26.0.1:5810"
+    } else {
+        "172.27.0.1:5810"
+    };
+    let expected_defaults = [
+        ("Simulation", "127.0.0.1:5810"),
+        ("Systemcore", "robot.local:5810"),
+        ("Systemcore USB", sys_usb_ip),
+        ("Systemcore Wi-Fi", "172.30.0.1:5810"),
+        ("roboRIO USB", "172.22.11.2:5810"),
+    ];
+
+    let defaults = Config::with_defaults();
+    assert_eq!(defaults.saved_targets.len(), expected_defaults.len());
+    for (got, (name, ip)) in defaults.saved_targets.iter().zip(expected_defaults) {
+        assert_eq!(got.name, name);
+        assert_eq!(got.ip, ip);
+    }
+
+    // Connect picker aligns IP columns across all 5 defaults (including Systemcore Wi-Fi).
+    let mut t = Tui::with_size(90, 20);
+    t.key(KeyCode::Char('c'));
+    assert_eq!(t.app.mode, Mode::Connect);
+    let lines = t.render();
+    let ov = t.app.layout.overlay_rect.expect("connect overlay");
+    assert_overlay_borders_intact(&lines, ov, 90);
+    let mut ip_cols = Vec::new();
+    for (name, ip) in expected_defaults {
+        let row = lines
+            .iter()
+            .find(|l| l.contains(name) && l.contains(ip))
+            .unwrap_or_else(|| panic!("missing row for {name} / {ip}:\n{}", lines.join("\n")));
+        let name_end_byte = row.find(name).expect("name") + name.len();
+        let ip_byte = row.find(ip).expect("ip");
+        assert!(
+            ip_byte > name_end_byte,
+            "missing gap between {name} and {ip}: {row}"
+        );
+        ip_cols.push(row[..ip_byte].chars().count());
+    }
+    assert!(
+        ip_cols.iter().all(|&col| col == ip_cols[0]),
+        "unaligned IP columns {ip_cols:?}:\n{}",
+        lines.join("\n")
+    );
+
+    // Scrolling in Connect picker with >11 targets on 90x20 brings the last target into view.
+    t.app.config.saved_targets = (0..15)
+        .map(|i| SavedTarget {
+            name: format!("Target{i:02}"),
+            ip: format!("10.99.86.{}:5810", i + 2),
+        })
+        .collect();
+    t.app.connect_cursor = 0;
+    for _ in 0..14 {
+        t.key(KeyCode::Down);
+    }
+    assert_eq!(t.app.connect_cursor, 14);
+    let scrolled_lines = t.render();
+    let scrolled_ov = t.app.layout.overlay_rect.expect("scrolled connect overlay");
+    assert_overlay_borders_intact(&scrolled_lines, scrolled_ov, 90);
+    let scrolled_text = scrolled_lines.join("\n");
+    assert!(scrolled_text.contains("Target14"), "{scrolled_text}");
+    assert!(!scrolled_text.contains("Target00"), "{scrolled_text}");
+    assert!(scrolled_text.contains("[Enter] Connect"), "{scrolled_text}");
+
+    // PickTarget supports g/G jumps.
+    t.app.mode = Mode::PickTarget;
+    t.app.picker_cursor = 0;
+    t.key(KeyCode::Char('G'));
+    assert_eq!(t.app.picker_cursor, 14);
+    t.key(KeyCode::Char('g'));
+    assert_eq!(t.app.picker_cursor, 0);
+
+    // SettingsView at 90x20 shows the Settings Table hint without scrolling even with 5 defaults.
+    let mut sv = Tui::with_size(90, 20);
+    sv.app.mode = Mode::SettingsView;
+    let sv_lines = sv.render();
+    let sv_ov = sv.app.layout.overlay_rect.expect("settings overlay");
+    assert_overlay_borders_intact(&sv_lines, sv_ov, 90);
+    assert_eq!(sv.app.settings_scroll, 0);
+    let sv_text = sv_lines.join("\n");
+    assert!(sv_text.contains("press e for Settings Table"), "{sv_text}");
+}
+
+#[test]
+fn selectable_chooser_two_level_trigger_and_retained_publish() {
+    let mut t = Tui::with_size(120, 24);
+    t.connect();
+    t.feed(vec![
+        (
+            "SmartDashboard/Auto/.type",
+            NtValue::Str("Selectable".into()),
+        ),
+        (
+            "SmartDashboard/Auto/options",
+            NtValue::StringArray(vec!["Left".into(), "Center".into(), "Right".into()]),
+        ),
+        (
+            "SmartDashboard/Auto/selected/value",
+            NtValue::Str("Left".into()),
+        ),
+        (
+            "SmartDashboard/Auto/selected/tune",
+            NtValue::Str("Right".into()),
+        ),
+    ]);
+    t.app.expanded.insert("SmartDashboard".into());
+    t.app.expanded.insert("SmartDashboard/Auto".into());
+    t.app.expanded.insert("SmartDashboard/Auto/selected".into());
+    t.app.bump_topology_gen();
+
+    // [chooser] appears ONLY on the Selectable root directory, never on `selected/`.
+    let lines = t.render();
+    let auto_row = lines
+        .iter()
+        .find(|l| l.contains("Auto ("))
+        .unwrap_or_else(|| panic!("Auto folder row missing:\n{}", lines.join("\n")));
+    assert!(auto_row.contains("[chooser]"), "{auto_row}");
+    let selected_row = lines
+        .iter()
+        .find(|l| l.contains("selected ("))
+        .unwrap_or_else(|| panic!("selected folder row missing:\n{}", lines.join("\n")));
+    assert!(!selected_row.contains("[chooser]"), "{selected_row}");
+    assert!(t.app.is_chooser_dir("SmartDashboard/Auto"));
+    assert!(!t.app.is_chooser_dir("SmartDashboard/Auto/selected"));
+
+    let auto_idx = t
+        .app
+        .with_tree_rows(|rows| {
+            rows.iter()
+                .position(|r| !r.is_topic && r.path == "SmartDashboard/Auto")
+        })
+        .expect("missing SmartDashboard/Auto row");
+    t.app.focus = Focus::Tree;
+    t.app.tree_cursor = auto_idx;
+    let inspect_text = t.text();
+    assert!(
+        inspect_text.contains("Active:") && inspect_text.contains("Left"),
+        "{inspect_text}"
+    );
+    assert!(
+        inspect_text.contains("Pending:") && inspect_text.contains("Right"),
+        "{inspect_text}"
+    );
+
+    let triggers = [
+        ("SmartDashboard/Auto", false),
+        ("SmartDashboard/Auto/selected", false),
+        ("SmartDashboard/Auto/selected/value", true),
+        ("SmartDashboard/Auto/selected/tune", true),
+    ];
+    for (idx, (path, is_topic)) in triggers.iter().enumerate() {
+        let row_idx = t
+            .app
+            .with_tree_rows(|rows| {
+                rows.iter()
+                    .position(|r| r.is_topic == *is_topic && r.path == *path)
+            })
+            .unwrap_or_else(|| panic!("missing tree row for {path}"));
+        t.app.focus = Focus::Tree;
+        t.app.tree_cursor = row_idx;
+        t.key(KeyCode::Char('e'));
+        assert_eq!(t.app.mode, Mode::PickOption, "trigger failed for {path}");
+        let modal = t.text();
+        assert!(modal.contains("* Left (active)"), "{modal}");
+        assert!(modal.contains("Right (pending)"), "{modal}");
+        if idx + 1 < triggers.len() {
+            t.key(KeyCode::Esc);
+            assert_eq!(t.app.mode, Mode::Normal);
+        }
+    }
+
+    // Move to "Center" and confirm retained publish to <dir>/selected/tune.
+    t.key(KeyCode::Char('g'));
+    t.key(KeyCode::Char('j'));
+    let action = t.key(KeyCode::Enter);
+    match action {
+        UiAction::Client(ClientCommand::Publish {
+            topic,
+            value,
+            retained,
+        }) => {
+            assert_eq!(topic, "SmartDashboard/Auto/selected/tune");
+            assert_eq!(value, NtValue::Str("Center".into()));
+            assert!(retained);
+        }
+        other => panic!("expected retained Publish to selected/tune, got {other:?}"),
+    }
+    assert_eq!(t.app.mode, Mode::Normal);
+}
+
+#[test]
+fn robust_tunable_edits_tune_with_value_type_hint_and_mutable_false_blocks() {
+    use crate::app::ToastKind;
+
+    let mut t = Tui::with_size(100, 24);
+    t.connect();
+    t.feed(vec![
+        ("Drive/kP/value", NtValue::Double(0.25)),
+        ("Sensors/Battery", NtValue::Double(12.4)),
+        ("Arr/Nums", NtValue::DoubleArray(vec![1.0, 2.0])),
+    ]);
+    t.app
+        .store
+        .set_topic_tunable_flags("Drive/kP/value", Some(Some(true)), Some(Some(true)));
+    t.app
+        .store
+        .set_topic_tunable_flags("Sensors/Battery", Some(Some(false)), Some(Some(false)));
+    assert!(!t.app.store.topics.contains_key("Drive/kP/tune"));
+
+    // Editing robust <base>/value publishes <base>/tune with value's Double type hint and retained=true.
+    t.jump("Drive/kP/value");
+    t.key(KeyCode::Char('e'));
+    assert_eq!(t.app.mode, Mode::Edit);
+    t.type_str("1");
+    let action = t.key(KeyCode::Enter);
+    match action {
+        UiAction::Client(ClientCommand::Publish {
+            topic,
+            value,
+            retained,
+        }) => {
+            assert_eq!(topic, "Drive/kP/tune");
+            assert_eq!(value, NtValue::Double(1.0));
+            assert!(retained);
+        }
+        other => panic!("expected retained Double publish to Drive/kP/tune, got {other:?}"),
+    }
+    assert_eq!(
+        t.app.store.topics["Drive/kP/value"].current,
+        Some(NtValue::Double(0.25))
+    );
+
+    // mutable: Some(false) shows read-only in INSPECT, renders dim tag, and warns on e.
+    t.jump("Sensors/Battery");
+    let inspect_text = t.text();
+    assert!(inspect_text.contains("read-only"), "{inspect_text}");
+    t.key(KeyCode::Char('e'));
+    assert_eq!(t.app.mode, Mode::Normal);
+    let ro_toast = t.app.toasts.last().expect("read-only toast");
+    assert_eq!(ro_toast.kind, ToastKind::Warn);
+    assert_eq!(ro_toast.msg, "topic is read-only");
+
+    // Non-scalar topic still reports "topic type not editable".
+    t.jump("Arr/Nums");
+    t.key(KeyCode::Char('e'));
+    assert_eq!(t.app.mode, Mode::Normal);
+    let ns_toast = t.app.toasts.last().expect("non-scalar toast");
+    assert_eq!(ns_toast.kind, ToastKind::Error);
+    assert_eq!(ns_toast.msg, "topic type not editable");
+
+    // Check unselected tree row type tag colors: dim for mutable=false, ok for editable value.
+    let tag_fgs = |t: &mut Tui, needle: &str| -> Vec<ratatui::style::Color> {
+        let lines = t.render();
+        let (y, line) = lines
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.contains(needle) && l.contains("[double]"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "row containing {needle:?} and [double] not found:\n{}",
+                    lines.join("\n")
+                )
+            });
+        let col = line[..line.find("[double]").expect("[double]")]
+            .chars()
+            .count();
+        let buf = t.term.backend().buffer();
+        let bw = buf.area.width as usize;
+        (col..col + "[double]".len())
+            .map(|x| buf.content[y * bw + x].fg)
+            .collect()
+    };
+    let ro_fgs = tag_fgs(&mut t, "Battery");
+    assert!(
+        ro_fgs.iter().all(|&fg| fg == t.app.theme.muted),
+        "expected dim tag for mutable=false: {ro_fgs:?}"
+    );
+    let rw_fgs = tag_fgs(&mut t, "value");
+    assert!(
+        rw_fgs.iter().all(|&fg| fg == t.app.theme.ok),
+        "expected green tag for editable robust value: {rw_fgs:?}"
+    );
+}
+
+#[test]
+fn field_2027_center_origin_limelight_exclusion_single_pose_array_and_retarget_reset() {
+    use riont_store::store::WpilibGeneration;
+
+    let mut t = Tui::with_size(120, 36);
+    t.connect();
+    t.feed(vec![(
+        "Robot/WPILibVersion",
+        NtValue::Str("2027.1-1.0-beta".into()),
+    )]);
+    assert_eq!(t.app.effective_generation(), WpilibGeneration::Wpilib2027);
+
+    let (raw_x, raw_y) = (1.5, -0.5);
+
+    feed_pose2d(&mut t, "Drive/Pose", raw_x, raw_y, 0.0);
+    t.feed(vec![("Field2d/.type", NtValue::Str("Field2d".into()))]);
+    feed_raw_struct(
+        &mut t,
+        "Field2d/Robot",
+        "struct:Pose2d[]",
+        pose2d_array_payload(&[(raw_x, raw_y, 0.0)]),
+    );
+    feed_botpose(&mut t, "limelight/botpose_wpiblue", 2.0, 3.0, 45.0);
+
+    // field_reading intentionally keeps raw native coordinates; wpilib2027_to_blue runs at render time.
+    let pose = t
+        .app
+        .field_reading("Drive/Pose")
+        .expect("Drive/Pose reading");
+    assert!((pose.x - raw_x).abs() < 1e-9, "{pose:?}");
+    assert!((pose.y - raw_y).abs() < 1e-9, "{pose:?}");
+
+    let arr = t
+        .app
+        .field_reading("Field2d/Robot")
+        .expect("Field2d/Robot reading");
+    assert!((arr.x - raw_x).abs() < 1e-9, "{arr:?}");
+    assert!((arr.y - raw_y).abs() < 1e-9, "{arr:?}");
+
+    let ll = t
+        .app
+        .field_reading("limelight/botpose_wpiblue")
+        .expect("limelight reading");
+    assert!((ll.x - 2.0).abs() < 1e-9, "{ll:?}");
+    assert!((ll.y - 3.0).abs() < 1e-9, "{ll:?}");
+
+    // Render-time transform: 2027 moves Drive/Pose (x=+6.0, y=0.0 -> x_blue ≈ 2.27),
+    // while Limelight botpose_wpiblue renders identically across 2026 and 2027.
+    let canvas_rows = |gen_ver: &str, topic: &str| -> Vec<String> {
+        let mut s = Tui::with_size(120, 36);
+        s.connect();
+        s.feed(vec![("Robot/WPILibVersion", NtValue::Str(gen_ver.into()))]);
+        feed_pose2d(&mut s, "Drive/Pose", 6.0, 0.0, 0.0);
+        feed_botpose(&mut s, "limelight/botpose_wpiblue", 2.0, 3.0, 45.0);
+        s.app.field_view = Some(topic.into());
+        s.app.mode = Mode::FieldView;
+        s.render()
+            .into_iter()
+            .filter(|l| l.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)))
+            .collect()
+    };
+    let pose_2027 = canvas_rows("2027.1-1.0-beta", "Drive/Pose");
+    let pose_2026 = canvas_rows("2026.2.1", "Drive/Pose");
+    assert!(!pose_2027.is_empty());
+    assert_ne!(
+        pose_2027, pose_2026,
+        "2027 Drive/Pose must transform to blue-origin coordinates at render time"
+    );
+    let ll_2027 = canvas_rows("2027.1-1.0-beta", "limelight/botpose_wpiblue");
+    let ll_2026 = canvas_rows("2026.2.1", "limelight/botpose_wpiblue");
+    assert!(!ll_2027.is_empty());
+    assert_eq!(
+        ll_2027, ll_2026,
+        "Limelight botpose_wpiblue must remain untransformed in 2027 mode"
+    );
+
+    // Single-element Pose2d[] in Red FieldView omits "1 poses" and keeps raw center-origin readout.
+    t.app.config.field.alliance = "red".into();
+    t.app.field_view = Some("Field2d/Robot".into());
+    t.app.mode = Mode::FieldView;
+    let fv = t.text();
+    assert!(!fv.contains("1 poses"), "{fv}");
+    assert!(fv.contains("x: 1.50 m"), "{fv}");
+    assert!(fv.contains("y: -0.50 m"), "{fv}");
+    assert!(
+        !fv.contains(&format!("x: {:.2} m", t.app.field_map.length_m - raw_x)),
+        "{fv}"
+    );
+
+    // Retargeting clears generation and alliance cleanly.
+    t.feed(vec![("DriverStation/AllianceStationID", NtValue::Int(2))]);
+    assert_eq!(t.app.fms_red, Some(true));
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Char('c'));
+    t.type_str("127.0.0.1:5999");
+    let action = t.key(KeyCode::Enter);
+    assert!(matches!(
+        action,
+        UiAction::Client(ClientCommand::Retarget(ref tgt)) if tgt == "127.0.0.1:5999"
+    ));
+    assert_eq!(t.app.effective_generation(), WpilibGeneration::Unknown);
+    assert_eq!(t.app.fms_red, None);
+    assert!(t.app.store.topics.is_empty());
+}
+
+#[test]
+fn driver_station_alliance_station_id_tints_field() {
+    let mut t = Tui::new();
+    t.connect();
+    feed_pose2d(&mut t, "Drive/Pose", 4.0, 4.0, 0.0);
+    t.pin_via_search("Drive/Pose");
+
+    let has_braille_fg = |t: &mut Tui, color: ratatui::style::Color| -> bool {
+        let _ = t.render();
+        let area = t.app.layout.watchlist_area;
+        let buf = t.term.backend().buffer();
+        let bw = buf.area.width as usize;
+        (area.y..area.y + area.height).any(|y| {
+            (area.x..area.x + area.width).any(|x| {
+                let cell = &buf.content[y as usize * bw + x as usize];
+                cell.symbol()
+                    .chars()
+                    .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+                    && cell.fg == color
+            })
+        })
+    };
+
+    for id in 1..=3 {
+        t.feed(vec![("DriverStation/AllianceStationID", NtValue::Int(id))]);
+        assert_eq!(t.app.fms_red, Some(true), "station {id}");
+        let red = t.app.theme.robot_red;
+        let blue = t.app.theme.robot_blue;
+        assert!(
+            has_braille_fg(&mut t, red),
+            "station {id} missing red glyph"
+        );
+        assert!(
+            !has_braille_fg(&mut t, blue),
+            "station {id} drew blue glyph"
+        );
+    }
+
+    for id in 4..=6 {
+        t.feed(vec![("DriverStation/AllianceStationID", NtValue::Int(id))]);
+        assert_eq!(t.app.fms_red, Some(false), "station {id}");
+        let red = t.app.theme.robot_red;
+        let blue = t.app.theme.robot_blue;
+        assert!(
+            has_braille_fg(&mut t, blue),
+            "station {id} missing blue glyph"
+        );
+        assert!(!has_braille_fg(&mut t, red), "station {id} drew red glyph");
+    }
+
+    t.feed(vec![("DriverStation/AllianceStationID", NtValue::Int(0))]);
+    assert_eq!(t.app.fms_red, None);
+    let red = t.app.theme.robot_red;
+    let blue = t.app.theme.robot_blue;
+    let cyan = t.app.theme.cyan;
+    assert!(
+        has_braille_fg(&mut t, cyan),
+        "station 0 missing neutral cyan glyph"
+    );
+    assert!(!has_braille_fg(&mut t, red), "station 0 drew red glyph");
+    assert!(!has_braille_fg(&mut t, blue), "station 0 drew blue glyph");
+}
+
+#[test]
+fn ssh_restart_auto_selects_systemcore_preserves_override_blocks_loopback_and_handles_ipv6() {
+    use crate::app::ToastKind;
+    use crate::config::{SYSTEMCORE_RESTART_CMD, SYSTEMCORE_SSH_USER};
+
+    let run_restart = |t: &mut Tui| {
+        t.key(KeyCode::Char(':'));
+        t.type_str("Restart Robot Code");
+        t.key(KeyCode::Enter)
+    };
+
+    // 2027 robot with default roboRIO config auto-selects Systemcore user/cmd.
+    let mut t = Tui::new();
+    t.app.target = "172.27.0.1:5810".into();
+    t.app.set_connected("172.27.0.1:5810".into());
+    t.feed(vec![(
+        "Robot/WPILibVersion",
+        NtValue::Str("2027.1-1.0-beta".into()),
+    )]);
+    let (user, cmd, auto_selected) = t.app.effective_ssh_restart();
+    assert_eq!(user, SYSTEMCORE_SSH_USER);
+    assert_eq!(cmd, SYSTEMCORE_RESTART_CMD);
+    assert!(auto_selected);
+    assert_eq!(
+        run_restart(&mut t),
+        UiAction::RestartRobotCode {
+            host: "172.27.0.1".into(),
+            user: SYSTEMCORE_SSH_USER.into(),
+            cmd: SYSTEMCORE_RESTART_CMD.into(),
+        }
+    );
+
+    // Custom override is preserved verbatim even on 2027.
+    t.app.config.system.ssh_user = "pitops".into();
+    t.app.config.system.restart_cmd = "systemctl restart mybot".into();
+    let (user, cmd, auto_selected) = t.app.effective_ssh_restart();
+    assert_eq!(user, "pitops");
+    assert_eq!(cmd, "systemctl restart mybot");
+    assert!(!auto_selected);
+    assert_eq!(
+        run_restart(&mut t),
+        UiAction::RestartRobotCode {
+            host: "172.27.0.1".into(),
+            user: "pitops".into(),
+            cmd: "systemctl restart mybot".into(),
+        }
+    );
+
+    // Loopback targets are blocked with a warning toast.
+    for loopback in ["127.0.0.1:5810", "[::1]:5810"] {
+        let mut lb = Tui::new();
+        lb.app.target = loopback.into();
+        lb.app.set_connected(loopback.into());
+        assert_eq!(run_restart(&mut lb), UiAction::None, "{loopback}");
+        let toast = lb.app.toasts.last().expect("loopback toast");
+        assert_eq!(toast.kind, ToastKind::Warn, "{loopback}: {toast:?}");
+    }
+
+    // IPv6 host strips brackets and port instead of splitting at the first ':'.
+    let mut v6 = Tui::new();
+    v6.app.target = "[fe80::1]:5810".into();
+    v6.app.set_connected("[fe80::1]:5810".into());
+    assert_eq!(
+        run_restart(&mut v6),
+        UiAction::RestartRobotCode {
+            host: "fe80::1".into(),
+            user: v6.app.effective_ssh_restart().0,
+            cmd: v6.app.effective_ssh_restart().1,
+        }
+    );
 }
