@@ -31,7 +31,7 @@ const MAX_CLI_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 #[derive(clap::Args, Debug, Clone)]
 pub struct NtArgs {
     /// Robot/sim target: roboRIO (`172.22.11.2`, `<team>`) or Systemcore (`robot.local`,
-    /// `172.26.0.1`/`172.27.0.1` USB, `172.30.0.1` Wi-Fi, `:6810`, `<team>:6810`), IP, or host:port.
+    /// `172.26.0.1`/`172.27.0.1` USB, `172.30.0.1` Wi-Fi, `<host>:6810`, `<team>:6810`), IP, or host:port.
     /// Fallback order: --target -> RIONT_TARGET -> config.json last_target -> 172.22.11.2.
     #[arg(short = 't', long = "target")]
     pub target: Option<String>,
@@ -190,7 +190,7 @@ pub async fn cmd_status(nt: NtArgs, pretty: bool) -> Result<i32, CliError> {
             }
             let generation = match snap.store.wpilib_generation() {
                 WpilibGeneration::Unknown => {
-                    crate::app::helpers::infer_generation_from_target(&target.address)
+                    crate::app::infer_generation_from_target(&target.address)
                 }
                 detected => detected,
             };

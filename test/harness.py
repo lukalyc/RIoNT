@@ -1463,6 +1463,9 @@ def scenario_cli(harness):
             "DriverStation/AllianceStationID",
             "DriverStation/OpMode",
             "DriverStation/GameData",
+            "Tunables/CliMode/.type",
+            "Tunables/CliMode/options",
+            "Tunables/CliMode/default",
             "Tunables/CliMode/selected/value",
             "Tunables/CliMode/selected/tune",
         ]

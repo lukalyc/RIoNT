@@ -179,31 +179,35 @@ pub fn disconnect_hint(category: &str, target: &str, target_source: &str) -> Str
     if port == Some(6810) && category == "refused" {
         return "port 6810 is Systemcore's System Server (unavailable on roboRIO or standard sim) — try port 5810 for robot code".to_string();
     }
+    if port == Some(6810) && category == "timeout" {
+        return "timed out on port 6810 (Systemcore System Server, unavailable on roboRIO or standard sim) — verify Systemcore connectivity or try port 5810 for robot code".to_string();
+    }
 
-    let is_loopback = matches!(host, "127.0.0.1" | "::1" | "localhost");
+    let is_loopback = crate::app::is_loopback_host(host);
     if is_loopback && category == "refused" {
         return "start WPILib simulation (./gradlew simulateJava) or verify roboRIO/Systemcore NT4 server on port 5810".to_string();
     }
-    if target_source == "config" && matches!(category, "timeout" | "unreachable" | "refused") {
+    let is_connect_err = matches!(category, "timeout" | "unreachable" | "refused");
+    if target_source == "config" && is_connect_err {
         return format!(
             "target came from saved config.json last_target — pass --target 127.0.0.1 for sim, --target 172.22.11.2 (roboRIO USB) or --target {os_usb_ip} (Systemcore USB), --target robot.local, or --target <team> for radio"
         );
     }
-    if host == "172.26.0.1" && !cfg!(target_os = "windows") {
+    if host == "172.26.0.1" && !cfg!(target_os = "windows") && is_connect_err {
         return "172.26.0.1 is Systemcore's Windows USB IP — on Linux/macOS try --target 172.27.0.1 or --target robot.local".to_string();
     }
-    if host == "172.27.0.1" && cfg!(target_os = "windows") {
+    if host == "172.27.0.1" && cfg!(target_os = "windows") && is_connect_err {
         return "172.27.0.1 is Systemcore's Linux/macOS USB IP — on Windows try --target 172.26.0.1 or --target robot.local".to_string();
     }
-    if host == os_usb_ip {
+    if host == os_usb_ip && is_connect_err {
         return "check USB-C LINK cable and Systemcore power, or try --target robot.local or --target 127.0.0.1 for sim".to_string();
     }
-    if host == "172.30.0.1" {
+    if host == "172.30.0.1" && is_connect_err {
         return format!(
             "check connection to Systemcore Wi-Fi AP (SYSTEMCORE-*, auto-disabled on FMS), or try --target {os_usb_ip} (USB) or --target robot.local"
         );
     }
-    if host == "robot.local" && matches!(category, "timeout" | "unreachable" | "refused") {
+    if host == "robot.local" && is_connect_err {
         return format!(
             "check mDNS resolution for robot.local, or pass direct IP (--target {os_usb_ip} USB, --target 172.30.0.1 Wi-Fi, or --target <team>)"
         );
@@ -213,7 +217,7 @@ pub fn disconnect_hint(category: &str, target: &str, target_source: &str) -> Str
             "check robot radio / DS network connection, or pass --target 172.22.11.2 (roboRIO USB), --target {os_usb_ip} (Systemcore USB), --target robot.local, or --target 127.0.0.1 (sim)"
         );
     }
-    if host == DEFAULT_TARGET {
+    if host == DEFAULT_TARGET && is_connect_err {
         return "check USB tether cable and roboRIO power, or pass --target robot.local (Systemcore) or --target 127.0.0.1 for sim".to_string();
     }
     "verify robot/simulation NT4 server is running, or adjust --target and --timeout".to_string()
@@ -720,8 +724,11 @@ mod tests {
     fn disconnect_hints_cover_frc_scenarios() {
         for addr in [
             "127.0.0.1:5810",
+            "127.0.0.2:5810",
             "localhost:5810",
+            "localhost.:5810",
             "[::1]:5810",
+            "[::ffff:127.0.0.1]:5810",
             "LOCALHOST:5810",
         ] {
             let h = disconnect_hint("refused", addr, "flag");
@@ -758,6 +765,22 @@ mod tests {
         assert!(sys_srv_cfg.contains("6810"), "{sys_srv_cfg}");
         assert!(sys_srv_cfg.contains("System Server"), "{sys_srv_cfg}");
 
+        for addr in ["10.12.34.2:6810", "robot.local:6810"] {
+            let sys_srv_timeout = disconnect_hint("timeout", addr, "flag");
+            assert!(
+                sys_srv_timeout.contains("6810"),
+                "{addr}: {sys_srv_timeout}"
+            );
+            assert!(
+                sys_srv_timeout.contains("System Server"),
+                "{addr}: {sys_srv_timeout}"
+            );
+            assert!(
+                sys_srv_timeout.contains("5810"),
+                "{addr}: {sys_srv_timeout}"
+            );
+        }
+
         let (wrong_usb, right_usb, expected_os_hint) = if cfg!(target_os = "windows") {
             ("172.27.0.1:5810", "172.26.0.1:5810", "172.26.0.1")
         } else {
@@ -793,9 +816,16 @@ mod tests {
             }
         }
 
-        let fallback = disconnect_hint("heartbeat", "robot.local:5810", "flag");
-        assert!(fallback.contains("--target"), "{fallback}");
-        assert!(fallback.contains("--timeout"), "{fallback}");
+        for addr in [
+            "robot.local:5810",
+            "172.27.0.1:5810",
+            "172.30.0.1:5810",
+            "172.22.11.2:5810",
+        ] {
+            let fallback = disconnect_hint("heartbeat", addr, "flag");
+            assert!(fallback.contains("--target"), "{addr}: {fallback}");
+            assert!(fallback.contains("--timeout"), "{addr}: {fallback}");
+        }
     }
 
     #[test]
