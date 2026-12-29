@@ -45,15 +45,22 @@ thread_local! {
 struct TrailShape<'a> {
     trail: &'a std::collections::VecDeque<(f64, f64, u64)>,
     length: f64,
+    width: f64,
     red: bool,
+    center_origin: bool,
     color: Color,
 }
 
 impl ratatui::widgets::canvas::Shape for TrailShape<'_> {
     fn draw(&self, painter: &mut ratatui::widgets::canvas::Painter) {
         for &(x, y, _) in self.trail {
-            let px = if self.red { self.length - x } else { x };
-            if let Some((gx, gy)) = painter.get_point(px, y) {
+            let (bx, by, _) = if self.center_origin {
+                crate::field::wpilib2027_to_blue(x, y, 0.0, self.length, self.width)
+            } else {
+                (x, y, 0.0)
+            };
+            let px = if self.red { self.length - bx } else { bx };
+            if let Some((gx, gy)) = painter.get_point(px, by) {
                 painter.paint(gx, gy, self.color);
             }
         }
@@ -63,15 +70,22 @@ impl ratatui::widgets::canvas::Shape for TrailShape<'_> {
 struct PosePointsShape<'a> {
     poses: &'a [(f64, f64, f64)],
     length: f64,
+    width: f64,
     red: bool,
+    center_origin: bool,
     color: Color,
 }
 
 impl ratatui::widgets::canvas::Shape for PosePointsShape<'_> {
     fn draw(&self, painter: &mut ratatui::widgets::canvas::Painter) {
         for &(x, y, _) in self.poses {
-            let px = if self.red { self.length - x } else { x };
-            if let Some((gx, gy)) = painter.get_point(px, y) {
+            let (bx, by, _) = if self.center_origin {
+                crate::field::wpilib2027_to_blue(x, y, 0.0, self.length, self.width)
+            } else {
+                (x, y, 0.0)
+            };
+            let px = if self.red { self.length - bx } else { bx };
+            if let Some((gx, gy)) = painter.get_point(px, by) {
                 painter.paint(gx, gy, self.color);
             }
         }
@@ -83,6 +97,7 @@ pub(super) struct FieldMember {
     topic: String,
     reading: Option<riont_store::pose::PoseReading>,
     is_pose_array: bool,
+    is_field2d: bool,
     color: Color,
     trail: Color,
 }
@@ -111,10 +126,12 @@ pub(super) fn field_members_ui(app: &App, head: &str) -> Vec<FieldMember> {
                 app.store.topics.get(t).and_then(|td| td.current.as_ref()),
                 Some(riont_store::store::NtValue::Pose2dArray(_))
             );
+            let is_field2d = app.store.field2d_pose(t).is_some();
             FieldMember {
                 topic: t.clone(),
                 reading: app.field_reading(t),
                 is_pose_array,
+                is_field2d,
                 color,
                 trail,
             }
@@ -124,6 +141,17 @@ pub(super) fn field_members_ui(app: &App, head: &str) -> Vec<FieldMember> {
 
 fn leaf_name(topic: &str) -> &str {
     topic.rsplit('/').next().unwrap_or(topic)
+}
+
+fn is_limelight_topic(topic: &str) -> bool {
+    matches!(
+        leaf_name(topic),
+        "botpose"
+            | "botpose_wpiblue"
+            | "botpose_wpired"
+            | "botpose_orb_wpiblue"
+            | "botpose_orb_wpired"
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // private render helper passing frame, app, card layout, state, and shared timestamp
@@ -247,8 +275,19 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
         return;
     }
     let length = app.field_map.length_m;
+    let width = app.field_map.width_m;
+    let is_2027 = app.effective_generation() == riont_store::store::WpilibGeneration::Wpilib2027;
     let red = app.config.field.alliance == "red";
     let fx = |x: f64| if red { length - x } else { x };
+    let member_center_origin = |m: &FieldMember| -> bool {
+        if !is_2027 {
+            return false;
+        }
+        match &m.reading {
+            Some(r) => !matches!(r.source, riont_store::pose::PoseSource::Limelight),
+            None => !is_limelight_topic(&m.topic),
+        }
+    };
 
     // Precomputed padded union bbox of walls + marks so Canvas never drops a
     // segment whose endpoint overshoots the nominal field.
@@ -368,7 +407,16 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
                     if !app.show_pose_trail {
                         break;
                     }
-                    if m.is_pose_array {
+                    let single_pose_array = match app
+                        .store
+                        .topics
+                        .get(&m.topic)
+                        .and_then(|td| td.current.as_ref())
+                    {
+                        Some(riont_store::store::NtValue::Pose2dArray(poses)) => poses.len() == 1,
+                        _ => false,
+                    };
+                    if m.is_pose_array && !single_pose_array {
                         continue;
                     }
                     if let Some(trail) = app.store.pose_trail(&m.topic) {
@@ -376,13 +424,16 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
                             ctx.draw(&TrailShape {
                                 trail,
                                 length,
+                                width,
                                 red,
+                                center_origin: member_center_origin(m),
                                 color: m.trail,
                             });
                         }
                     }
                 }
                 for m in members {
+                    let center_origin = member_center_origin(m);
                     if m.is_pose_array {
                         if let Some(riont_store::store::NtValue::Pose2dArray(poses)) = app
                             .store
@@ -394,28 +445,62 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
                                 ctx.draw(&PosePointsShape {
                                     poses,
                                     length,
+                                    width,
                                     red,
+                                    center_origin,
                                     color: m.color,
                                 });
                             } else {
                                 for &(px, py, pr) in poses {
-                                    let rad = if red { std::f64::consts::PI - pr } else { pr };
+                                    let (bx, by, brad) = if center_origin {
+                                        crate::field::wpilib2027_to_blue(px, py, pr, length, width)
+                                    } else {
+                                        (px, py, pr)
+                                    };
+                                    let rad = if red {
+                                        std::f64::consts::PI - brad
+                                    } else {
+                                        brad
+                                    };
                                     draw_robot(
                                         ctx,
-                                        (fx(px), py),
+                                        (fx(bx), by),
                                         rad,
                                         m.color,
                                         app.config.field.robot_length_m,
                                         app.config.field.robot_width_m,
                                         dpm,
                                     );
+                                    // Draw swerve vectors on a 1-element Pose2d[] when it
+                                    // lives under a Field2d topic (2027 Field2d/Robot).
+                                    if poses.len() == 1 && m.is_field2d {
+                                        if let Some(states) = swerve {
+                                            draw_swerve_vectors(
+                                                ctx,
+                                                (fx(bx), by),
+                                                rad,
+                                                states,
+                                                m.color,
+                                                &GlyphFrame {
+                                                    len: app.config.field.robot_length_m,
+                                                    wid: app.config.field.robot_width_m,
+                                                    dpm,
+                                                    mirror: red,
+                                                },
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
-                        // Never draw swerve vectors on Pose2d[] arrays.
                         continue;
                     }
                     if let Some(r) = &m.reading {
+                        let (bx, by, brad) = if center_origin {
+                            crate::field::wpilib2027_to_blue(r.x, r.y, r.radians, length, width)
+                        } else {
+                            (r.x, r.y, r.radians)
+                        };
                         // Mirror the heading with the position. In WPILib field
                         // coordinates the heading unit vector is (cos θ, sin θ)
                         // (0° = East/+x, 90° = North/+y CCW, 180° = West/-x), so
@@ -424,13 +509,13 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
                         // stored heading θ renders identically to blue view at
                         // π − θ (with the position mirrored).
                         let rad = if red {
-                            std::f64::consts::PI - r.radians
+                            std::f64::consts::PI - brad
                         } else {
-                            r.radians
+                            brad
                         };
                         draw_robot(
                             ctx,
-                            (fx(r.x), r.y),
+                            (fx(bx), by),
                             rad,
                             m.color,
                             app.config.field.robot_length_m,
@@ -445,7 +530,7 @@ fn paint_field_canvas(f: &mut Frame, area: Rect, app: &App, members: &[FieldMemb
                             if let Some(states) = swerve {
                                 draw_swerve_vectors(
                                     ctx,
-                                    (fx(r.x), r.y),
+                                    (fx(bx), by),
                                     rad,
                                     states,
                                     m.color,
@@ -763,23 +848,52 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &mut App) {
         };
         let max_w = legend_area.width as usize;
         let length = app.field_map.length_m;
+        let is_2027 =
+            app.effective_generation() == riont_store::store::WpilibGeneration::Wpilib2027;
         let mut lines: Vec<Line> = Vec::with_capacity(shown + usize::from(overflow > 0));
         for m in members.iter().take(shown) {
+            let native_2027 = is_2027
+                && match &m.reading {
+                    Some(r) => !matches!(r.source, riont_store::pose::PoseSource::Limelight),
+                    None => !is_limelight_topic(&m.topic),
+                };
             let (readout, readout_is_dim) = if m.is_pose_array {
-                let count = match app
+                match app
                     .store
                     .topics
                     .get(&m.topic)
                     .and_then(|td| td.current.as_ref())
                 {
-                    Some(riont_store::store::NtValue::Pose2dArray(poses)) => poses.len(),
-                    _ => 0,
-                };
-                (format!("{} poses", count), false)
+                    Some(riont_store::store::NtValue::Pose2dArray(poses)) if poses.len() == 1 => {
+                        let (x, y, rad) = poses[0];
+                        let dx = if !native_2027 && app.config.field.alliance == "red" {
+                            length - x
+                        } else {
+                            x
+                        };
+                        (
+                            format!(
+                                "x: {:.2} m  y: {:.2} m  theta: {:.1}\u{00b0}",
+                                dx,
+                                y,
+                                rad.to_degrees()
+                            ),
+                            false,
+                        )
+                    }
+                    Some(riont_store::store::NtValue::Pose2dArray(poses)) => {
+                        if poses.is_empty() {
+                            ("0 poses".to_string(), true)
+                        } else {
+                            (format!("{} poses", poses.len()), false)
+                        }
+                    }
+                    _ => ("0 poses".to_string(), true),
+                }
             } else {
                 match &m.reading {
                     Some(r) => {
-                        let dx = if app.config.field.alliance == "red" {
+                        let dx = if !native_2027 && app.config.field.alliance == "red" {
                             length - r.x
                         } else {
                             r.x

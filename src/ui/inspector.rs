@@ -47,8 +47,44 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
             plain(sanitize_inline(&path)),
         ]));
         lines.push(Line::from(dim("(directory)", th)));
-        if app.is_chooser_dir(&path) {
+        if let Some((_kind, active, pending, default)) = app.chooser_info_for_inspect(&path) {
+            if let Some(a) = active.as_deref() {
+                let clean = sanitize_inline(a);
+                lines.push(Line::from(vec![
+                    dim("Active:  ", th),
+                    plain(ellipsize_right(&clean, w.saturating_sub(9))),
+                ]));
+            }
+            if let Some(p) = pending.as_deref() {
+                if pending.as_deref() != active.as_deref() {
+                    let clean = sanitize_inline(p);
+                    lines.push(Line::from(vec![
+                        dim("Pending: ", th),
+                        Span::styled(
+                            ellipsize_right(&clean, w.saturating_sub(9)),
+                            Style::default().fg(th.amber),
+                        ),
+                    ]));
+                }
+            }
+            if let Some(d) = default.as_deref() {
+                let clean = sanitize_inline(d);
+                lines.push(Line::from(vec![
+                    dim("Default: ", th),
+                    dim(ellipsize_right(&clean, w.saturating_sub(9)), th),
+                ]));
+            }
             lines.push(Line::from(dim("Chooser: press e to pick option", th)));
+        } else if let Some((value_topic, tune_topic, is_editable)) = app.robust_tunable_info(&path)
+        {
+            push_robust_tunable_lines(
+                &mut lines,
+                app,
+                &path,
+                (&value_topic, &tune_topic, is_editable),
+                w,
+                th,
+            );
         }
     } else if let Some((_, t)) = crate::app::lookup_store_topic(&app.store, &path) {
         let clean_path = sanitize_inline(&path);
@@ -57,12 +93,7 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
             plain(ellipsize_left(&clean_path, w.saturating_sub(7))),
         ]));
 
-        let flags = match (t.persistent, t.retained) {
-            (true, true) => "persistent,retained",
-            (true, false) => "persistent",
-            (false, true) => "retained",
-            (false, false) => "read",
-        };
+        let flags = format_flags(t);
         lines.push(Line::from(vec![
             dim("Type:  ", th),
             plain(t.data_type.as_str()),
@@ -94,8 +125,48 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
             dim("Value: ", th),
             plain(ellipsize_right(&val, w.saturating_sub(7))),
         ]));
-        if app.is_chooser_topic(&path) {
+        if let Some((kind, active, pending, _default)) = app.chooser_info_for_inspect(&path) {
             lines.push(Line::from(dim("Chooser: press e to pick option", th)));
+            if active != pending {
+                let leaf = path.rsplit('/').next().unwrap_or(path.as_str());
+                let is_pending_leaf = match kind {
+                    riont_store::store::ChooserKind::StringChooser => leaf == "selected",
+                    riont_store::store::ChooserKind::Selectable => leaf == "tune",
+                };
+                if is_pending_leaf {
+                    if let Some(a) = active.as_deref().filter(|_| {
+                        kind == riont_store::store::ChooserKind::Selectable && pending.is_some()
+                    }) {
+                        let clean = sanitize_inline(a);
+                        lines.push(Line::from(vec![
+                            dim("Active:  ", th),
+                            Span::styled(
+                                ellipsize_right(&clean, w.saturating_sub(9)),
+                                Style::default().fg(th.amber),
+                            ),
+                        ]));
+                    }
+                } else if let Some(p) = pending.as_deref() {
+                    let clean = sanitize_inline(p);
+                    lines.push(Line::from(vec![
+                        dim("Pending: ", th),
+                        Span::styled(
+                            ellipsize_right(&clean, w.saturating_sub(9)),
+                            Style::default().fg(th.amber),
+                        ),
+                    ]));
+                }
+            }
+        } else if let Some((value_topic, tune_topic, is_editable)) = app.robust_tunable_info(&path)
+        {
+            push_robust_tunable_lines(
+                &mut lines,
+                app,
+                &path,
+                (&value_topic, &tune_topic, is_editable),
+                w,
+                th,
+            );
         }
 
         // Struct topics whose wire value is still Raw(bytes): first try
@@ -199,6 +270,94 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
     }
 
     f.render_widget(Paragraph::new(lines).style(th.canvas_style()), inner);
+}
+
+fn format_flags(t: &riont_store::store::TopicData) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if t.persistent {
+        parts.push("persistent");
+    }
+    if t.retained {
+        parts.push("retained");
+    }
+    if t.robust {
+        parts.push("robust");
+    }
+    if t.mutable == Some(false) {
+        parts.push("read-only");
+    }
+    if parts.is_empty() {
+        "read".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+fn push_robust_tunable_lines(
+    lines: &mut Vec<Line<'_>>,
+    app: &App,
+    path: &str,
+    tunable: (&str, &str, bool),
+    w: usize,
+    th: &super::theme::Theme,
+) {
+    let (value_topic, tune_topic, is_editable) = tunable;
+    let val_cur = crate::app::lookup_store_topic(&app.store, value_topic)
+        .and_then(|(_, td)| td.current.as_ref());
+    let tune_cur = crate::app::lookup_store_topic(&app.store, tune_topic)
+        .and_then(|(_, td)| td.current.as_ref());
+    let val_str = val_cur.map(|v| sanitize_inline_cow(v.format_bounded(w)).into_owned());
+    let tune_str = tune_cur.map(|v| sanitize_inline_cow(v.format_bounded(w)).into_owned());
+    let differs = val_cur != tune_cur;
+    fn norm(s: &str) -> &str {
+        s.strip_prefix('/').unwrap_or(s)
+    }
+    if norm(path) == norm(tune_topic) {
+        if let Some(a) = val_str.as_deref().filter(|_| differs) {
+            lines.push(Line::from(vec![
+                dim("Active: ", th),
+                Span::styled(
+                    ellipsize_right(a, w.saturating_sub(8)),
+                    Style::default().fg(th.amber),
+                ),
+            ]));
+        }
+        if is_editable {
+            lines.push(Line::from(dim("Tunable: press e to edit", th)));
+        }
+    } else if norm(path) == norm(value_topic) {
+        if let Some(t) = tune_str.as_deref().filter(|_| differs) {
+            lines.push(Line::from(vec![
+                dim("Tune:   ", th),
+                Span::styled(
+                    ellipsize_right(t, w.saturating_sub(8)),
+                    Style::default().fg(th.amber),
+                ),
+            ]));
+        }
+        if is_editable {
+            lines.push(Line::from(dim("Tunable: press e to edit", th)));
+        }
+    } else {
+        if let Some(a) = val_str.as_deref() {
+            lines.push(Line::from(vec![
+                dim("Active: ", th),
+                plain(ellipsize_right(a, w.saturating_sub(8))),
+            ]));
+        }
+        if let Some(t) = tune_str.as_deref().filter(|_| differs) {
+            lines.push(Line::from(vec![
+                dim("Tune:   ", th),
+                Span::styled(
+                    ellipsize_right(t, w.saturating_sub(8)),
+                    Style::default().fg(th.amber),
+                ),
+            ]));
+        }
+        if is_editable {
+            lines.push(Line::from(dim("Tunable: press e to edit", th)));
+        }
+    }
 }
 
 /// Right-ellipsize to fit within `width` display chars (`""` at 0, `"…"` at 1).

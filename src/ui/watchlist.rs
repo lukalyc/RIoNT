@@ -17,14 +17,43 @@ const MAX_ARRAY_ELEMS: usize = 64;
 
 /// Shorten a topic path to its last two segments, e.g.
 /// `SmartDashboard/Arm/Angle` -> `Arm/Angle`, ellipsized on the left to fit.
+/// For 2027 robust value/tune leaves (`/value`, `/tune`, `/selected/value`,
+/// `/selected/tune`), keep three segments so sibling tunables and choosers
+/// stay distinguishable (e.g. `Flywheel/kP/value`, `Auto/selected/value`).
 pub(super) fn short_name(path: &str, width: usize) -> String {
-    let tail = match path.rsplit_once('/') {
-        Some((prefix, _)) => match prefix.rsplit_once('/') {
-            Some((_, second_last)) => &path[prefix.len() - second_last.len()..],
-            None => path,
-        },
-        None => path,
+    let path = path
+        .strip_prefix('/')
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path);
+    let keep = if path.ends_with("/selected/value")
+        || path.ends_with("/selected/tune")
+        || path.ends_with("/value")
+        || path.ends_with("/tune")
+    {
+        3
+    } else {
+        2
     };
+    let mut start = 0usize;
+    if path != "/" {
+        let mut prefix = path;
+        for _ in 0..keep {
+            if prefix.is_empty() {
+                break;
+            }
+            match prefix.rsplit_once('/') {
+                Some((rest, seg)) => {
+                    start = prefix.len() - seg.len();
+                    prefix = rest;
+                }
+                None => {
+                    start = 0;
+                    break;
+                }
+            }
+        }
+    }
+    let tail = &path[start..];
     let clean = sanitize_inline(tail);
     let n = clean.chars().count();
     if n > width && width > 1 {

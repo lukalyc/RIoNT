@@ -78,8 +78,8 @@ pub(super) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect, now: std::time
                         .map(|h| format!("{:.0}Hz", h))
                         .unwrap_or_default();
                     let leaf = sanitize_inline(row.path.rsplit('/').next().unwrap_or(&row.path));
-                    // Green type tag = editable (e works); dim = read-only type.
-                    let type_tag = if td.map(|t| t.data_type.is_writable()).unwrap_or(false) {
+                    // Green type tag = editable (e works); dim = read-only type or immutable.
+                    let type_tag = if app.is_topic_effectively_editable(&row.path) {
                         ok(format!(" [{}] ", ty), th)
                     } else {
                         dim(format!(" [{}] ", ty), th)

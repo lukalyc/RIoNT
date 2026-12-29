@@ -675,8 +675,7 @@ def scenario_settings(tui):
     tui.send(":")
     tui.send("remove")
     tui.send("\r")
-    tui.send("j")
-    tui.send("j")
+    tui.send("G")
     tui.send("\r")
     check("target removed with [SUCCESS]", wait_until(
         lambda: "[SUCCESS]" in tui.text() and "Removed" in tui.text(),
@@ -710,8 +709,9 @@ def scenario_ssh_restart(tui):
     tui.send(":")
     tui.send("restart")
     tui.send("\r")
-    check("ssh dispatch surfaced [ERROR] (no sshd here)", wait_until(
-        lambda: "[ERROR]" in tui.text(), timeout=10), tui.text()[-400:])
+    check("ssh restart refuses loopback simulation target with [WARN]", wait_until(
+        lambda: "[WARN]" in tui.text() and "simulation" in tui.text().lower(), timeout=10),
+        tui.text()[-400:])
 
 
 def scenario_field(tui):

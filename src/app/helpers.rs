@@ -74,8 +74,8 @@ pub(super) fn copy_to_clipboard(text: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Turn user input (team number, host, or host:port) into a `host:port`
-/// target, mirroring the CLI argument handling in main.
+/// Turn user input (team number, team:port, host, or host:port) into a
+/// `host:port` target, mirroring the CLI argument handling in main.
 pub fn resolve_target(input: &str) -> String {
     let input = input.trim();
     // Team number -> 10.TE.AM.2 (valid for 1 <= team < 25600, since team / 100 <= 255).
@@ -86,7 +86,59 @@ pub fn resolve_target(input: &str) -> String {
             }
         }
     }
+    // Team number with explicit port (<team>:<port>) -> 10.TE.AM.2:<port>.
+    if let Some((lhs, rhs)) = input.split_once(':') {
+        if !rhs.contains(':')
+            && !lhs.is_empty()
+            && lhs.bytes().all(|b| b.is_ascii_digit())
+            && !rhs.is_empty()
+            && rhs.bytes().all(|b| b.is_ascii_digit())
+        {
+            if let (Ok(team), Ok(port)) = (lhs.parse::<u32>(), rhs.parse::<u16>()) {
+                if (1..25600).contains(&team) && port != 0 {
+                    return format!("10.{}.{}.2:{}", team / 100, team % 100, port);
+                }
+            }
+        }
+    }
     riont_nt4::normalize_target_port(input)
+}
+
+/// Infer the WPILib generation from a target's host and port before live NT4
+/// signals arrive.
+pub fn infer_generation_from_target(target: &str) -> riont_store::store::WpilibGeneration {
+    use riont_store::store::WpilibGeneration;
+    let (host, port) = riont_nt4::split_target_host_port(target);
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    if matches!(
+        host,
+        "172.26.0.1" | "172.27.0.1" | "172.30.0.1" | "robot.local"
+    ) || (host.starts_with("systemcore") && host.ends_with(".local"))
+        || port == Some(6810)
+    {
+        WpilibGeneration::Wpilib2027
+    } else if host == "172.22.11.2"
+        || (host.starts_with("roborio-") && host.ends_with("-frc.local"))
+    {
+        WpilibGeneration::Wpilib2026
+    } else {
+        WpilibGeneration::Unknown
+    }
+}
+
+/// Return `true` if `host` (without port or IPv6 brackets) refers to loopback.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    host.eq_ignore_ascii_case("localhost")
 }
 
 /// Where the resolved external editor command came from.
@@ -423,5 +475,85 @@ mod tests {
         ] {
             assert_eq!(resolve_target(input), expected, "input={input:?}");
         }
+    }
+
+    #[test]
+    fn resolve_target_team_with_explicit_port() {
+        use super::resolve_target;
+
+        for (input, expected) in [
+            ("1:6810", "10.0.1.2:6810"),
+            ("9986:6810", "10.99.86.2:6810"),
+            ("9986:5810", "10.99.86.2:5810"),
+            ("25599:6810", "10.255.99.2:6810"),
+            ("  9986:6810  ", "10.99.86.2:6810"),
+            ("9986:0", "9986:0"),
+            ("9986:+6810", "9986:+6810"),
+            ("0:6810", "0:6810"),
+            ("25600:6810", "25600:6810"),
+            ("9986:65536", "9986:65536"),
+            ("9986:", "9986:"),
+            (":6810", ":6810"),
+        ] {
+            assert_eq!(resolve_target(input), expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn infer_generation_from_target_cases() {
+        use super::infer_generation_from_target;
+        use riont_store::store::WpilibGeneration;
+
+        for (target, expected) in [
+            ("172.26.0.1", WpilibGeneration::Wpilib2027),
+            ("172.27.0.1:5810", WpilibGeneration::Wpilib2027),
+            ("172.30.0.1:5810", WpilibGeneration::Wpilib2027),
+            ("robot.local", WpilibGeneration::Wpilib2027),
+            ("robot.local.", WpilibGeneration::Wpilib2027),
+            ("ROBOT.LOCAL:5810", WpilibGeneration::Wpilib2027),
+            ("systemcore.local:5810", WpilibGeneration::Wpilib2027),
+            ("systemcore.local.:5810", WpilibGeneration::Wpilib2027),
+            ("Systemcore-9986.LOCAL:5810", WpilibGeneration::Wpilib2027),
+            ("10.99.86.2:6810", WpilibGeneration::Wpilib2027),
+            ("[::1]:6810", WpilibGeneration::Wpilib2027),
+            ("roborio-9986-frc.local:6810", WpilibGeneration::Wpilib2027),
+            ("172.22.11.2", WpilibGeneration::Wpilib2026),
+            ("172.22.11.2:5810", WpilibGeneration::Wpilib2026),
+            ("roborio-9986-frc.local", WpilibGeneration::Wpilib2026),
+            ("roborio-1234-frc.local.:5810", WpilibGeneration::Wpilib2026),
+            ("ROBORIO-118-FRC.LOCAL:5810", WpilibGeneration::Wpilib2026),
+            ("127.0.0.1:5810", WpilibGeneration::Unknown),
+            ("10.99.86.2:5810", WpilibGeneration::Unknown),
+            ("localhost:5810", WpilibGeneration::Unknown),
+            ("[::1]:5810", WpilibGeneration::Unknown),
+            ("my-robot.local:5810", WpilibGeneration::Unknown),
+        ] {
+            assert_eq!(
+                infer_generation_from_target(target),
+                expected,
+                "target={target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_loopback_host_cases() {
+        use super::is_loopback_host;
+
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.2"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("0:0:0:0:0:0:0:1"));
+        assert!(is_loopback_host("::ffff:127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("localhost."));
+        assert!(is_loopback_host("LocalHost"));
+        assert!(is_loopback_host("LOCALHOST"));
+
+        assert!(!is_loopback_host("::ffff:10.99.86.2"));
+        assert!(!is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("10.99.86.2"));
+        assert!(!is_loopback_host("robot.local"));
+        assert!(!is_loopback_host(""));
     }
 }

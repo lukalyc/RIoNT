@@ -24,6 +24,7 @@ pub fn spawn_restart(toasts: ToastTx, host: String, user: String, cmd: String) {
             .arg("BatchMode=yes")
             .arg("-o")
             .arg("StrictHostKeyChecking=no")
+            .arg("--")
             .arg(format!("{}@{}", user, host))
             .arg(&cmd)
             .output()
@@ -38,11 +39,11 @@ pub fn spawn_restart(toasts: ToastTx, host: String, user: String, cmd: String) {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let detail = stderr
                     .lines()
-                    .last()
-                    .unwrap_or("ssh failed")
-                    .trim()
-                    .to_string();
-                (ToastKind::Error, format!("restart failed: {}", detail))
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map(str::trim)
+                    .unwrap_or("ssh failed");
+                (ToastKind::Error, format_restart_error(&user, &host, detail))
             }
             Err(e) => (
                 ToastKind::Error,
@@ -51,6 +52,34 @@ pub fn spawn_restart(toasts: ToastTx, host: String, user: String, cmd: String) {
         };
         toasts.send(result).ok();
     });
+}
+
+/// Classify SSH restart failures into concise, actionable error messages.
+fn format_restart_error(user: &str, host: &str, detail: &str) -> String {
+    let low = detail.to_ascii_lowercase();
+    if low.contains("permission denied") || low.contains("authentication failed") {
+        if user == crate::config::SYSTEMCORE_SSH_USER {
+            if cfg!(windows) {
+                format!(
+                    "restart failed: SSH key auth required for {user}@{host} — install an SSH key (default password `systemcore`) or restart from the Systemcore web UI"
+                )
+            } else {
+                format!(
+                    "restart failed: SSH key auth required for {user}@{host} — run `ssh-copy-id {user}@{host}` (default password `systemcore`) or restart from the Systemcore web UI"
+                )
+            }
+        } else {
+            format!(
+                "restart failed: SSH auth denied for {user}@{host} — install SSH key or check Settings (,)"
+            )
+        }
+    } else if low.contains("command not found") || low.contains("no such file") {
+        format!(
+            "restart failed: restart command not found on {host} — check Restart Command in Settings (,)"
+        )
+    } else {
+        format!("restart failed: {detail}")
+    }
 }
 
 /// Coalesced background config writer: pin/unpin/toggle mutations enqueue a
@@ -325,5 +354,50 @@ mod tests {
             })
             .collect();
         assert_eq!(entries, vec!["config.json".to_string()]);
+    }
+
+    #[test]
+    fn format_restart_error_classifies_auth_missing_cmd_and_fallback() {
+        for detail in [
+            "systemcore@robot.local: Permission denied (publickey,password).",
+            "AUTHENTICATION FAILED",
+        ] {
+            let msg = format_restart_error("systemcore", "robot.local", detail);
+            assert!(msg.contains("SSH key auth required for systemcore@robot.local"));
+            assert!(msg.contains("default password `systemcore`"));
+            assert!(msg.contains("Systemcore web UI"));
+            if cfg!(windows) {
+                assert!(!msg.contains("ssh-copy-id"));
+            } else {
+                assert!(msg.contains("ssh-copy-id systemcore@robot.local"));
+            }
+        }
+
+        for detail in [
+            "admin@172.22.11.2: Permission denied (publickey).",
+            "authentication failed",
+        ] {
+            assert_eq!(
+                format_restart_error("admin", "172.22.11.2", detail),
+                "restart failed: SSH auth denied for admin@172.22.11.2 — install SSH key or check Settings (,)"
+            );
+        }
+
+        assert_eq!(
+            format_restart_error("systemcore", "robot.local", "bash: foo: COMMAND NOT FOUND"),
+            "restart failed: restart command not found on robot.local — check Restart Command in Settings (,)"
+        );
+        assert_eq!(
+            format_restart_error(
+                "admin",
+                "172.22.11.2",
+                "/usr/local/frc/bin/frcRunRobot.sh: No such file or directory"
+            ),
+            "restart failed: restart command not found on 172.22.11.2 — check Restart Command in Settings (,)"
+        );
+        assert_eq!(
+            format_restart_error("admin", "172.22.11.2", "Connection timed out"),
+            "restart failed: Connection timed out"
+        );
     }
 }
