@@ -11,10 +11,11 @@ it by `scripts/release.sh` when the batch is ready to ship.
 ### Added
 
 - **Interactive `Success:` completion summaries for `riont skill install` and `uninstall`.**
-  When run in a terminal (`stderr` is a TTY), `riont skill install` and
-  `uninstall` now print human-readable `Success:` (and `Dry run:` / `Skipped:` /
-  `Refused:` / `Error:`) lines showing each target and installed path after the
-  JSON output, while keeping `stdout` pure JSON and non-TTY runs quiet.
+  When run in a terminal, `riont skill install` and `uninstall` now print
+  human-readable `Success:` (and `Dry run:` / `Not installed` / `Skipped` /
+  `Refused` / `Error`) lines showing each label and target path after the
+  JSON output, keeping `stdout` pure JSON with no extra summary lines in
+  scripts or pipes.
 
 ### Changed
 

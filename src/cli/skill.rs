@@ -3042,7 +3042,7 @@ mod tests {
         let mut single_opts = default_opts();
         single_opts.agents = vec![SkillAgentArg::Antigravity];
         let outcome = execute_install(&single_opts, &env, &mut Cursor::new(b""), &mut Vec::new());
-        let antigravity_path = home.join(".gemini/config/skills/riont/SKILL.md");
+        let antigravity_path = global_skill_path(&home, &GLOBAL_AGENTS[5]);
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3065,7 +3065,7 @@ mod tests {
         let mut multi_opts = default_opts();
         multi_opts.agents = vec![SkillAgentArg::Antigravity, SkillAgentArg::Agents];
         let outcome = execute_install(&multi_opts, &env, &mut Cursor::new(b""), &mut Vec::new());
-        let agents_path = home.join(".agents/skills/riont/SKILL.md");
+        let agents_path = global_skill_path(&home, &GLOBAL_AGENTS[0]);
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
