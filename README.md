@@ -10,15 +10,13 @@
 [![Release](https://img.shields.io/github/v/release/lukalyc/RIoNT?style=flat-square&label=version&color=3B82F6)](https://github.com/lukalyc/RIoNT/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/lukalyc/RIoNT?style=flat-square)](#license)
 [![Agent Skills](https://img.shields.io/badge/Agent_Skills-compatible-1b1b19?style=flat-square)](#install-the-ai-agent-skill)
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20x64%2FARM64-4B5563?style=flat-square)](#quick-start)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20x86__64%2FARM64-4B5563?style=flat-square)](#quick-start)
 [![Stars](https://img.shields.io/github/stars/lukalyc/RIoNT?style=flat-square)](https://github.com/lukalyc/RIoNT/stargazers)
 
 <!-- readme-gen:end:badges -->
 
 <!-- readme-gen:start:tech-stack -->
-<p align="center">
-  <img src="https://skillicons.dev/icons?i=rust,py&theme=dark" alt="Built with Rust and Python" />
-</p>
+<img src="https://skillicons.dev/icons?i=rust,py&theme=dark" alt="Built with Rust and Python" />
 <!-- readme-gen:end:tech-stack -->
 
 **[Install](#quick-start)** · **[AI Agent Skill](#install-the-ai-agent-skill)** · **[Usage](#usage)** · **[Keymap](#keymap)** · **[Field View](#field-visualization)** · **[Settings](#settings--persistence)** · **[Headless CLI](#headless-cli)** · **[Architecture](#architecture)** · **[Releases](https://github.com/lukalyc/RIoNT/releases/latest)** · **[Changelog](CHANGELOG.md)** · **[License](#license)**
@@ -141,13 +139,13 @@ Built for fast topic inspection in the pit and structured telemetry in scripts.
 <tr>
 <td width="50%" valign="top">
 
-**Topic Tree & Inspector**
+**Topic Tree & Inspector**<br />
 Live NT4 tree with folder counts, glob-pin markers, optional hiding of internal topics (`/.schema/*`, `.type`), `INSPECT` dock, dynamic `/.schema/struct:*` decoding, and `i` full-value/JSON/hex modal with `y` copy.
 
 </td>
 <td width="50%" valign="top">
 
-**Watchlist & Presets**
+**Watchlist & Presets**<br />
 Pin topics or subtrees, reorder (`J`/`K`), reveal in tree (`r`), persist `last_view`, and switch numbered workspace slots (`1`–`9`) with undo (`u`).
 
 </td>
@@ -155,13 +153,13 @@ Pin topics or subtrees, reorder (`J`/`K`), reveal in tree (`r`), persist `last_v
 <tr>
 <td width="50%" valign="top">
 
-**Field Visualization & Swerve**
+**Field Visualization & Swerve**<br />
 Braille maps for `Pose2d`, `Pose3d` (with `z`), `Pose2d[]`, Limelight, `.type`-gated `Field2d` (incl. 1-element `Pose2d[]`), swerve vectors, overlays (`o`), and alliance tinting.
 
 </td>
 <td width="50%" valign="top">
 
-**Dual roboRIO & Systemcore**
+**Dual roboRIO & Systemcore**<br />
 Zero-mode-switch support for WPILib 2026 & prior and 2027+ (`:6810`, `<team>:<port>`, `Telemetry`/`Tunables`/`DriverStation`/`Selectable`, 11 built-in 2027 schemas, auto SSH restart).
 
 </td>
@@ -169,13 +167,13 @@ Zero-mode-switch support for WPILib 2026 & prior and 2027+ (`:6810`, `<team>:<po
 <tr>
 <td width="50%" valign="top">
 
-**Inline Editing & Choosers**
+**Inline Editing & Choosers**<br />
 Full-precision pre-fill (untouched `Enter` is a no-op), boolean shorthands, cursor editing in modals, `String Chooser` & `Selectable` pickers, robust `/Tunables` edits, and `mutable: false` read-only guards.
 
 </td>
 <td width="50%" valign="top">
 
-**Headless CLI & Agent Skill**
+**Headless CLI & Agent Skill**<br />
 Strictly read-only JSON/NDJSON CLI (`status`, `tree`, `ls`, `get`, `watch`, `choosers`, `schema`) plus embedded `SKILL.md` (`riont skill`) for AI coding agents.
 
 </td>
@@ -183,13 +181,13 @@ Strictly read-only JSON/NDJSON CLI (`status`, `tree`, `ls`, `get`, `watch`, `cho
 <tr>
 <td width="50%" valign="top">
 
-**Settings Table & 16 Themes**
+**Settings Table & 16 Themes**<br />
 Interactive Settings Table (`,`), live-preview Theme Picker (`Theme: Select Theme`), 16 built-in themes (dark, colorblind-safe, retro/neon, light) with OSC 11/111 sync, `#RRGGBB` overrides, and opt-out mouse (`ui.mouse: false`).
 
 </td>
 <td width="50%" valign="top">
 
-**Resilient NT4.1 Networking**
+**Resilient NT4.1 Networking**<br />
 NT 4.1 negotiation with NT 4.0 fallback, active dead-link detection, reconnect stale-topic reconciliation, ANSI/control-character sanitization, and 5 prebuilt platform archives.
 
 </td>
@@ -468,15 +466,15 @@ graph LR
   TUI --> FIELD["riont-field<br/>field maps &amp; geometry"]
   NT4 --> STORE
   FIELD --> STORE
-  SKILL["skills/riont/SKILL.md<br/>embedded via include_str!"] --> TUI
+  TUI -.->|embeds| SKILL["skills/riont/SKILL.md<br/>embedded via include_str!"]
 ```
 
 | Component | Path | Responsibility |
 | --- | --- | --- |
-| `riont` | `src/` | Interactive `ratatui` TUI (`app/`, `ui/`), config/themes, and read-only headless CLI (`cli/`). |
-| `riont-nt4` | `crates/riont-nt4/` | NT4/NT4.1 WebSocket client, active dead-link probing, and stale-topic reconciliation. |
+| `riont` | `src/` | Interactive `ratatui` TUI (`app/`, `ui/`), config/themes, reconnect stale-topic reconciliation, and read-only headless CLI (`cli/`). |
+| `riont-nt4` | `crates/riont-nt4/` | NT4/NT4.1 WebSocket client, reconnect loop, clock sync, active dead-link probing, and publish retransmission. |
 | `riont-store` | `crates/riont-store/` | Topic store, dynamic `/.schema/struct:*` registry, WPILib 2026/2027 structs, and choosers. |
-| `riont-field` | `crates/riont-field/` | Embedded season field maps, pose/swerve geometry, and coordinate-origin handling. |
+| `riont-field` | `crates/riont-field/` | Embedded season field maps, wall classification, fit bounds, forced-pose parsing, and 2027→blue coordinate-origin transform. |
 | Agent Skill | `skills/riont/SKILL.md` | Embedded agent guide installed, checked, and removed by `riont skill`. |
 | E2E Harness | `test/harness.py` | Real binary contract tests against an `ntcore` NT4 server via `pyntcore` and `pyte`. |
 <!-- readme-gen:end:architecture -->
@@ -490,12 +488,12 @@ Core workspace directories and entry points:
 .
 ├── src/                  # Main binary crate (TUI, config, terminal theming, CLI)
 │   ├── app/              # Input, palette, presets, search, settings, watchlist
-│   ├── cli/              # Read-only headless CLI & `riont skill` installer
+│   ├── cli/              # Read-only headless CLI & riont skill installer
 │   └── ui/               # Ratatui views, field widget, inspector, themes, sanitizer
 ├── crates/
 │   ├── riont-nt4/        # NT4/NT4.1 WebSocket client
 │   ├── riont-store/      # Topic store, struct decoder, choosers
-│   └── riont-field/      # Field maps & pose geometry
+│   └── riont-field/      # Field maps, wall classification & 2027→blue transform
 ├── fields/               # Embedded season field JSONs (2024, 2025, 2026)
 ├── skills/riont/SKILL.md # Embedded AI Agent Skill guide
 ├── scripts/              # Installers, packaging, release, field & screenshot tools
@@ -515,6 +513,7 @@ RIONT owns fast NetworkTables navigation and topic inspection — see [ROADMAP.m
 
 - No graphs, plots, sparklines, data recording, or log replay (use AdvantageScope).
 - No driver/pit layout designer or alerting/threshold watches (use Elastic).
+- **No robot control beyond lightweight value writes** — full actuation and command frameworks stay in robot code.
 - Headless CLI v1 is strictly read-only (writes happen in the interactive TUI or robot code).
 - Team-agnostic — no team-specific logic.
 
