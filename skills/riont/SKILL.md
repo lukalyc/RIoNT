@@ -72,13 +72,13 @@ Real AdvantageKit and Phoenix 6 robots commonly publish 1,000–3,000+ topics. W
 
 ## roboRIO (2026 & prior) vs. Systemcore (2027+)
 
-- **Control system & FMS (`status`):** Reports `control_system` (`systemcore` | `roborio` | `unknown`), `wpilib_version`, and unified `fms`:
-  - **2027+:** Auto-decoded from `DriverStation/*` + `ControlWord` (`utility` mode replaces `test`; adds `op_mode`, `alliance_station_id`, `game_data`, `op_mode_hash`).
-  - **2026 & prior:** Auto-decoded from `FMSInfo/*`.
+- **Control system & FMS (`status`):** Reports `control_system` (`systemcore` | `roborio` | `unknown`), auto-detected from live NT4 metadata with host/port inference fallback when NT4 generation signals are absent, plus `wpilib_version` and unified `fms`:
+  - **2027+:** Auto-decoded from `DriverStation/*` + `ControlWord` (`utility` mode replaces `test`, while `fms.control.test` remains `true` when `mode` is `"utility"` / `robot_mode == 3` for backwards compatibility; `fms.control.op_mode_hash` is nested inside `fms.control`, while `op_mode`, `alliance_station_id`, and `game_data` sit at top-level `fms`).
+  - **2026 & prior:** Auto-decoded from `FMSInfo/*` (`fms.game_data` also populates from `FMSInfo/GameSpecificMessage` when present).
 - **Topic layout & tunable truth:** 2027 replaces `SmartDashboard/**` with `Telemetry/**` (read-only, `mutable: false`) and `Tunables/**` (`mutable: true`). Robust tunables split `<path>/value` (robot-confirmed truth, `robust: true`) from `<path>/tune` (retained dashboard request) — always trust `<path>/value` for live state and compare it to `<path>/tune` to catch clamped or rejected edits.
 - **Choosers (`choosers`):** `Selectable` (2027: `active` ← `selected/value`, `selected` ← `selected/tune`) and `String Chooser` (2026) are both returned with `kind: "selectable" | "string_chooser"`.
 - **Struct renames & additions:** 2027 renames `ChassisSpeeds` → `ChassisVelocities` and `SwerveModuleState` → `SwerveModuleVelocity`, and adds `ControlWord` (8 B), `ChassisAccelerations`, `SwerveModuleAcceleration`, `DifferentialDriveWheel*` (`Velocities`/`Accelerations`), `MecanumDriveWheel*` (`Velocities`/`Accelerations`), `HolonomicSample`, and `DifferentialSample`.
-- **WARNING — raw coordinate origin:** Headless CLI emits **raw NT4 coordinates untouched**! WPILib **2026 & prior** uses blue-corner origin `[0, L] × [0, W]` (`+X` toward Red), whereas WPILib **2027+** uses **field-center origin** `[-L/2, +L/2] × [-W/2, +W/2]` (`+X` toward Blue; `x_2027 = L/2 - x_2026`, `y_2027 = W/2 - y_2026`, `θ_2027 = θ_2026 + 180°`). Always check `status` (`control_system` / `wpilib_version`) before reasoning about pose coordinates. (Limelight `botpose_wpiblue` stays blue-corner; the interactive TUI auto-transforms WPILib 2027 poses on its Field canvas.)
+- **WARNING — raw coordinate origin:** Headless CLI emits **raw NT4 coordinates untouched**! WPILib **2026 & prior** uses blue-corner origin `[0, L] × [0, W]` (`+X` toward Red), whereas WPILib **2027+** uses **field-center origin** `[-L/2, +L/2] × [-W/2, +W/2]` (`+X` toward Blue; `x_2027 = L/2 - x_2026`, `y_2027 = W/2 - y_2026`, `θ_2027 = θ_2026 + 180°`). Always check `status` (`control_system` / `wpilib_version`) before reasoning about pose coordinates. (all Limelight pose topics stay untransformed; the interactive TUI auto-transforms WPILib 2027 poses on its Field canvas.)
 
 ## Subcommands & flags
 
@@ -165,6 +165,6 @@ riont watch -t 127.0.0.1 'Drive/Pose' --duration 3s --changes-only --count 10
 - **Systemcore USB-C timeout (OS IP mismatch):** USB-C uses **`172.26.0.1` on Windows** vs. **`172.27.0.1` on macOS/Linux** — verify you are using your host OS's address.
 - **Systemcore Wi-Fi AP timeout (`172.30.0.1:5810`):** The Systemcore AP auto-disables when connected to FMS; switch to `-t <team>` (robot radio), USB-C, or `robot.local`.
 - **`robot.local` mDNS lookup failure:** mDNS can fail across VLANs or Windows/Linux configs — pass the direct IP (`172.26.0.1`, `172.27.0.1`, `172.30.0.1`) or `-t <team>`.
-- **`:6810` connection refused:** The System Server only runs on Systemcore hardware — roboRIO and standard WPILib simulation do not expose `:6810`, so retry on `:5810`.
+- **`:6810` connection refused or timed out:** The System Server only runs on Systemcore hardware — roboRIO and standard WPILib simulation do not expose `:6810`, so retry on `:5810`.
 - **Radio timeout/unreachable (`10.TE.AM.2:5810`):** Verify Driver Station/robot radio link and team number, or fall back to USB tether or `-t 127.0.0.1`; raise `--timeout` on sluggish Wi-Fi.
 - **roboRIO USB tether timeout (`172.22.11.2:5810`):** Check the USB cable and roboRIO power, or pass `-t 127.0.0.1` for simulation.
