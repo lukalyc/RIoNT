@@ -8,6 +8,8 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-29
+
 ### Added
 
 - **Interactive `Success:` completion summaries for `riont skill install` and `uninstall`.**
