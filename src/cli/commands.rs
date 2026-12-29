@@ -8,7 +8,7 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use riont_nt4::{NtUpdate, SessionError, SessionOptions};
 use riont_store::schema::{builtin_wpilib_schema_names, schema_byte_size, WpilibField, WpilibType};
-use riont_store::store::{discover_choosers, NtValue, Store, TopicData};
+use riont_store::store::{discover_choosers, NtValue, Store, TopicData, WpilibGeneration};
 use serde_json::{json, Map, Value};
 
 use crate::app::is_internal_topic;
@@ -30,7 +30,8 @@ const MAX_CLI_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 /// via clap's `env` feature so `target_source` distinguishes `"env"` from `"flag"`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct NtArgs {
-    /// Robot/sim target: team number (e.g. 9986), IP, or host:port.
+    /// Robot/sim target: roboRIO (`172.22.11.2`, `<team>`) or Systemcore (`robot.local`,
+    /// `172.26.0.1`/`172.27.0.1` USB, `172.30.0.1` Wi-Fi, `:6810`, `<team>:6810`), IP, or host:port.
     /// Fallback order: --target -> RIONT_TARGET -> config.json last_target -> 172.22.11.2.
     #[arg(short = 't', long = "target")]
     pub target: Option<String>,
@@ -187,12 +188,25 @@ pub async fn cmd_status(nt: NtArgs, pretty: bool) -> Result<i32, CliError> {
                     topic_count += 1;
                 }
             }
+            let generation = match snap.store.wpilib_generation() {
+                WpilibGeneration::Unknown => {
+                    crate::app::helpers::infer_generation_from_target(&target.address)
+                }
+                detected => detected,
+            };
+            let control_system = match generation {
+                WpilibGeneration::Wpilib2027 => "systemcore",
+                WpilibGeneration::Wpilib2026 => "roborio",
+                WpilibGeneration::Unknown => "unknown",
+            };
             let payload = json!({
                 "connected": true,
                 "target": target.address,
                 "target_source": target.source,
                 "protocol": snap.protocol,
                 "server_info": snap.server_info,
+                "control_system": control_system,
+                "wpilib_version": snap.store.wpilib_version(),
                 "elapsed_ms": snap.elapsed.as_millis() as u64,
                 "topic_count": topic_count,
                 "internal_topic_count": internal_topic_count,
@@ -521,13 +535,19 @@ pub async fn cmd_ls(
         .map(|(_, name, td)| {
             let nt_type = td.data_type.as_str();
             let wire_type = td.type_str.as_deref().unwrap_or(nt_type);
-            json!({
-                "name": name,
-                "type": wire_type,
-                "nt_type": nt_type,
-                "persistent": td.persistent,
-                "retained": td.retained,
-            })
+            let mut obj = Map::new();
+            obj.insert("name".into(), Value::String(name.to_string()));
+            obj.insert("type".into(), Value::String(wire_type.to_string()));
+            obj.insert("nt_type".into(), Value::String(nt_type.to_string()));
+            obj.insert("persistent".into(), Value::Bool(td.persistent));
+            obj.insert("retained".into(), Value::Bool(td.retained));
+            if let Some(m) = td.mutable {
+                obj.insert("mutable".into(), Value::Bool(m));
+            }
+            if td.robust {
+                obj.insert("robust".into(), Value::Bool(true));
+            }
+            Value::Object(obj)
         })
         .collect();
     let returned = topics.len();
@@ -1441,7 +1461,7 @@ pub async fn cmd_watch(
     }
 }
 
-/// Discover WPILib `String Chooser` groups and report active/selected mismatches.
+/// Discover WPILib `String Chooser` and 2027 `Selectable` groups and report active/selected mismatches.
 pub async fn cmd_choosers(nt: NtArgs, pretty: bool) -> Result<i32, CliError> {
     let (timeout, settle) = validate_nt_timing(&nt)?;
     let target = load_target_readonly(nt.target.as_deref());
@@ -2219,11 +2239,80 @@ mod tests {
         assert_eq!(v["connected"], true);
         assert_eq!(v["target"], srv.addr);
         assert_eq!(v["target_source"], "flag");
+        assert_eq!(v["control_system"], "roborio");
+        assert!(v["wpilib_version"].is_null());
         assert_eq!(v["fms"]["is_red_alliance"], true);
         assert_eq!(v["fms"]["mode"], "auto");
         assert_eq!(v["fms"]["control"]["fms_attached"], true);
         assert!(v["topic_count"].as_u64().expect("topic_count") >= 10);
         assert_eq!(v["internal_topic_count"], 3); // .schema, Auto/.type, $internal
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn status_systemcore_2027_decodes_control_word_and_version() {
+        let op_mode_hash = 0x1122_3344u64;
+        // Utility (robot_mode=3) | enabled (bit 58) | ds_attached (bit 61).
+        let cw: u64 = op_mode_hash | (3u64 << 56) | (1u64 << 58) | (1u64 << 61);
+        let topics = vec![
+            MockTopic {
+                id: 1,
+                name: "/Robot/WPILibVersion".into(),
+                type_str: "string".into(),
+                persistent: false,
+                retained: true,
+                val: MockVal::Str("2027.1.0".into()),
+            },
+            MockTopic {
+                id: 2,
+                name: "/DriverStation/ControlWord".into(),
+                type_str: "struct:ControlWord".into(),
+                persistent: false,
+                retained: true,
+                val: MockVal::Raw(cw.to_le_bytes().to_vec()),
+            },
+            MockTopic {
+                id: 3,
+                name: "/DriverStation/AllianceStationID".into(),
+                type_str: "int".into(),
+                persistent: false,
+                retained: true,
+                val: MockVal::Int(5),
+            },
+            MockTopic {
+                id: 4,
+                name: "/DriverStation/OpMode".into(),
+                type_str: "string".into(),
+                persistent: false,
+                retained: true,
+                val: MockVal::Str("TestUtility".into()),
+            },
+            MockTopic {
+                id: 5,
+                name: "/DriverStation/GameData".into(),
+                type_str: "string".into(),
+                persistent: false,
+                retained: true,
+                val: MockVal::Str("RBR".into()),
+            },
+        ];
+
+        let srv = spawn_mock_server(topics, vec![]).await;
+        let (res, lines) = capture_stdout(|| cmd_status(nt_args(Some(&srv.addr)), false)).await;
+        assert_eq!(res.expect("status ok"), EXIT_OK);
+        assert_eq!(lines.len(), 1);
+        let v: Value = serde_json::from_str(&lines[0]).expect("json");
+        assert_eq!(v["connected"], true);
+        assert_eq!(v["control_system"], "systemcore");
+        assert_eq!(v["wpilib_version"], "2027.1.0");
+        assert_eq!(v["fms"]["mode"], "utility");
+        assert_eq!(v["fms"]["control"]["mode"], "utility");
+        assert_eq!(v["fms"]["control"]["test"], true);
+        assert_eq!(v["fms"]["control"]["op_mode_hash"], op_mode_hash);
+        assert_eq!(v["fms"]["is_red_alliance"], false);
+        assert_eq!(v["fms"]["station_number"], 2);
+        assert_eq!(v["fms"]["alliance_station_id"], 5);
+        assert_eq!(v["fms"]["op_mode"], "TestUtility");
+        assert_eq!(v["fms"]["game_data"], "RBR");
     }
 
     #[tokio::test(flavor = "current_thread")]

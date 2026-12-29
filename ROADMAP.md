@@ -101,6 +101,11 @@ overrides remain in `config.json`.
     `uninstall`) for the embedded `SKILL.md`. v1 stays strictly read-only in
     line with the Mission and Non-goals above (fast topic inspection, no
     logging/analysis or remote robot control).
+12. **Dual roboRIO (2026) & Systemcore (2027+) support.** ✅ **Done** (pending
+    release in `[Unreleased]`) — zero-mode-switch auto-detection of WPILib
+    generation, 2027 field coordinates (excluding Limelight), `/DriverStation`
+    + `ControlWord`, `Selectable`, robust `/Tunables`, Systemcore
+    presets/`:6810`/auto SSH restart, dual headless CLI, and updated `SKILL.md`.
 
 ## Parked — revisit after a full season of use
 

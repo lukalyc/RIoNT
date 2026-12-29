@@ -6,7 +6,10 @@ use std::time::Instant;
 
 use riont_store::pose::quaternion_to_yaw;
 use riont_store::schema::{decode_dynamic_struct_typed, DecodedValue};
-use riont_store::store::{decode_fms_control_word, ChooserInfo, NtValue, Store, TopicData};
+use riont_store::store::{
+    decode_fms_control_word, decode_wpilib2027_control_word, ChooserInfo, ChooserKind, NtValue,
+    Store, TopicData,
+};
 use serde_json::{json, Map, Number, Value};
 
 /// Maximum raw payload byte count emitted in hex objects unless `max_array == 0`.
@@ -88,6 +91,12 @@ pub fn encode_topic_json(
     map.insert("has_value".into(), Value::Bool(td.current.is_some()));
     map.insert("persistent".into(), Value::Bool(td.persistent));
     map.insert("retained".into(), Value::Bool(td.retained));
+    if let Some(m) = td.mutable {
+        map.insert("mutable".into(), Value::Bool(m));
+    }
+    if td.robust {
+        map.insert("robust".into(), Value::Bool(true));
+    }
     map.insert("server_ts_us".into(), json!(td.last_server_ts));
 
     if include_hz {
@@ -268,7 +277,7 @@ pub fn encode_topic_json(
     Value::Object(map)
 }
 
-/// Serialize a discovered WPILib `String Chooser` entry as JSON.
+/// Serialize a discovered WPILib `String Chooser` or 2027 `Selectable` entry as JSON.
 pub fn encode_chooser_json(c: &ChooserInfo) -> Value {
     json!({
         "path": c.path,
@@ -278,65 +287,107 @@ pub fn encode_chooser_json(c: &ChooserInfo) -> Value {
         "default": c.default,
         "effective": c.effective,
         "mismatch": c.mismatch,
+        "kind": match c.kind {
+            ChooserKind::StringChooser => "string_chooser",
+            ChooserKind::Selectable => "selectable",
+        },
     })
 }
 
-/// Serialize `FMSInfo/*` robot state from `store`, accepting both slashless
-/// and leading-`/` topic spellings.
+/// Serialize `DriverStation/*` (preferred) or `FMSInfo/*` robot state from `store`,
+/// accepting both slashless and leading-`/` topic spellings.
 pub fn encode_fms_json(store: &Store) -> Value {
-    let is_red_alliance = match lookup_fms_value(store, "FMSInfo/IsRedAlliance") {
-        Some(NtValue::Boolean(b)) => Value::Bool(*b),
-        _ => Value::Null,
-    };
-    let control = match lookup_fms_value(store, "FMSInfo/FMSControlData") {
-        Some(NtValue::Int(word)) => Some(decode_fms_control_word(*word)),
+    let alliance_station_id = match lookup_fms_value(store, "DriverStation/AllianceStationID") {
+        Some(NtValue::Int(id)) => Some(*id),
         _ => None,
+    };
+    let is_red_alliance = if let Some(id) = alliance_station_id {
+        match id {
+            1..=3 => Value::Bool(true),
+            4..=6 => Value::Bool(false),
+            _ => Value::Null,
+        }
+    } else {
+        lookup_first_bool(
+            store,
+            &["DriverStation/IsRedAlliance", "FMSInfo/IsRedAlliance"],
+        )
+        .map_or(Value::Null, Value::Bool)
+    };
+    let (control, op_mode_hash) = match lookup_fms_value(store, "DriverStation/ControlWord")
+        .and_then(|v| match v {
+            NtValue::Raw(bytes) => decode_wpilib2027_control_word(bytes),
+            _ => None,
+        }) {
+        Some(state27) => (Some(state27.control), Some(state27.op_mode_hash)),
+        None => match lookup_fms_value(store, "FMSInfo/FMSControlData") {
+            Some(NtValue::Int(word)) => (Some(decode_fms_control_word(*word)), None),
+            _ => (None, None),
+        },
     };
     let mode = control.as_ref().map_or("unknown", |state| state.mode);
     let control_json = match control {
-        Some(state) => json!({
-            "control_word": state.control_word,
-            "enabled": state.enabled,
-            "autonomous": state.autonomous,
-            "test": state.test,
-            "e_stop": state.e_stop,
-            "fms_attached": state.fms_attached,
-            "ds_attached": state.ds_attached,
-            "mode": state.mode,
-        }),
+        Some(state) => {
+            let mut map = Map::new();
+            map.insert("control_word".into(), json!(state.control_word));
+            map.insert("enabled".into(), Value::Bool(state.enabled));
+            map.insert("autonomous".into(), Value::Bool(state.autonomous));
+            map.insert("test".into(), Value::Bool(state.test));
+            map.insert("e_stop".into(), Value::Bool(state.e_stop));
+            map.insert("fms_attached".into(), Value::Bool(state.fms_attached));
+            map.insert("ds_attached".into(), Value::Bool(state.ds_attached));
+            map.insert("mode".into(), Value::String(state.mode.to_string()));
+            if let Some(hash) = op_mode_hash {
+                map.insert("op_mode_hash".into(), json!(hash));
+            }
+            Value::Object(map)
+        }
         None => Value::Null,
     };
-    let event_name = match lookup_fms_value(store, "FMSInfo/EventName") {
-        Some(NtValue::Str(s)) => Value::String(s.clone()),
-        _ => Value::Null,
-    };
-    let match_type = match lookup_fms_value(store, "FMSInfo/MatchType") {
+    let event_name = lookup_first_str(store, &["DriverStation/EventName", "FMSInfo/EventName"])
+        .map_or(Value::Null, |s| Value::String(s.to_string()));
+    let match_type = lookup_first_int(store, &["DriverStation/MatchType", "FMSInfo/MatchType"])
+        .map_or(Value::Null, |i| json!(i));
+    let match_number =
+        lookup_first_int(store, &["DriverStation/MatchNumber", "FMSInfo/MatchNumber"])
+            .map_or(Value::Null, |i| json!(i));
+    let station_number = match lookup_fms_value(store, "DriverStation/StationNumber") {
         Some(NtValue::Int(i)) => json!(i),
-        _ => Value::Null,
+        _ => match alliance_station_id {
+            Some(id @ 1..=3) => json!(id),
+            Some(id @ 4..=6) => json!(id - 3),
+            _ => match lookup_fms_value(store, "FMSInfo/StationNumber") {
+                Some(NtValue::Int(i)) => json!(i),
+                _ => Value::Null,
+            },
+        },
     };
-    let match_number = match lookup_fms_value(store, "FMSInfo/MatchNumber") {
-        Some(NtValue::Int(i)) => json!(i),
-        _ => Value::Null,
-    };
-    let station_number = match lookup_fms_value(store, "FMSInfo/StationNumber") {
-        Some(NtValue::Int(i)) => json!(i),
-        _ => Value::Null,
-    };
-    let match_time_s = match lookup_fms_value(store, "FMSInfo/MatchTime") {
-        Some(NtValue::Double(t)) => json_f64(*t),
-        _ => Value::Null,
-    };
+    let match_time_s =
+        lookup_first_double(store, &["DriverStation/MatchTime", "FMSInfo/MatchTime"])
+            .map_or(Value::Null, json_f64);
 
-    json!({
-        "is_red_alliance": is_red_alliance,
-        "control": control_json,
-        "mode": mode,
-        "event_name": event_name,
-        "match_type": match_type,
-        "match_number": match_number,
-        "station_number": station_number,
-        "match_time_s": match_time_s,
-    })
+    let mut map = Map::new();
+    map.insert("is_red_alliance".into(), is_red_alliance);
+    map.insert("control".into(), control_json);
+    map.insert("mode".into(), Value::String(mode.to_string()));
+    map.insert("event_name".into(), event_name);
+    map.insert("match_type".into(), match_type);
+    map.insert("match_number".into(), match_number);
+    map.insert("station_number".into(), station_number);
+    map.insert("match_time_s".into(), match_time_s);
+    if let Some(NtValue::Str(op_mode)) = lookup_fms_value(store, "DriverStation/OpMode") {
+        map.insert("op_mode".into(), Value::String(op_mode.clone()));
+    }
+    if let Some(id) = alliance_station_id {
+        map.insert("alliance_station_id".into(), json!(id));
+    }
+    if let Some(game_data) = lookup_first_str(
+        store,
+        &["DriverStation/GameData", "FMSInfo/GameSpecificMessage"],
+    ) {
+        map.insert("game_data".into(), Value::String(game_data.to_string()));
+    }
+    Value::Object(map)
 }
 
 /// Write a JSON value followed by a newline and flush `out`.
@@ -429,6 +480,42 @@ fn lookup_fms_value<'a>(store: &'a Store, key: &str) -> Option<&'a NtValue> {
         .topics
         .get(&with_slash)
         .and_then(|t| t.current.as_ref())
+}
+
+fn lookup_first_bool(store: &Store, keys: &[&str]) -> Option<bool> {
+    for key in keys {
+        if let Some(NtValue::Boolean(b)) = lookup_fms_value(store, key) {
+            return Some(*b);
+        }
+    }
+    None
+}
+
+fn lookup_first_int(store: &Store, keys: &[&str]) -> Option<i64> {
+    for key in keys {
+        if let Some(NtValue::Int(i)) = lookup_fms_value(store, key) {
+            return Some(*i);
+        }
+    }
+    None
+}
+
+fn lookup_first_double(store: &Store, keys: &[&str]) -> Option<f64> {
+    for key in keys {
+        if let Some(NtValue::Double(d)) = lookup_fms_value(store, key) {
+            return Some(*d);
+        }
+    }
+    None
+}
+
+fn lookup_first_str<'a>(store: &'a Store, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(NtValue::Str(s)) = lookup_fms_value(store, key) {
+            return Some(s.as_str());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1055,7 +1142,7 @@ mod tests {
             default: Some("A".into()),
             effective: Some("A".into()),
             mismatch: true,
-            kind: riont_store::store::ChooserKind::StringChooser,
+            kind: ChooserKind::StringChooser,
         };
         assert_eq!(
             encode_chooser_json(&info),
@@ -1067,8 +1154,15 @@ mod tests {
                 "default": "A",
                 "effective": "A",
                 "mismatch": true,
+                "kind": "string_chooser",
             })
         );
+
+        let selectable = ChooserInfo {
+            kind: ChooserKind::Selectable,
+            ..info
+        };
+        assert_eq!(encode_chooser_json(&selectable)["kind"], "selectable");
     }
 
     #[test]
@@ -1121,6 +1215,167 @@ mod tests {
                 "match_time_s": 13.5,
             })
         );
+    }
+
+    #[test]
+    fn encode_fms_json_prefers_driver_station_and_falls_back_per_field() {
+        let now = Instant::now();
+        let mut store = Store::new();
+
+        // Populate legacy FMSInfo/* values as fallback baseline.
+        store.apply_value("FMSInfo/IsRedAlliance", NtValue::Boolean(true), 1, now);
+        store.apply_value("FMSInfo/FMSControlData", NtValue::Int(0x31), 2, now); // teleop
+        store.apply_value("FMSInfo/EventName", NtValue::Str("HOPPER".into()), 3, now);
+        store.apply_value("FMSInfo/MatchType", NtValue::Int(1), 4, now);
+        store.apply_value("FMSInfo/MatchNumber", NtValue::Int(17), 5, now);
+        store.apply_value("FMSInfo/StationNumber", NtValue::Int(2), 6, now);
+        store.apply_value("FMSInfo/MatchTime", NtValue::Double(88.5), 7, now);
+        store.apply_value(
+            "FMSInfo/GameSpecificMessage",
+            NtValue::Str("LEGACY".into()),
+            8,
+            now,
+        );
+
+        // 2027 ControlWord: utility (robot_mode=3), enabled (bit 58), ds_attached (bit 61).
+        let hash = 0x1234_5678_9abcu64;
+        let cw: u64 = hash | (3u64 << 56) | (1u64 << 58) | (1u64 << 61);
+        store.apply_value(
+            "/DriverStation/ControlWord",
+            NtValue::Raw(cw.to_le_bytes().to_vec()),
+            9,
+            now,
+        );
+        // Blue station 2 (AllianceStationID = 5) overrides IsRedAlliance & derives station_number.
+        store.apply_value("DriverStation/AllianceStationID", NtValue::Int(5), 10, now);
+        store.apply_value(
+            "/DriverStation/OpMode",
+            NtValue::Str("SysId".into()),
+            11,
+            now,
+        );
+
+        let encoded = encode_fms_json(&store);
+        assert_eq!(
+            encoded,
+            json!({
+                "is_red_alliance": false,
+                "control": {
+                    "control_word": cw as i64,
+                    "enabled": true,
+                    "autonomous": false,
+                    "test": true,
+                    "e_stop": false,
+                    "fms_attached": false,
+                    "ds_attached": true,
+                    "mode": "utility",
+                    "op_mode_hash": hash,
+                },
+                "mode": "utility",
+                "event_name": "HOPPER",
+                "match_type": 1,
+                "match_number": 17,
+                "station_number": 2,
+                "match_time_s": 88.5,
+                "op_mode": "SysId",
+                "alliance_station_id": 5,
+                "game_data": "LEGACY",
+            })
+        );
+
+        // DriverStation/GameData overrides FMSInfo/GameSpecificMessage; Red station 3 maps cleanly.
+        store.apply_value(
+            "DriverStation/GameData",
+            NtValue::Str("RGB".into()),
+            12,
+            now,
+        );
+        store.apply_value("DriverStation/AllianceStationID", NtValue::Int(3), 13, now);
+        let red = encode_fms_json(&store);
+        assert_eq!(red["is_red_alliance"], true);
+        assert_eq!(red["station_number"], 3);
+        assert_eq!(red["alliance_station_id"], 3);
+        assert_eq!(red["game_data"], "RGB");
+
+        // AllianceStationID == 0 yields null is_red_alliance (does not fall back to IsRedAlliance)
+        // and lets FMSInfo/StationNumber supply station_number when DS StationNumber is absent.
+        store.apply_value("DriverStation/AllianceStationID", NtValue::Int(0), 14, now);
+        let unassigned = encode_fms_json(&store);
+        assert_eq!(unassigned["is_red_alliance"], Value::Null);
+        assert_eq!(unassigned["alliance_station_id"], 0);
+        assert_eq!(unassigned["station_number"], 2);
+    }
+
+    #[test]
+    fn encode_topic_json_emits_mutable_and_robust_only_when_set() {
+        let now = Instant::now();
+        let mut store = Store::new();
+
+        make_topic(
+            &mut store,
+            "/Legacy/Topic",
+            NtType::Double,
+            None,
+            Some(NtValue::Double(1.0)),
+            1,
+            now,
+        );
+        let legacy = encode_topic_json(
+            store.topics.get("/Legacy/Topic").unwrap(),
+            &store,
+            8,
+            false,
+            false,
+            now,
+        );
+        assert!(legacy.get("mutable").is_none());
+        assert!(legacy.get("robust").is_none());
+
+        make_topic(
+            &mut store,
+            "/SysCore/ReadOnly",
+            NtType::Double,
+            None,
+            Some(NtValue::Double(2.0)),
+            2,
+            now,
+        );
+        store.topics.get_mut("/SysCore/ReadOnly").unwrap().mutable = Some(false);
+        let ro = encode_topic_json(
+            store.topics.get("/SysCore/ReadOnly").unwrap(),
+            &store,
+            8,
+            false,
+            false,
+            now,
+        );
+        assert_eq!(ro["mutable"], false);
+        assert!(ro.get("robust").is_none());
+
+        make_topic(
+            &mut store,
+            "/SysCore/TunableRobust",
+            NtType::Double,
+            None,
+            Some(NtValue::Double(3.0)),
+            3,
+            now,
+        );
+        {
+            let td = store.topics.get_mut("/SysCore/TunableRobust").unwrap();
+            td.mutable = Some(true);
+            td.robust = true;
+        }
+        let tr = encode_topic_json(
+            store.topics.get("/SysCore/TunableRobust").unwrap(),
+            &store,
+            8,
+            false,
+            false,
+            now,
+        );
+        assert_eq!(tr["mutable"], true);
+        assert_eq!(tr["robust"], true);
     }
 
     #[test]

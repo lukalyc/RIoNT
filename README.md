@@ -9,10 +9,10 @@ A keyboard-first NetworkTables (NT4) dashboard for FRC (with optional additive m
 - **Topic tree** — browse live NT4 topics with folder child counts, glob-pin markers, optional hiding of internal metadata topics (`/.schema/*`, `.type`), and scroll-into-view navigation.
 - **Inspector dock (`INSPECT`) & full-value viewer (`i`)** — live metadata, dynamic WPILib struct decoding from `/.schema/struct:*` definitions (with schema-leaf and hex fallbacks), and a scrollable full-value/JSON/hex popup with clipboard copy (`y`).
 - **Watchlist** — pin topics or entire subtrees, reorder cards/groups (`J`/`K`), reveal any card in the tree (`r`), and persist your live view across sessions.
-- **Field visualization** — braille top-down field maps for `Pose2d`, `Pose3d` (with `z`), `Pose2d[]`, Limelight poses, and `.type`-gated `Field2d`, plus WPILib `SwerveModuleState[]` / `SwerveModuleVelocity[]` wheel vectors and composite overlay groups (`o`).
-- **Inline editing & `SendableChooser` picker** — full-precision pre-fill (untouched `Enter` is a no-op), boolean shorthands (`t`/`f`, `1`/`0`, `on`/`off`, `yes`/`no`), cursor editing in every modal, and a scrollable option picker for WPILib `String Chooser` topics/folders.
+- **Field visualization** — braille top-down field maps for `Pose2d`, `Pose3d` (with `z`), `Pose2d[]`, Limelight poses, and `.type`-gated `Field2d` (including 1-element `Pose2d[]` `Field2d/Robot`), WPILib 2026 blue-corner and 2027+ center-origin auto-detection (keeping Limelight `botpose_wpiblue` in the blue-corner frame), alliance tinting from `FMSInfo/IsRedAlliance` or `DriverStation/AllianceStationID`, WPILib `SwerveModuleState[]` / `SwerveModuleVelocity[]` wheel vectors, and composite overlay groups (`o`).
+- **Inline editing & chooser picker** — full-precision pre-fill (untouched `Enter` is a no-op), boolean shorthands (`t`/`f`, `1`/`0`, `on`/`off`, `yes`/`no`), cursor editing in every modal, scrollable option pickers for WPILib `String Chooser` (`SendableChooser`) and 2027 `Selectable` topics/folders, transparent robust `/Tunables` editing (`<path>/value` → retained `<path>/tune`), and `mutable: false` read-only protection.
 - **Command palette & presets** — fuzzy action runner (`:` / `Ctrl-P`) and numbered preset slots (`1`–`9`) with undo (`u`).
-- **Resilient NT4 networking & cross-platform builds** — NT 4.1 negotiation with NT 4.0 fallback, active dead-link detection, reconnect stale-topic reconciliation, ANSI/control-character sanitization, and prebuilt binaries for Windows, macOS (Intel & Apple Silicon), and Linux (x86_64 & ARM64).
+- **Dual roboRIO & Systemcore NT4 networking** — zero-mode-switch support for roboRIO (WPILib 2026 & prior) and Systemcore (WPILib 2027+, including System Server `:6810` and `<team>:<port>` targets), auto SSH restart adaptation (`systemcore` + `sudo systemctl restart robot`), NT 4.1 negotiation with NT 4.0 fallback, active dead-link detection, reconnect stale-topic reconciliation, ANSI/control-character sanitization, and prebuilt binaries for Windows, macOS (Intel & Apple Silicon), and Linux (x86_64 & ARM64).
 - **Configurable UI & additive mouse** — in-app Settings Table (`,`) for pane splits, theme, mouse, field, navigation, and system settings; 16 built-in themes (dark, colorblind-safe, retro/neon, and light) with full-surface backgrounds/cards/HUD/selection and live-preview picker (`Theme: Select Theme`); `#RRGGBB` color overrides in `config.json`; and opt-out mouse support (`ui.mouse: false`).
 
 ## Installation
@@ -94,7 +94,7 @@ Download the matching archive from [GitHub Releases](https://github.com/lukalyc/
 | `f` | — | enlarged field view (toggle) on a hovered field card |
 | `v` | — | toggle pose card between field map and compact numeric card |
 | `o` | — | overlay: merge field cards into one composite field |
-| `e` / `Enter` | edit value (bool/int/double/string) or open `SendableChooser` picker on chooser topics (`e` also works on chooser folders; `Enter` on folders still folds) | edit active card or open `SendableChooser` picker |
+| `e` / `Enter` | edit value (bool/int/double/string, or robust `/Tunables` `<path>/value` → `<path>/tune`) or open `SendableChooser` / `Selectable` picker (`e` also works on chooser folders; `Enter` on folders still folds) | edit active card or open `SendableChooser` / `Selectable` picker |
 | `Tab` | → watchlist | → tree |
 | `/` | fuzzy search; `Space` pins a match, `Enter` jumps to it | |
 | `c` | connection picker | |
@@ -107,7 +107,7 @@ Download the matching archive from [GitHub Releases](https://github.com/lukalyc/
 | `q` | quit | |
 | `Ctrl-C` | closes active modal/overlay (only quits from main normal mode) | same |
 
-Inline edits pre-fill the topic's full precision (pressing `Enter` untouched is a no-op) and accept boolean shorthands (`t`/`f`, `1`/`0`, `on`/`off`, `yes`/`no`). All modal text inputs support cursor editing (`Left`/`Right`/`Home`/`End`, `Delete`, `Ctrl-A`/`E`/`U`/`K`/`W`), and `Ctrl-C` cancels any modal without quitting. In the `i` full-value inspector, scroll with `j`/`k`, `PgUp`/`PgDn`, or `g`/`G`, press `y` to copy the raw value, and close with `i`, `Esc`, `q`, or `Ctrl-C`.
+Inline edits pre-fill the topic's full precision (pressing `Enter` untouched is a no-op) and accept boolean shorthands (`t`/`f`, `1`/`0`, `on`/`off`, `yes`/`no`). Robust `/Tunables` `<path>/value` entries transparently publish to `<path>/tune` as `retained: true` using `value`'s type hint, and topics flagged `mutable: false` refuse edits with a `read-only` inspector flag, dim tree tag, and warning toast. All modal text inputs support cursor editing (`Left`/`Right`/`Home`/`End`, `Delete`, `Ctrl-A`/`E`/`U`/`K`/`W`), and `Ctrl-C` cancels any modal without quitting. In the `i` full-value inspector, scroll with `j`/`k`, `PgUp`/`PgDn`, or `g`/`G`, press `y` to copy the raw value, and close with `i`, `Esc`, `q`, or `Ctrl-C`.
 
 Mouse support is additive and enabled by default: click the tree or watchlist panes, topic rows (or `[+]` / focused directories to fold), watchlist cards, and top-right `[1]`–`[9]` preset pills; scroll with the wheel; and click outside any modal to dismiss it. Hold `Shift` (or `Option` on macOS) and drag to copy text in your terminal — or set `"mouse": false` under `"ui"` in `config.json` to disable mouse capture completely.
 
@@ -136,13 +136,16 @@ the footprint size comes from `config.json` (`field.robot_length_m` /
   elevation `z` in `INSPECT`, collapsed numeric cards, and the enlarged field view),
   `struct:Pose2d[]` (rendered as compact dots when more than 8 poses, without
   swerve vectors), and `Field2d` `<prefix>/Robot` poses **only** when
-  `<prefix>/.type == "Field2d"` is advertised. Lookalikes — target poses,
-  arbitrary `double[6]` arrays — stay ordinary value cards.
-- **Swerve & chassis structs:** decodes `struct:SwerveModuleState[]` and
-  `struct:SwerveModuleVelocity[]` in WPILib's speed-first `(speed, angle)`
+  `<prefix>/.type == "Field2d"` is advertised (including 1-element `Pose2d[]`
+  `Field2d/Robot` trails, swerve vectors, and readouts). Lookalikes — target
+  poses, arbitrary `double[6]` arrays — stay ordinary value cards.
+- **Swerve, chassis & WPILib 2027 structs:** decodes `struct:SwerveModuleState[]`
+  and `struct:SwerveModuleVelocity[]` in WPILib's speed-first `(speed, angle)`
   order and renders signed wheel vectors (flipped 180° for negative speeds in
   both blue- and red-alliance views), alongside `struct:ChassisSpeeds` /
-  `struct:ChassisVelocities` and `struct:Twist2d`.
+  `struct:ChassisVelocities`, `struct:Twist2d`, and 11 built-in WPILib 2027
+  struct schemas (`ControlWord`, `ChassisVelocities`, `SwerveModuleVelocity`,
+  accelerations, and samples).
 - **Dynamic WPILib struct decoding:** schemas advertised on
   `/.schema/struct:*` topics decode binary payloads into named `field = value`
   rows in `INSPECT` (and the `i` modal, with extended hex dumps up to 4,096
@@ -157,9 +160,17 @@ the footprint size comes from `config.json` (`field.robot_length_m` /
 - **Overlay groups:** `o` on a field card merges it with other overlaid
   field cards into ONE composite card — compare odometry against a vision
   estimate on a single field, with a per-topic legend. `o` again unmerges.
-- **Alliance color** follows the exact `FMSInfo/IsRedAlliance` topic
-  (neutral cyan if topic not found). Flipping the field geometry is done via
-  user setting (`Field: Set Alliance Blue` / `Field: Set Alliance Red`).
+- **Coordinate origin (2026 vs 2027+):** RIONT auto-detects the WPILib
+  generation from `Robot/WPILibVersion` and unambiguous live NT4 signals
+  (falling back to host/port hints) with zero mode switching. WPILib 2026 &
+  prior topics use the blue-corner origin `(0, 0)`; WPILib 2027+ (Systemcore)
+  renders in the center-origin `(0, 0)` frame while showing native coordinates
+  in `FieldView`. Limelight `botpose_wpiblue` always stays in the blue-corner
+  frame.
+- **Alliance color** follows `FMSInfo/IsRedAlliance` (roboRIO / 2026 & prior)
+  or `DriverStation/AllianceStationID` (Systemcore / 2027+), falling back to
+  neutral cyan if absent. Flipping the field geometry is done via user setting
+  (`Field: Set Alliance Blue` / `Field: Set Alliance Red`).
 - **Built-in `2026-rebuilt` map & `scripts/fetch_field.py`:** the embedded
   `2026-rebuilt` map uses `16.541 × 8.069 m` field extents
   (`fields/2026-rebuilt.json`, derived from the Choreo SVG whose outer wall
@@ -171,15 +182,30 @@ the footprint size comes from `config.json` (`field.robot_length_m` /
 ## Usage
 
 ```
-riont 9986            # team number -> 10.99.86.2
-riont 172.22.11.2     # direct IP (USB tether)
+riont 9986            # roboRIO team number -> 10.99.86.2 (TCP 5810)
+riont 9986:6810       # Systemcore team target on System Server port (TCP 6810)
+riont 172.22.11.2     # roboRIO USB tether (TCP 5810)
+riont robot.local     # Systemcore mDNS hostname (TCP 5810; :6810 for System Server)
+riont 172.26.0.1      # Systemcore USB-C on Windows (172.27.0.1 on macOS/Linux)
+riont 172.30.0.1      # Systemcore Wi-Fi AP
 riont 127.0.0.1:5810  # explicit host:port (e.g. robot simulation)
 riont                 # last successfully connected target, else 172.22.11.2
 ```
 
-Connects on TCP 5810 (NT4 WebSocket) and auto-reconnects forever. The last
-successfully connected target is remembered and reused by a bare `riont`
-launch. Retarget mid-session with `c`.
+Connects on TCP `5810` by default (NT4 WebSocket; or TCP `6810` for Systemcore
+System Server, shown as `:6810` in the HUD) and auto-reconnects forever. The
+last successfully connected target is remembered and reused by a bare `riont`
+launch. Retarget mid-session with `c` — the Connection Picker includes built-in
+Systemcore presets (`robot.local`, OS-aware USB-C `172.26.0.1` on Windows /
+`172.27.0.1` on macOS/Linux, and Wi-Fi AP `172.30.0.1`) alongside saved targets,
+and both the Connection Picker and Remove Target picker scroll with `g`/`G`
+jumps.
+
+On WPILib 2027+ (Systemcore), RIONT automatically handles `Telemetry`,
+`Tunables` (editing `<path>/value` writes `<path>/tune` as `retained: true`
+using `value`'s type hint), `DriverStation` / `ControlWord`, and `Selectable`
+choosers (root-only `[chooser]` badge; `selected/value` active, `selected/tune`
+retained write) with no mode flag required.
 
 ## Settings & persistence
 
@@ -222,6 +248,14 @@ supported and migrate automatically when saved. Commit `config.json` to your
 team repo so everyone gets the same views. The live watchlist persists to
 `last_view` after every change and is restored on the next launch.
 
+SSH robot-code restart automatically adapts to the connected platform:
+roboRIO targets keep the `admin` / `/usr/local/frc/bin/frcRunRobot.sh restart`
+defaults shown above, while Systemcore targets automatically use `systemcore`
+and `sudo systemctl restart robot`. Any custom `system.ssh_user` or
+`system.restart_cmd` override in `config.json` is preserved, and loopback
+simulation targets (`127.0.0.1`, `::1`, `localhost`) are blocked from SSH
+restart.
+
 The `ui` block controls pane sizing, themes, colors, and mouse input (theme,
 pane splits, and mouse capture are editable in-app via the Settings Table `,` /
 `Settings: Open Settings Table` and `Theme: Select Theme`, while `ui.colors`
@@ -255,31 +289,49 @@ Recent command palette (`:` / `Ctrl-P`) additions include:
 - `Settings: Set External Editor` — sets `system.editor` in `config.json` (accepts a path or command with arguments; leave blank to reset to the system default `$VISUAL`, then `$EDITOR`).
 - `Settings: Open Configuration` — opens `config.json` with `system.editor` (or `$VISUAL` / `$EDITOR` when unset). Before launching, RIONT shows a warning confirmation modal explaining that opening the editor will suspend RIONT until it closes (`y`/`Enter` opens, `e` changes the editor, `n`/`Esc` cancels). If no editor is configured and neither `$VISUAL` nor `$EDITOR` is set, RIONT stays open and reports an error toast.
 
-`Settings: View Settings` opens a scrollable popup (`j`/`k` scroll, `g`/`G` jump, `e` open Settings Table, `Esc`/`q`/`Enter`/`Ctrl-C` close) showing the config file path, active link state alongside the latest disconnect diagnostic (with age), resolved UI summary (`theme`, `split`, `mouse`, and color override counts), and active external editor setting (or `none`).
+`Settings: View Settings` opens a scrollable popup (`j`/`k` scroll, `g`/`G` jump, `e` open Settings Table, `Esc`/`q`/`Enter`/`Ctrl-C` close) showing the config file path, active link state alongside the latest disconnect diagnostic (with age), a quiet `robot:` row showing the detected control system / WPILib generation, resolved UI summary (`theme`, `split`, `mouse`, and color override counts), and active external editor setting (or `none`).
 
 ## Headless CLI & AI Agent Skill
 
 RIONT also includes a strictly read-only headless CLI (v1) for scripts and AI
-agents. Subcommands emit compact single-line JSON (NDJSON for `watch`; pass
+agents covering both roboRIO (WPILib 2026 & prior) and Systemcore (WPILib
+2027+). Subcommands emit compact single-line JSON (NDJSON for `watch`; pass
 `--pretty` on snapshot commands for indented JSON), work without a TTY, and
 have zero side effects — `config.json` is read-only, no debug logs are
 written to the current directory, and running them alongside an open `riont`
 TUI is safe.
 
 ```sh
-riont status -t 127.0.0.1         # sim (also: 172.22.11.2 USB, <team> radio)
+riont status -t 127.0.0.1         # control_system, wpilib_version, FMSInfo / DriverStation + ControlWord
+riont status -t 9986:6810         # Systemcore System Server on TCP 6810
 riont tree --depth 2 -t 9986      # topic hierarchy (optional prefix)
-riont ls 'Swerve/*' --type double # glob / --search / --type filter
-riont get 'SmartDashboard/*'      # current values (decoded structs, explicit NaN/Infinity)
-riont watch 'FMSInfo/*' --count 5 # NDJSON stream (default --duration 5s)
-riont choosers -t 172.22.11.2     # SendableChooser states and options
-riont schema --builtin-only       # built-in WPILib struct schemas (omit flag for live)
+riont ls 'Swerve/*' --type double # glob / --search / --type filter (exposes mutable/robust when set)
+riont get 'Telemetry/*'           # current values (decoded structs, explicit NaN/Infinity; mutable/robust)
+riont watch 'DriverStation/*' --count 5 # NDJSON stream (default --duration 5s; mutable/robust)
+riont choosers -t 172.22.11.2     # SendableChooser and Selectable states (kind: string_chooser | selectable)
+riont schema --builtin-only       # built-in WPILib 2026/2027 struct schemas (omit flag for live)
 ```
 
 - **Target selection (`-t` / `--target`):** accepts a sim IP or host:port
-  (`127.0.0.1`), USB tether IP (`172.22.11.2`), or team number (`<team>` →
-  `10.TE.AM.2`). Fallback order: `--target` → `RIONT_TARGET` → `config.json`
-  `last_target` → `172.22.11.2`.
+  (`127.0.0.1`), roboRIO USB tether (`172.22.11.2`), Systemcore mDNS
+  (`robot.local`), Systemcore USB-C (`172.26.0.1` on Windows / `172.27.0.1` on
+  macOS/Linux), Systemcore Wi-Fi AP (`172.30.0.1`), team number (`<team>` →
+  `10.TE.AM.2`), or `<team>:<port>` (e.g. `9986:6810` for System Server).
+  Fallback order: `--target` → `RIONT_TARGET` → `config.json` `last_target` →
+  `172.22.11.2`. On connection failures, disconnect hints call out Systemcore
+  endpoints (`:6810`, Windows/Unix USB IP, Wi-Fi AP, `robot.local`).
+- **Dual WPILib metadata:** `status` reports `control_system` and
+  `wpilib_version` and normalizes `/DriverStation` + `ControlWord` (including
+  `utility` mode, `op_mode`, `alliance_station_id`, and `game_data`) alongside
+  legacy `/FMSInfo`. `choosers` handles both `SendableChooser` and 2027
+  `Selectable` (`kind: "string_chooser" | "selectable"`). `ls`, `get`, and
+  `watch` include `mutable` and `robust` flags when set (such as read-only
+  topics or `/Tunables` entries).
+- **Raw coordinate origins:** headless `get` and `watch` return raw pose
+  coordinates directly from NetworkTables without transforming them — WPILib
+  2026 & prior topics use the blue-corner origin `(0, 0)`, WPILib 2027+ topics
+  use center-origin `(0, 0)`, and Limelight `botpose_wpiblue` stays in the
+  blue-corner frame.
 - **Exit codes:** `0` ok, `1` local I/O error, `2` usage or read-only error
   (mutating verbs such as `set`, `put`, `publish`, `write`, `delete`, and
   `unset` are rejected), `3` connection or timeout failure, `4` topic or
@@ -288,7 +340,9 @@ riont schema --builtin-only       # built-in WPILib struct schemas (omit flag fo
 ### AI Agent Skill (`riont skill`)
 
 RIONT embeds a `SKILL.md` guide teaching AI coding agents how to use the
-read-only headless CLI:
+read-only headless CLI across both roboRIO (WPILib 2026 & prior) and Systemcore
+(WPILib 2027+), including `Telemetry`/`Tunables`/`DriverStation`/`Selectable`
+conventions and raw coordinate origins:
 
 ```sh
 riont skill install                                # interactive: current dir, global, or custom

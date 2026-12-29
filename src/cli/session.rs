@@ -166,23 +166,55 @@ pub fn load_target_readonly(flag: Option<&str>) -> ResolvedTarget {
 
 /// Actionable FRC hint for a failed or dropped NT4 connection.
 pub fn disconnect_hint(category: &str, target: &str, target_source: &str) -> String {
-    let is_loopback = target.starts_with("127.0.0.1:")
-        || target.starts_with("[::1]:")
-        || target
-            .get(..10)
-            .is_some_and(|p| p.eq_ignore_ascii_case("localhost:"));
+    let (raw_host, port) = riont_nt4::split_target_host_port(target);
+    let host_lower = raw_host.to_ascii_lowercase();
+    let host = host_lower.strip_suffix('.').unwrap_or(&host_lower);
+
+    let os_usb_ip = if cfg!(target_os = "windows") {
+        "172.26.0.1"
+    } else {
+        "172.27.0.1"
+    };
+
+    if port == Some(6810) && category == "refused" {
+        return "port 6810 is Systemcore's System Server (unavailable on roboRIO or standard sim) — try port 5810 for robot code".to_string();
+    }
+
+    let is_loopback = matches!(host, "127.0.0.1" | "::1" | "localhost");
     if is_loopback && category == "refused" {
-        return "start WPILib simulation (./gradlew simulateJava) or verify port 5810".to_string();
+        return "start WPILib simulation (./gradlew simulateJava) or verify roboRIO/Systemcore NT4 server on port 5810".to_string();
     }
     if target_source == "config" && matches!(category, "timeout" | "unreachable" | "refused") {
-        return "target came from saved config.json last_target — pass --target 127.0.0.1 for sim, --target 172.22.11.2 for USB tether, or --target <team> for radio".to_string();
+        return format!(
+            "target came from saved config.json last_target — pass --target 127.0.0.1 for sim, --target 172.22.11.2 (roboRIO USB) or --target {os_usb_ip} (Systemcore USB), --target robot.local, or --target <team> for radio"
+        );
     }
-    if target.starts_with("10.") && matches!(category, "timeout" | "unreachable") {
-        return "check robot radio / DS network connection, or pass --target 172.22.11.2 (USB) or --target 127.0.0.1 (sim)".to_string();
+    if host == "172.26.0.1" && !cfg!(target_os = "windows") {
+        return "172.26.0.1 is Systemcore's Windows USB IP — on Linux/macOS try --target 172.27.0.1 or --target robot.local".to_string();
     }
-    if target == DEFAULT_TARGET || target.starts_with("172.22.11.2:") {
-        return "check USB tether cable and roboRIO power, or pass --target 127.0.0.1 for sim"
-            .to_string();
+    if host == "172.27.0.1" && cfg!(target_os = "windows") {
+        return "172.27.0.1 is Systemcore's Linux/macOS USB IP — on Windows try --target 172.26.0.1 or --target robot.local".to_string();
+    }
+    if host == os_usb_ip {
+        return "check USB-C LINK cable and Systemcore power, or try --target robot.local or --target 127.0.0.1 for sim".to_string();
+    }
+    if host == "172.30.0.1" {
+        return format!(
+            "check connection to Systemcore Wi-Fi AP (SYSTEMCORE-*, auto-disabled on FMS), or try --target {os_usb_ip} (USB) or --target robot.local"
+        );
+    }
+    if host == "robot.local" && matches!(category, "timeout" | "unreachable" | "refused") {
+        return format!(
+            "check mDNS resolution for robot.local, or pass direct IP (--target {os_usb_ip} USB, --target 172.30.0.1 Wi-Fi, or --target <team>)"
+        );
+    }
+    if host.starts_with("10.") && matches!(category, "timeout" | "unreachable") {
+        return format!(
+            "check robot radio / DS network connection, or pass --target 172.22.11.2 (roboRIO USB), --target {os_usb_ip} (Systemcore USB), --target robot.local, or --target 127.0.0.1 (sim)"
+        );
+    }
+    if host == DEFAULT_TARGET {
+        return "check USB tether cable and roboRIO power, or pass --target robot.local (Systemcore) or --target 127.0.0.1 for sim".to_string();
     }
     "verify robot/simulation NT4 server is running, or adjust --target and --timeout".to_string()
 }
@@ -714,7 +746,52 @@ mod tests {
         let usb = disconnect_hint("timeout", "172.22.11.2:5810", "default");
         assert!(usb.contains("USB tether"), "{usb}");
         assert!(usb.contains("roboRIO"), "{usb}");
+        assert!(usb.contains("robot.local"), "{usb}");
         assert!(usb.contains("127.0.0.1"), "{usb}");
+
+        let sys_srv = disconnect_hint("refused", "127.0.0.1:6810", "flag");
+        assert!(sys_srv.contains("6810"), "{sys_srv}");
+        assert!(sys_srv.contains("System Server"), "{sys_srv}");
+        assert!(sys_srv.contains("5810"), "{sys_srv}");
+
+        let sys_srv_cfg = disconnect_hint("refused", "10.12.34.2:6810", "config");
+        assert!(sys_srv_cfg.contains("6810"), "{sys_srv_cfg}");
+        assert!(sys_srv_cfg.contains("System Server"), "{sys_srv_cfg}");
+
+        let (wrong_usb, right_usb, expected_os_hint) = if cfg!(target_os = "windows") {
+            ("172.27.0.1:5810", "172.26.0.1:5810", "172.26.0.1")
+        } else {
+            ("172.26.0.1:5810", "172.27.0.1:5810", "172.27.0.1")
+        };
+        let wrong_usb_hint = disconnect_hint("timeout", wrong_usb, "flag");
+        assert!(
+            wrong_usb_hint.contains(expected_os_hint),
+            "{wrong_usb_hint}"
+        );
+        assert!(wrong_usb_hint.contains("robot.local"), "{wrong_usb_hint}");
+
+        let right_usb_hint = disconnect_hint("timeout", right_usb, "flag");
+        assert!(right_usb_hint.contains("USB-C LINK"), "{right_usb_hint}");
+        assert!(right_usb_hint.contains("Systemcore"), "{right_usb_hint}");
+        assert!(right_usb_hint.contains("robot.local"), "{right_usb_hint}");
+        assert!(right_usb_hint.contains("127.0.0.1"), "{right_usb_hint}");
+
+        let wifi_hint = disconnect_hint("timeout", "172.30.0.1:5810", "flag");
+        assert!(wifi_hint.contains("SYSTEMCORE-*"), "{wifi_hint}");
+        assert!(wifi_hint.contains("FMS"), "{wifi_hint}");
+        assert!(wifi_hint.contains("robot.local"), "{wifi_hint}");
+
+        for cat in ["timeout", "unreachable", "refused"] {
+            for host in ["robot.local:5810", "ROBOT.LOCAL.:5810"] {
+                let mdns_hint = disconnect_hint(cat, host, "flag");
+                assert!(mdns_hint.contains("mDNS"), "{cat} {host}: {mdns_hint}");
+                assert!(
+                    mdns_hint.contains("172.30.0.1"),
+                    "{cat} {host}: {mdns_hint}"
+                );
+                assert!(mdns_hint.contains("<team>"), "{cat} {host}: {mdns_hint}");
+            }
+        }
 
         let fallback = disconnect_hint("heartbeat", "robot.local:5810", "flag");
         assert!(fallback.contains("--target"), "{fallback}");
