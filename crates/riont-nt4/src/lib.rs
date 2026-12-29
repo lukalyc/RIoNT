@@ -83,6 +83,12 @@ pub enum NtUpdate {
         data_type: Option<NtType>,
         persistent: Option<bool>,
         retained: Option<bool>,
+        /// Advertised mutable property update: `None` = unchanged/absent,
+        /// `Some(Some(b))` = set mutable to `b`, `Some(None)` = delete property.
+        mutable: Option<Option<bool>>,
+        /// Advertised robust property update: `None` = unchanged/absent,
+        /// `Some(Some(b))` = set robust to `b`, `Some(None)` = delete property.
+        robust: Option<Option<bool>>,
         /// Wire type string from announce (e.g. "struct:Pose2d").
         type_str: Option<String>,
         /// Advertised structSchema property update: `None` = unchanged/absent,
@@ -114,7 +120,11 @@ pub enum NtUpdate {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientCommand {
     /// Publish a value to a topic (declares the topic if needed).
-    Publish { topic: String, value: NtValue },
+    Publish {
+        topic: String,
+        value: NtValue,
+        retained: bool,
+    },
     /// Drop the socket and reconnect (pure client action: no NT queries).
     Reconnect,
     /// Drop the socket and connect to a different target instead.
@@ -203,6 +213,38 @@ pub fn normalize_target_port(target: &str) -> String {
     }
 }
 
+fn parse_target_port(s: &str) -> Option<u16> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = s.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+/// Split a host/IP target into `(host, optional_port)`, stripping brackets from IPv6 literals.
+pub fn split_target_host_port(target: &str) -> (&str, Option<u16>) {
+    let target = target.trim();
+    if let Some(rest) = target.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            if after.is_empty() {
+                (host, None)
+            } else if let Some(port_str) = after.strip_prefix(':') {
+                (host, parse_target_port(port_str))
+            } else {
+                (target, None)
+            }
+        } else {
+            (target, None)
+        }
+    } else if target.matches(':').count() > 1 {
+        (target, None)
+    } else if let Some((host, port_str)) = target.split_once(':') {
+        (host, parse_target_port(port_str))
+    } else {
+        (target, None)
+    }
+}
+
 /// Normalize NT4 prefix subscription filters, collapsing empty/root entries to `[""]`.
 fn normalize_subscribe_prefixes(prefixes: &[String]) -> Vec<String> {
     if prefixes.is_empty()
@@ -250,12 +292,12 @@ pub fn classify_disconnect_reason(reason: &str) -> (&'static str, String) {
     if low.contains("connection refused") || low.contains("econnrefused") || low.contains("10061") {
         (
             "refused",
-            "connection refused — robot code may be stopped or wrong port".into(),
+            "connection refused — robot code or system server may be stopped, or wrong port".into(),
         )
     } else if low.contains("connect timeout") || low.contains("timed out") {
         (
             "timeout",
-            "connect timed out — check IP, radio, or USB tether".into(),
+            "connect timed out — check IP, radio, Wi-Fi, or USB tether".into(),
         )
     } else if low.contains("aliveness timeout") {
         (
@@ -756,8 +798,8 @@ async fn session_core(
         .ok();
 
     let mut topic_by_id: HashMap<u64, String> = HashMap::new();
-    let mut topic_sig: HashMap<String, (String, Option<String>)> = HashMap::new();
-    let mut published_topics: HashMap<String, (u64, &'static str)> = HashMap::new();
+    let mut topic_sig: HashMap<String, TopicSig> = HashMap::new();
+    let mut published_topics: HashMap<String, (u64, &'static str, bool)> = HashMap::new();
     let mut buf_values: Vec<(String, NtValue, u64)> = Vec::with_capacity(128);
     let mut overflow_latest: HashMap<String, (NtValue, u64)> = HashMap::new();
     // Clamp to [1ms, 3600s] so tokio::time::interval_at never panics on Duration::ZERO
@@ -789,7 +831,12 @@ async fn session_core(
         let mut to_flush = std::mem::take(ctrl.queued_publishes).into_iter();
         let mut failed_cmd: Option<(ClientCommand, String)> = None;
         for cmd in to_flush.by_ref() {
-            if let ClientCommand::Publish { topic, value } = cmd {
+            if let ClientCommand::Publish {
+                topic,
+                value,
+                retained,
+            } = cmd
+            {
                 if let Err(e) = send_publish(
                     &mut sink,
                     &mut published_topics,
@@ -802,13 +849,21 @@ async fn session_core(
                     debug_log,
                     topic.clone(),
                     value.clone(),
+                    retained,
                     clock_synced,
                     clock_offset_us,
                 )
                 .await
                 {
                     debug_msg!(debug_log, "queued publish failed: {}", e);
-                    failed_cmd = Some((ClientCommand::Publish { topic, value }, e));
+                    failed_cmd = Some((
+                        ClientCommand::Publish {
+                            topic,
+                            value,
+                            retained,
+                        },
+                        e,
+                    ));
                     break;
                 }
             }
@@ -966,7 +1021,11 @@ async fn session_core(
                         ctrl.session_gen.fetch_add(1, Ordering::SeqCst);
                         break "retarget".into();
                     }
-                    ClientCommand::Publish { topic, value } => {
+                    ClientCommand::Publish {
+                        topic,
+                        value,
+                        retained,
+                    } => {
                         if let Err(e) = send_publish(
                             &mut sink,
                             &mut published_topics,
@@ -979,6 +1038,7 @@ async fn session_core(
                             debug_log,
                             topic,
                             value,
+                            retained,
                             clock_synced,
                             clock_offset_us,
                         )
@@ -1010,7 +1070,7 @@ async fn session_core(
 #[allow(clippy::too_many_arguments)]
 async fn send_publish<S>(
     sink: &mut S,
-    published_topics: &mut HashMap<String, (u64, &'static str)>,
+    published_topics: &mut HashMap<String, (u64, &'static str, bool)>,
     pending: &mut Vec<Pending>,
     next_pubuid: &mut u64,
     target: &str,
@@ -1020,6 +1080,7 @@ async fn send_publish<S>(
     debug_log: &mut DebugLog,
     topic: String,
     value: NtValue,
+    retained: bool,
     clock_synced: bool,
     clock_offset_us: f64,
 ) -> Result<(), String>
@@ -1032,14 +1093,14 @@ where
         format!("/{}", topic)
     };
     let (type_str, dt, mv) = to_msgpack(&value);
-    let (pubuid, need_declare) = match published_topics.get(&wire_topic) {
-        Some(&(uid, prev_ty)) if prev_ty == type_str => (uid, false),
-        _ => {
-            let uid = *next_pubuid;
-            *next_pubuid += 1;
-            published_topics.insert(wire_topic.clone(), (uid, type_str));
-            (uid, true)
+    let (pubuid, need_declare, unpublish_uid) = match published_topics.get(&wire_topic) {
+        Some(&(uid, prev_ty, prev_retained))
+            if prev_ty == type_str && prev_retained == retained =>
+        {
+            (uid, false, None)
         }
+        Some(&(old_uid, _, _)) => (*next_pubuid, true, Some(old_uid)),
+        None => (*next_pubuid, true, None),
     };
 
     let ts = if clock_synced {
@@ -1057,13 +1118,31 @@ where
     write_value(&mut bin, &Mv::Array(val_msg)).map_err(|_| "encode publish".to_string())?;
 
     if need_declare {
+        if let Some(old_uid) = unpublish_uid {
+            let unpublish = json!([{
+                "method": "unpublish",
+                "params": {
+                    "pubuid": old_uid
+                }
+            }])
+            .to_string();
+            debug_msg!(debug_log, "unpublish {} (pubuid={})", topic, old_uid);
+            sink.send(WsMessage::Text(unpublish))
+                .await
+                .map_err(|_| "write unpublish".to_string())?;
+        }
+        let properties = if retained {
+            json!({ "retained": true })
+        } else {
+            json!({})
+        };
         let declare = json!([{
             "method": "publish",
             "params": {
                 "name": wire_topic,
                 "pubuid": pubuid,
                 "type": type_str,
-                "properties": {}
+                "properties": properties
             }
         }])
         .to_string();
@@ -1082,6 +1161,8 @@ where
         sink.send(WsMessage::Binary(bin))
             .await
             .map_err(|_| "write publish".to_string())?;
+        *next_pubuid += 1;
+        published_topics.insert(wire_topic.clone(), (pubuid, type_str, retained));
         pending.retain(|p| p.topic != wire_topic);
         pending.push(Pending {
             topic: wire_topic,
@@ -1275,10 +1356,16 @@ fn value_frame_for(val: &Mv, topic_id: Option<u64>) -> Option<NtValue> {
 // JSON control messages (zero-clone consume-by-value parsing)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TopicSig {
+    type_str: String,
+    struct_schema: Option<String>,
+}
+
 fn handle_text(
     t: &str,
     topic_by_id: &mut HashMap<u64, String>,
-    topic_sig: &mut HashMap<String, (String, Option<String>)>,
+    topic_sig: &mut HashMap<String, TopicSig>,
     overflow_latest: &mut HashMap<String, (NtValue, u64)>,
     buf_values: &mut Vec<(String, NtValue, u64)>,
     updates: &UnboundedSender<NtUpdate>,
@@ -1305,6 +1392,12 @@ fn handle_text(
                     .and_then(|p| p.get("structSchema"))
                     .and_then(|v| v.as_str())
                     .map(String::from);
+                let mutable = props
+                    .and_then(|p| p.get("mutable"))
+                    .and_then(serde_json::Value::as_bool);
+                let robust = props
+                    .and_then(|p| p.get("robust"))
+                    .and_then(serde_json::Value::as_bool);
                 debug_msg!(
                     debug_log,
                     "announce id={} name={} type={}",
@@ -1312,12 +1405,17 @@ fn handle_text(
                     name,
                     type_str
                 );
-                let prev =
-                    topic_sig.insert(name.clone(), (type_str.to_string(), struct_schema.clone()));
+                let prev = topic_sig.insert(
+                    name.clone(),
+                    TopicSig {
+                        type_str: type_str.to_string(),
+                        struct_schema: struct_schema.clone(),
+                    },
+                );
                 let (sig_changed, had_schema) = match prev {
-                    Some((prev_type, prev_schema)) => (
-                        prev_type != type_str || prev_schema != struct_schema,
-                        prev_schema.is_some(),
+                    Some(prev) => (
+                        prev.type_str != type_str || prev.struct_schema != struct_schema,
+                        prev.struct_schema.is_some(),
                     ),
                     None => (false, false),
                 };
@@ -1342,6 +1440,8 @@ fn handle_text(
                         retained: props
                             .and_then(|p| p.get("retained"))
                             .and_then(|v| v.as_bool()),
+                        mutable: Some(mutable),
+                        robust: Some(robust),
                         type_str: if type_str.is_empty() {
                             None
                         } else {
@@ -1378,19 +1478,35 @@ fn handle_text(
                     Some(serde_json::Value::Null) => Some(None),
                     _ => None,
                 };
+                let mutable = match update.and_then(|u| u.get("mutable")) {
+                    Some(serde_json::Value::Bool(b)) => Some(Some(*b)),
+                    Some(serde_json::Value::Null) => Some(None),
+                    _ => None,
+                };
+                let robust = match update.and_then(|u| u.get("robust")) {
+                    Some(serde_json::Value::Bool(b)) => Some(Some(*b)),
+                    Some(serde_json::Value::Null) => Some(None),
+                    _ => None,
+                };
                 debug_msg!(debug_log, "properties name={}", name);
                 if let Some(ref schema_update) = struct_schema {
                     let schema_changed = match topic_sig.get_mut(&name) {
-                        Some((_ty, prev_schema)) => {
-                            let changed = prev_schema.as_deref() != schema_update.as_deref();
+                        Some(sig) => {
+                            let changed = sig.struct_schema.as_deref() != schema_update.as_deref();
                             if changed {
-                                *prev_schema = schema_update.clone();
+                                sig.struct_schema = schema_update.clone();
                             }
                             changed
                         }
                         None => {
                             if let Some(s) = schema_update {
-                                topic_sig.insert(name.clone(), (String::new(), Some(s.clone())));
+                                topic_sig.insert(
+                                    name.clone(),
+                                    TopicSig {
+                                        struct_schema: Some(s.clone()),
+                                        ..TopicSig::default()
+                                    },
+                                );
                                 true
                             } else {
                                 false
@@ -1407,12 +1523,18 @@ fn handle_text(
                         name,
                         id: u64::MAX,
                         data_type: None,
-                        persistent: update
-                            .and_then(|u| u.get("persistent"))
-                            .and_then(|v| v.as_bool()),
-                        retained: update
-                            .and_then(|u| u.get("retained"))
-                            .and_then(|v| v.as_bool()),
+                        persistent: match update.and_then(|u| u.get("persistent")) {
+                            Some(serde_json::Value::Bool(b)) => Some(*b),
+                            Some(serde_json::Value::Null) => Some(false),
+                            _ => None,
+                        },
+                        retained: match update.and_then(|u| u.get("retained")) {
+                            Some(serde_json::Value::Bool(b)) => Some(*b),
+                            Some(serde_json::Value::Null) => Some(false),
+                            _ => None,
+                        },
+                        mutable,
+                        robust,
                         type_str: None,
                         struct_schema,
                     })
@@ -2193,6 +2315,7 @@ mod tests {
             &mut log,
             "SmartDashboard/kP".into(),
             NtValue::Double(0.1),
+            false,
             true,
             0.0,
         )
@@ -2212,6 +2335,7 @@ mod tests {
             &mut log,
             "SmartDashboard/kP".into(),
             NtValue::Double(0.2),
+            false,
             true,
             0.0,
         )
@@ -2250,6 +2374,7 @@ mod tests {
             &mut log,
             "SmartDashboard/kD".into(),
             NtValue::Double(1.0),
+            false,
             true,
             0.0,
         )
@@ -2268,6 +2393,7 @@ mod tests {
             &mut log,
             "SmartDashboard/kD".into(),
             NtValue::Double(2.5),
+            false,
             true,
             0.0,
         )
@@ -2289,6 +2415,7 @@ mod tests {
             ClientCommand::Publish {
                 topic: "SmartDashboard/kP".into(),
                 value: NtValue::Double(0.1),
+                retained: false,
             },
         );
         queue_publish(
@@ -2296,6 +2423,7 @@ mod tests {
             ClientCommand::Publish {
                 topic: "/SmartDashboard/kP".into(),
                 value: NtValue::Double(0.4),
+                retained: false,
             },
         );
         queue_publish(
@@ -2303,6 +2431,7 @@ mod tests {
             ClientCommand::Publish {
                 topic: "SmartDashboard/kI".into(),
                 value: NtValue::Double(0.01),
+                retained: false,
             },
         );
         assert_eq!(queued.len(), 2);
@@ -2311,6 +2440,7 @@ mod tests {
             ClientCommand::Publish {
                 topic: "/SmartDashboard/kP".into(),
                 value: NtValue::Double(0.4),
+                retained: false,
             }
         );
     }
@@ -2483,6 +2613,7 @@ mod tests {
         ctx.send(ClientCommand::Publish {
             topic: "SmartDashboard/BeforeRetarget".into(),
             value: NtValue::Double(1.0),
+            retained: false,
         })
         .unwrap();
         ctx.send(ClientCommand::Retarget(addr2.to_string()))
@@ -2505,6 +2636,7 @@ mod tests {
         ctx.send(ClientCommand::Publish {
             topic: "SmartDashboard/AfterRetarget".into(),
             value: NtValue::Double(2.0),
+            retained: false,
         })
         .unwrap();
         let mut seen = Vec::new();
@@ -2861,6 +2993,7 @@ mod tests {
             &mut log,
             "SmartDashboard/Other".into(),
             NtValue::Boolean(true),
+            false,
             true,
             0.0,
         )
@@ -2878,6 +3011,7 @@ mod tests {
             &mut log,
             "SmartDashboard/Mode".into(),
             NtValue::Double(1.0),
+            false,
             true,
             0.0,
         )
@@ -2895,6 +3029,7 @@ mod tests {
             &mut log,
             "/SmartDashboard/Mode".into(),
             NtValue::Str("auto".into()),
+            false,
             true,
             0.0,
         )
@@ -2969,7 +3104,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             topic_sig.get("SmartDashboard/Pose"),
-            Some(&("struct:Pose2d".to_string(), Some("float x;".to_string())))
+            Some(&TopicSig {
+                type_str: "struct:Pose2d".to_string(),
+                struct_schema: Some("float x;".to_string()),
+            })
         );
         assert!(!overflow_latest.contains_key("SmartDashboard/Pose"));
         assert!(buf_values
@@ -3058,7 +3196,10 @@ mod tests {
         ));
         assert_eq!(
             topic_sig.get("SmartDashboard/Pose"),
-            Some(&("struct:Pose2d".to_string(), None))
+            Some(&TopicSig {
+                type_str: "struct:Pose2d".to_string(),
+                struct_schema: None,
+            })
         );
         assert!(!overflow_latest.contains_key("SmartDashboard/Pose"));
         assert!(buf_values
@@ -3174,7 +3315,10 @@ mod tests {
         ));
         assert_eq!(
             topic_sig.get("SmartDashboard/Reann"),
-            Some(&("struct:Pose2d".to_string(), None))
+            Some(&TopicSig {
+                type_str: "struct:Pose2d".to_string(),
+                struct_schema: None,
+            })
         );
         assert!(!overflow_latest.contains_key("SmartDashboard/Reann"));
         assert!(buf_values
@@ -3573,5 +3717,492 @@ mod tests {
             elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(2),
             "unexpected timeout duration: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn split_target_host_port_handles_ipv4_hosts_ipv6_and_invalid_ports() {
+        assert_eq!(split_target_host_port("127.0.0.1"), ("127.0.0.1", None));
+        assert_eq!(
+            split_target_host_port("172.27.0.1:6810"),
+            ("172.27.0.1", Some(6810))
+        );
+        assert_eq!(
+            split_target_host_port("  robot.local  "),
+            ("robot.local", None)
+        );
+        assert_eq!(split_target_host_port("[::1]:5810"), ("::1", Some(5810)));
+        assert_eq!(split_target_host_port("[::1]"), ("::1", None));
+        assert_eq!(split_target_host_port("::1"), ("::1", None));
+        assert_eq!(split_target_host_port("fe80::1"), ("fe80::1", None));
+        assert_eq!(split_target_host_port("172.27.0.1:"), ("172.27.0.1", None));
+        assert_eq!(
+            split_target_host_port("172.27.0.1:abc"),
+            ("172.27.0.1", None)
+        );
+        assert_eq!(
+            split_target_host_port("172.27.0.1:99999"),
+            ("172.27.0.1", None)
+        );
+        assert_eq!(split_target_host_port("[::1]:"), ("::1", None));
+        assert_eq!(split_target_host_port("[::1]:bad"), ("::1", None));
+        assert_eq!(split_target_host_port("[::1"), ("[::1", None));
+        assert_eq!(split_target_host_port("172.27.0.1:0"), ("172.27.0.1", None));
+        assert_eq!(
+            split_target_host_port("172.27.0.1:+5810"),
+            ("172.27.0.1", None)
+        );
+        assert_eq!(split_target_host_port("[::1]:0"), ("::1", None));
+        assert_eq!(split_target_host_port("[::1]:+5810"), ("::1", None));
+        assert_eq!(split_target_host_port("[::1]foo"), ("[::1]foo", None));
+    }
+
+    #[test]
+    fn announce_and_properties_parse_mutable_robust_and_null_deletions() {
+        let (tx, mut rx) = channel();
+        let mut topic_by_id = HashMap::new();
+        let mut topic_sig = HashMap::new();
+        let mut overflow_latest = HashMap::new();
+        let mut buf_values = Vec::new();
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Flag","id":1,"type":"boolean","properties":{"persistent":true,"retained":true,"mutable":false,"robust":true}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                persistent: Some(true),
+                retained: Some(true),
+                mutable: Some(Some(false)),
+                robust: Some(Some(true)),
+                ..
+            }) if name == "System/Flag"
+        ));
+
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Plain","id":2,"type":"double","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                persistent: None,
+                retained: None,
+                mutable: Some(None),
+                robust: Some(None),
+                ..
+            }) if name == "System/Plain"
+        ));
+
+        handle_text(
+            r#"[{"method":"properties","params":{"name":"/System/Flag","update":{"mutable":true,"robust":false}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                persistent: None,
+                retained: None,
+                mutable: Some(Some(true)),
+                robust: Some(Some(false)),
+                ..
+            })
+        ));
+
+        handle_text(
+            r#"[{"method":"properties","params":{"name":"/System/Flag","update":{"persistent":null,"retained":null,"mutable":null,"robust":null}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                persistent: Some(false),
+                retained: Some(false),
+                mutable: Some(None),
+                robust: Some(None),
+                ..
+            })
+        ));
+
+        handle_text(
+            r#"[{"method":"properties","params":{"name":"/System/Flag","update":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                persistent: None,
+                retained: None,
+                mutable: None,
+                robust: None,
+                ..
+            })
+        ));
+
+        // Re-announce omitting mutable/robust after an initial announce that set them clears stale flags.
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{"mutable":false,"robust":true}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                mutable: Some(Some(false)),
+                robust: Some(Some(true)),
+                ..
+            }) if name == "System/Swap"
+        ));
+
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                mutable: Some(None),
+                robust: Some(None),
+                ..
+            }) if name == "System/Swap"
+        ));
+
+        // Repeating an announce that omits them still emits Some(None) (full property map).
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                mutable: Some(None),
+                robust: Some(None),
+                ..
+            }) if name == "System/Swap"
+        ));
+
+        // Properties delta setting flags followed by announce with explicit null clears them too.
+        handle_text(
+            r#"[{"method":"properties","params":{"name":"/System/Swap","update":{"mutable":true,"robust":false}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                mutable: Some(Some(true)),
+                robust: Some(Some(false)),
+                ..
+            })
+        ));
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{"mutable":null,"robust":null}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                mutable: Some(None),
+                robust: Some(None),
+                ..
+            })
+        ));
+
+        // Fresh announce with {} (e.g. after unannounce or cross-session reconnect) emits Some(None).
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{"mutable":true,"robust":true}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        let _ = rx.try_recv();
+        handle_text(
+            r#"[{"method":"unannounce","params":{"name":"/System/Swap","id":3}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        let _ = rx.try_recv();
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":4,"type":"boolean","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                mutable: Some(None),
+                robust: Some(None),
+                ..
+            }) if name == "System/Swap"
+        ));
+    }
+
+    #[derive(Default)]
+    struct CaptureSink(Vec<WsMessage>);
+
+    impl futures_util::Sink<WsMessage> for CaptureSink {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, item: WsMessage) -> Result<(), Self::Error> {
+            self.get_mut().0.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn send_publish_emits_retained_property_and_reallocates_pubuid_on_change() {
+        let mut sink = CaptureSink::default();
+        let mut published = HashMap::new();
+        let mut pending = Vec::new();
+        let mut next_uid = 1u64;
+        let (tx, _rx) = channel();
+        let gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut log = DebugLog {
+            writer: None,
+            verbose: false,
+        };
+
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "SmartDashboard/Flag".into(),
+            NtValue::Boolean(true),
+            false,
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_uid, 2);
+        let first_text = sink
+            .0
+            .iter()
+            .find_map(|m| match m {
+                WsMessage::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .expect("first publish declare");
+        let first_json: serde_json::Value = serde_json::from_str(first_text).unwrap();
+        assert_eq!(first_json[0]["params"]["pubuid"], 1);
+        assert_eq!(first_json[0]["params"]["properties"], json!({}));
+
+        sink.0.clear();
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "SmartDashboard/Flag".into(),
+            NtValue::Boolean(false),
+            false,
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_uid, 2, "same retained flag must reuse pubuid");
+        assert!(
+            sink.0.iter().all(|m| !matches!(m, WsMessage::Text(_))),
+            "same retained flag must skip redeclare"
+        );
+
+        sink.0.clear();
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "SmartDashboard/Flag".into(),
+            NtValue::Boolean(true),
+            true,
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_uid, 3, "switching retained must allocate new pubuid");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].pubuid, 2);
+        let texts: Vec<serde_json::Value> = sink
+            .0
+            .iter()
+            .filter_map(|m| match m {
+                WsMessage::Text(t) => Some(serde_json::from_str(t).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 2, "expected unpublish then publish: {texts:?}");
+        assert_eq!(texts[0][0]["method"], "unpublish");
+        assert_eq!(texts[0][0]["params"]["pubuid"], 1);
+        assert_eq!(texts[1][0]["method"], "publish");
+        assert_eq!(texts[1][0]["params"]["pubuid"], 2);
+        assert_eq!(
+            texts[1][0]["params"]["properties"],
+            json!({"retained": true})
+        );
+
+        sink.0.clear();
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "SmartDashboard/Flag".into(),
+            NtValue::Boolean(false),
+            false,
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_uid, 4,
+            "switching retained true->false must allocate new pubuid"
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].pubuid, 3);
+        let flip_back: Vec<serde_json::Value> = sink
+            .0
+            .iter()
+            .filter_map(|m| match m {
+                WsMessage::Text(t) => Some(serde_json::from_str(t).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            flip_back.len(),
+            2,
+            "expected unpublish then publish: {flip_back:?}"
+        );
+        assert_eq!(flip_back[0][0]["method"], "unpublish");
+        assert_eq!(flip_back[0][0]["params"]["pubuid"], 2);
+        assert_eq!(flip_back[1][0]["method"], "publish");
+        assert_eq!(flip_back[1][0]["params"]["pubuid"], 3);
+        assert_eq!(flip_back[1][0]["params"]["properties"], json!({}));
     }
 }

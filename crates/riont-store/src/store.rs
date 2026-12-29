@@ -481,6 +481,10 @@ pub struct TopicData {
     schema_valid_sig: Option<(u64, bool)>,
     pub persistent: bool,
     pub retained: bool,
+    /// WPILib 2027 NT4 `mutable` property (`None` when omitted by legacy servers).
+    pub mutable: Option<bool>,
+    /// WPILib 2027 NT4 `robust` property (defaults to `false`).
+    pub robust: bool,
     pub current: Option<NtValue>,
     pub last_update: Option<Instant>,
     pub last_server_ts: Option<u64>,
@@ -535,6 +539,8 @@ impl TopicData {
             schema_valid_sig: None,
             persistent: false,
             retained: false,
+            mutable: None,
+            robust: false,
             current: None,
             last_update: None,
             last_server_ts: None,
@@ -544,6 +550,12 @@ impl TopicData {
             pose_sticky: false,
             field2d_sticky: false,
         }
+    }
+
+    /// Whether this topic accepts scalar edits from the user.
+    /// Legacy topics that omit `mutable` (`None`) stay editable.
+    pub fn is_editable(&self) -> bool {
+        self.data_type.is_writable() && self.mutable != Some(false)
     }
 
     /// Set `type_str` and invalidate the cached schema validity flag.
@@ -772,7 +784,11 @@ impl TopicData {
         };
         let became = !self.is_pose_source();
         self.field2d_sticky = true;
-        self.push_pose_trail(p.x, p.y, server_ts);
+        // Avoid duplicating the trailing point when `pose::classify` already
+        // recorded this exact update or when `.type` arrives retroactively.
+        if self.pose_trail.back() != Some(&(p.x, p.y, server_ts)) {
+            self.push_pose_trail(p.x, p.y, server_ts);
+        }
         became
     }
 
@@ -975,18 +991,61 @@ fn schema_struct_name(name: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+fn normalize_topic_name(name: &str) -> &str {
+    name.trim_start_matches('/')
+}
+
+fn parse_wpilib_major(version: &str) -> Option<u32> {
+    let head = version.trim().split(['.', '-']).next()?;
+    if head.is_empty() || !head.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    head.parse().ok()
+}
+
 fn field2d_pose_from_value(v: &NtValue) -> Option<crate::pose::PoseReading> {
-    if let NtValue::DoubleArray(a) = v {
-        if a.len() >= 3 && a.iter().all(|x| x.is_finite()) {
-            return Some(crate::pose::PoseReading {
+    match v {
+        NtValue::DoubleArray(a) if a.len() >= 3 && a.iter().all(|x| x.is_finite()) => {
+            Some(crate::pose::PoseReading {
                 x: a[0],
                 y: a[1],
                 radians: a[2].to_radians(),
                 source: crate::pose::PoseSource::Field2d,
-            });
+            })
         }
+        NtValue::Pose2d { x, y, radians }
+            if x.is_finite() && y.is_finite() && radians.is_finite() =>
+        {
+            Some(crate::pose::PoseReading {
+                x: *x,
+                y: *y,
+                radians: *radians,
+                source: crate::pose::PoseSource::Field2d,
+            })
+        }
+        NtValue::Pose2dArray(poses) => poses.first().and_then(|&(x, y, radians)| {
+            if x.is_finite() && y.is_finite() && radians.is_finite() {
+                Some(crate::pose::PoseReading {
+                    x,
+                    y,
+                    radians,
+                    source: crate::pose::PoseSource::Field2d,
+                })
+            } else {
+                None
+            }
+        }),
+        _ => None,
     }
-    None
+}
+
+/// Detected WPILib generation of the connected robot based on live NT4 signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WpilibGeneration {
+    #[default]
+    Unknown,
+    Wpilib2026,
+    Wpilib2027,
 }
 
 /// Full topic store owned by the UI side; mutated from client updates.
@@ -1002,6 +1061,10 @@ pub struct Store {
     swerve_candidates: BTreeSet<String>,
     /// Prefixes whose `<prefix>/.type` topic currently equals `"Field2d"`.
     field2d_prefixes: BTreeSet<String>,
+    /// Normalized prefixes whose `<prefix>/.type` topic currently equals `"Selectable"`.
+    selectable_prefixes: BTreeSet<String>,
+    /// Normalized topic names carrying `mutable` or `robust` NT4 properties.
+    tunable_prop_topics: BTreeSet<String>,
     /// WPILib semicolon-delimited struct schemas (pre-seeded with built-ins
     /// and updated dynamically from `/.schema/struct:<Name>` topics).
     pub schemas: BTreeMap<String, Vec<crate::schema::WpilibField>>,
@@ -1015,6 +1078,8 @@ impl Default for Store {
             topics: BTreeMap::new(),
             swerve_candidates: BTreeSet::new(),
             field2d_prefixes: BTreeSet::new(),
+            selectable_prefixes: BTreeSet::new(),
+            tunable_prop_topics: BTreeSet::new(),
             schemas: crate::schema::builtin_wpilib_schemas(),
             topology_gen: 0,
         }
@@ -1076,10 +1141,11 @@ impl Store {
             }
         }
         if let Some(prefix) = name.strip_suffix("/.type") {
-            let is_field2d = matches!(
-                self.topics.get(name).and_then(|t| t.current.as_ref()),
-                Some(NtValue::Str(s)) if s == "Field2d"
-            );
+            let (is_field2d, is_selectable) =
+                match self.topics.get(name).and_then(|t| t.current.as_ref()) {
+                    Some(NtValue::Str(s)) => (s == "Field2d", s == "Selectable"),
+                    _ => (false, false),
+                };
             if is_field2d {
                 if self.field2d_prefixes.insert(prefix.to_string()) {
                     meta_changed = true;
@@ -1096,6 +1162,23 @@ impl Store {
                 let robot_topic = format!("{prefix}/Robot");
                 if let Some(robot_td) = self.topics.get_mut(&robot_topic) {
                     robot_td.clear_field2d_sticky();
+                }
+            }
+
+            let canonical_prefix = normalize_topic_name(prefix);
+            if !canonical_prefix.is_empty() {
+                if is_selectable {
+                    if self
+                        .selectable_prefixes
+                        .insert(canonical_prefix.to_string())
+                    {
+                        meta_changed = true;
+                    }
+                } else if self.selectable_prefixes.contains(canonical_prefix)
+                    && !self.any_variant_is_selectable(canonical_prefix)
+                {
+                    self.selectable_prefixes.remove(canonical_prefix);
+                    meta_changed = true;
                 }
             }
         } else if let Some(prefix) = name.strip_suffix("/Robot") {
@@ -1117,6 +1200,174 @@ impl Store {
         (is_new, became_pose)
     }
 
+    /// Update a topic's WPILib 2027 `mutable` / `robust` NT4 properties.
+    ///
+    /// Leading `/` characters are normalized; if an existing slash or slashless
+    /// entry is already stored, it is updated in place without creating a
+    /// duplicate. Outer `None` leaves a field unchanged, `Some(None)` resets
+    /// `mutable` to `None` / `robust` to `false`, and `Some(Some(b))` sets it.
+    /// Returns `true` iff `mutable` or `robust` actually changed.
+    pub fn set_topic_tunable_flags(
+        &mut self,
+        topic: &str,
+        mutable: Option<Option<bool>>,
+        robust: Option<Option<bool>>,
+    ) -> bool {
+        if mutable.is_none() && robust.is_none() {
+            return false;
+        }
+        let canonical = normalize_topic_name(topic);
+        let existing_key: Option<Cow<'_, str>> = if self.topics.contains_key(canonical) {
+            Some(Cow::Borrowed(canonical))
+        } else if topic != canonical && self.topics.contains_key(topic) {
+            Some(Cow::Borrowed(topic))
+        } else if !topic.starts_with('/') {
+            let slashed = format!("/{canonical}");
+            if self.topics.contains_key(&slashed) {
+                Some(Cow::Owned(slashed))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let sets_non_default =
+            matches!(mutable, Some(Some(_))) || matches!(robust, Some(Some(true)));
+        let target_key = match existing_key {
+            Some(key) => key,
+            None if sets_non_default => Cow::Borrowed(canonical),
+            None => return false,
+        };
+        let (changed, has_tunable) = {
+            let td = self.ensure(target_key.as_ref());
+            let mut changed = false;
+            if let Some(m) = mutable {
+                if td.mutable != m {
+                    td.mutable = m;
+                    changed = true;
+                }
+            }
+            if let Some(r) = robust {
+                let next = r.unwrap_or(false);
+                if td.robust != next {
+                    td.robust = next;
+                    changed = true;
+                }
+            }
+            (changed, td.mutable.is_some() || td.robust)
+        };
+        let index_changed = if has_tunable {
+            self.tunable_prop_topics.insert(canonical.to_string())
+        } else if self.tunable_prop_topics.contains(canonical)
+            && !self.any_variant_has_tunable_props(canonical)
+        {
+            self.tunable_prop_topics.remove(canonical)
+        } else {
+            false
+        };
+        if changed || index_changed {
+            self.topology_gen = self.topology_gen.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Value of `Robot/WPILibVersion` (or `/Robot/WPILibVersion`) when present as a string.
+    pub fn wpilib_version(&self) -> Option<&str> {
+        let val = self
+            .topics
+            .get("Robot/WPILibVersion")
+            .and_then(|t| t.current.as_ref())
+            .or_else(|| {
+                self.topics
+                    .get("/Robot/WPILibVersion")
+                    .and_then(|t| t.current.as_ref())
+            });
+        match val {
+            Some(NtValue::Str(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Detect the WPILib generation of the connected robot from live NT4 signals.
+    ///
+    /// Tier 1 (authoritative): leading major version of `Robot/WPILibVersion`
+    /// (`>= 2027` -> `Wpilib2027`, `2020..=2026` -> `Wpilib2026`).
+    /// Tier 2 (fallback): unambiguous 2027 signals (`DriverStation/ControlWord`,
+    /// `DriverStation/AllianceStationID`, `Selectable` chooser, `mutable`/`robust`
+    /// properties, or live server-advertised 2027 struct schema topics), else
+    /// 2026 signals (`FMSInfo/FMSControlData`, `FMSInfo/IsRedAlliance`).
+    pub fn wpilib_generation(&self) -> WpilibGeneration {
+        if let Some(major) = self.wpilib_version().and_then(parse_wpilib_major) {
+            if major >= 2027 {
+                return WpilibGeneration::Wpilib2027;
+            }
+            if (2020..=2026).contains(&major) {
+                return WpilibGeneration::Wpilib2026;
+            }
+        }
+
+        if self.has_topic_pair("DriverStation/ControlWord", "/DriverStation/ControlWord")
+            || self.has_topic_pair(
+                "DriverStation/AllianceStationID",
+                "/DriverStation/AllianceStationID",
+            )
+            || !self.selectable_prefixes.is_empty()
+            || !self.tunable_prop_topics.is_empty()
+            || self.has_topic_pair(".schema/struct:ControlWord", "/.schema/struct:ControlWord")
+            || self.has_topic_pair(
+                ".schema/struct:ChassisVelocities",
+                "/.schema/struct:ChassisVelocities",
+            )
+            || self.has_topic_pair(
+                ".schema/struct:SwerveModuleVelocity",
+                "/.schema/struct:SwerveModuleVelocity",
+            )
+        {
+            return WpilibGeneration::Wpilib2027;
+        }
+
+        if self.has_topic_pair("FMSInfo/FMSControlData", "/FMSInfo/FMSControlData")
+            || self.has_topic_pair("FMSInfo/IsRedAlliance", "/FMSInfo/IsRedAlliance")
+        {
+            return WpilibGeneration::Wpilib2026;
+        }
+
+        WpilibGeneration::Unknown
+    }
+
+    fn has_topic_pair(&self, slashless: &str, slashed: &str) -> bool {
+        self.topics.contains_key(slashless) || self.topics.contains_key(slashed)
+    }
+
+    fn any_variant_is_selectable(&self, canonical_prefix: &str) -> bool {
+        let slashless = format!("{canonical_prefix}/.type");
+        if matches!(
+            self.topics.get(&slashless).and_then(|t| t.current.as_ref()),
+            Some(NtValue::Str(s)) if s == "Selectable"
+        ) {
+            return true;
+        }
+        let slashed = format!("/{slashless}");
+        matches!(
+            self.topics.get(&slashed).and_then(|t| t.current.as_ref()),
+            Some(NtValue::Str(s)) if s == "Selectable"
+        )
+    }
+
+    fn any_variant_has_tunable_props(&self, canonical: &str) -> bool {
+        if self
+            .topics
+            .get(canonical)
+            .is_some_and(|t| t.mutable.is_some() || t.robust)
+        {
+            return true;
+        }
+        let slashed = format!("/{canonical}");
+        self.topics
+            .get(&slashed)
+            .is_some_and(|t| t.mutable.is_some() || t.robust)
+    }
+
     /// Remove a topic and clean up secondary indices.
     pub fn remove_topic(&mut self, name: &str) -> Option<TopicData> {
         self.swerve_candidates.remove(name);
@@ -1131,6 +1382,7 @@ impl Store {
                 index_changed = true;
             }
         }
+        let removed = self.topics.remove(name);
         if let Some(prefix) = name.strip_suffix("/.type") {
             if self.field2d_prefixes.remove(prefix) {
                 index_changed = true;
@@ -1139,8 +1391,21 @@ impl Store {
                     robot_td.clear_field2d_sticky();
                 }
             }
+            let canonical_prefix = normalize_topic_name(prefix);
+            if self.selectable_prefixes.contains(canonical_prefix)
+                && !self.any_variant_is_selectable(canonical_prefix)
+            {
+                self.selectable_prefixes.remove(canonical_prefix);
+                index_changed = true;
+            }
         }
-        let removed = self.topics.remove(name);
+        let canonical = normalize_topic_name(name);
+        if self.tunable_prop_topics.contains(canonical)
+            && !self.any_variant_has_tunable_props(canonical)
+        {
+            self.tunable_prop_topics.remove(canonical);
+            index_changed = true;
+        }
         if removed.is_some() || index_changed {
             self.topology_gen = self.topology_gen.wrapping_add(1);
         }
@@ -1152,13 +1417,16 @@ impl Store {
         self.topics.clear();
         self.swerve_candidates.clear();
         self.field2d_prefixes.clear();
+        self.selectable_prefixes.clear();
+        self.tunable_prop_topics.clear();
         self.schemas = crate::schema::builtin_wpilib_schemas();
         self.topology_gen = self.topology_gen.wrapping_add(1);
     }
 
     /// Return a conservative `Field2d` robot pose when `topic` is
     /// `<prefix>/Robot`, `<prefix>/.type` equals `"Field2d"`, and its value
-    /// is a finite `DoubleArray` with at least 3 elements `[x, y, deg]`.
+    /// is a finite `DoubleArray` with at least 3 elements `[x, y, deg]`, a
+    /// finite `Pose2d`, or a non-empty `Pose2dArray` (first pose).
     /// Optional leading `/` on `topic` (and in stored keys) is normalized.
     pub fn field2d_pose(&self, topic: &str) -> Option<crate::pose::PoseReading> {
         let canonical = topic.strip_prefix('/').unwrap_or(topic);
@@ -1255,7 +1523,14 @@ fn prefix_bounds(prefix: &str) -> std::ops::Range<String> {
     start..end
 }
 
-/// Discovered WPILib `String Chooser` topic group.
+/// Discovered chooser topic group kind (WPILib 2026 `String Chooser` or 2027 `Selectable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChooserKind {
+    StringChooser,
+    Selectable,
+}
+
+/// Discovered WPILib `String Chooser` or `Selectable` topic group.
 ///
 /// `effective` follows `active -> selected -> default` (robot truth) and
 /// empty-option choosers are retained, whereas the TUI `chooser_for_dir` uses
@@ -1263,6 +1538,7 @@ fn prefix_bounds(prefix: &str) -> std::ops::Range<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChooserInfo {
     pub path: String,
+    pub kind: ChooserKind,
     pub options: Vec<String>,
     pub selected: Option<String>,
     pub active: Option<String>,
@@ -1271,36 +1547,55 @@ pub struct ChooserInfo {
     pub mismatch: bool,
 }
 
-/// Discover every `*/.type == "String Chooser"` group in `store`, sorted by
-/// canonical slashless `path` and deduplicated across leading `/` spellings.
+/// Discover every `*/.type == "String Chooser"` and `*/.type == "Selectable"`
+/// group in `store`, sorted by canonical slashless `path` and deduplicated
+/// across leading `/` spellings.
 ///
 /// Uses `active -> selected -> default` (robot truth) for `effective` and
 /// keeps empty-option choosers, whereas the TUI `chooser_for_dir` uses
 /// `selected -> active -> default` and skips empty-option choosers.
 pub fn discover_choosers(store: &Store) -> Vec<ChooserInfo> {
-    let mut paths = BTreeSet::new();
+    let mut paths: BTreeMap<String, ChooserKind> = BTreeMap::new();
     for (name, td) in &store.topics {
-        if matches!(td.current.as_ref(), Some(NtValue::Str(s)) if s == "String Chooser") {
-            if let Some(raw_prefix) = name.strip_suffix("/.type") {
-                let canonical = raw_prefix.strip_prefix('/').unwrap_or(raw_prefix);
-                if !canonical.is_empty() {
-                    paths.insert(canonical.to_string());
-                }
+        let kind = match td.current.as_ref() {
+            Some(NtValue::Str(s)) if s == "String Chooser" => ChooserKind::StringChooser,
+            Some(NtValue::Str(s)) if s == "Selectable" => ChooserKind::Selectable,
+            _ => continue,
+        };
+        if let Some(raw_prefix) = name.strip_suffix("/.type") {
+            let canonical = normalize_topic_name(raw_prefix);
+            if !canonical.is_empty() {
+                paths
+                    .entry(canonical.to_string())
+                    .and_modify(|existing| {
+                        if !name.starts_with('/') {
+                            *existing = kind;
+                        }
+                    })
+                    .or_insert(kind);
             }
         }
     }
 
     paths
         .into_iter()
-        .map(|path| {
+        .map(|(path, kind)| {
             let options = lookup_topic_value(store, &path, "options")
                 .and_then(|v| match v {
                     NtValue::StringArray(items) => Some(items.clone()),
                     _ => None,
                 })
                 .unwrap_or_default();
-            let selected = lookup_topic_str(store, &path, "selected");
-            let active = lookup_topic_str(store, &path, "active");
+            let (selected, active) = match kind {
+                ChooserKind::StringChooser => (
+                    lookup_topic_str(store, &path, "selected"),
+                    lookup_topic_str(store, &path, "active"),
+                ),
+                ChooserKind::Selectable => (
+                    lookup_topic_str(store, &path, "selected/tune"),
+                    lookup_topic_str(store, &path, "selected/value"),
+                ),
+            };
             let default = lookup_topic_str(store, &path, "default");
             let effective = active
                 .clone()
@@ -1309,6 +1604,7 @@ pub fn discover_choosers(store: &Store) -> Vec<ChooserInfo> {
             let mismatch = matches!((&active, &selected), (Some(a), Some(s)) if a != s);
             ChooserInfo {
                 path,
+                kind,
                 options,
                 selected,
                 active,
@@ -1389,6 +1685,58 @@ pub fn decode_fms_control_word(word: i64) -> FmsControlState {
         ds_attached,
         mode,
     }
+}
+
+/// Decoded WPILib 2027 `struct:ControlWord` (8-byte little-endian `u64`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlWord2027State {
+    pub control: FmsControlState,
+    pub op_mode_hash: u64,
+    pub robot_mode: u8,
+}
+
+/// Decode a WPILib 2027 8-byte little-endian `ControlWord` struct payload.
+///
+/// WPILib 2027 renamed Test mode to Utility (`robot_mode == 3`): `control.test`
+/// is set to `robot_mode == 3` for compatibility with [`FmsControlState`],
+/// while `control.mode` reports `"utility"`.
+pub fn decode_wpilib2027_control_word(bytes: &[u8]) -> Option<ControlWord2027State> {
+    let raw: [u8; 8] = bytes.try_into().ok()?;
+    let word = u64::from_le_bytes(raw);
+    let op_mode_hash = word & 0x00FF_FFFF_FFFF_FFFF;
+    let robot_mode = ((word >> 56) & 0x3) as u8;
+    let enabled = ((word >> 58) & 1) != 0;
+    let e_stop = ((word >> 59) & 1) != 0;
+    let fms_attached = ((word >> 60) & 1) != 0;
+    let ds_attached = ((word >> 61) & 1) != 0;
+    let mode = if e_stop {
+        "estop"
+    } else if !enabled {
+        "disabled"
+    } else {
+        match robot_mode {
+            1 => "auto",
+            2 => "teleop",
+            3 => "utility",
+            _ => "unknown",
+        }
+    };
+    let autonomous = robot_mode == 1;
+    let test = robot_mode == 3;
+    Some(ControlWord2027State {
+        control: FmsControlState {
+            control_word: word as i64,
+            enabled,
+            autonomous,
+            test,
+            e_stop,
+            fms_attached,
+            ds_attached,
+            mode,
+        },
+        op_mode_hash,
+        robot_mode,
+    })
 }
 
 #[cfg(test)]
@@ -2112,6 +2460,7 @@ mod tests {
             vec![
                 ChooserInfo {
                     path: "SmartDashboard/AutoMode".into(),
+                    kind: ChooserKind::StringChooser,
                     options: vec!["Left".into(), "Right".into()],
                     selected: Some("Right".into()),
                     active: Some("Left".into()),
@@ -2121,6 +2470,7 @@ mod tests {
                 },
                 ChooserInfo {
                     path: "SmartDashboard/DriveMode".into(),
+                    kind: ChooserKind::StringChooser,
                     options: vec!["Arcade".into(), "Tank".into()],
                     selected: None,
                     active: None,
@@ -2130,6 +2480,7 @@ mod tests {
                 },
                 ChooserInfo {
                     path: "SmartDashboard/EmptyChooser".into(),
+                    kind: ChooserKind::StringChooser,
                     options: vec![],
                     selected: None,
                     active: None,
@@ -2277,5 +2628,363 @@ mod tests {
             .map(|(k, _)| k.as_str())
             .collect();
         assert_eq!(schemas, vec![".schema/struct:A", "/.schema/struct:B"]);
+    }
+
+    #[test]
+    fn wpilib_generation_detection_tiers_and_cleanup() {
+        let now = Instant::now();
+        let mut store = Store::new();
+        // Pre-seeded builtin schemas must not trigger 2027 detection.
+        assert!(store.schemas.contains_key("ChassisVelocities"));
+        assert_eq!(store.wpilib_version(), None);
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Unknown);
+
+        // Bare Telemetry/* + FMSInfo/IsRedAlliance stays 2026 (no false 2027 trigger).
+        store.apply_value(
+            "Telemetry/Pose",
+            NtValue::Pose2d {
+                x: 1.0,
+                y: 2.0,
+                radians: 0.0,
+            },
+            1,
+            now,
+        );
+        store.apply_value("Tunables/kP", NtValue::Double(1.0), 2, now);
+        store.apply_value("FMSInfo/IsRedAlliance", NtValue::Boolean(true), 3, now);
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2026);
+
+        // Tier 1 version overrides Tier 2 signals in both directions.
+        store.apply_value(
+            "Robot/WPILibVersion",
+            NtValue::Str("2027.1-1.0-beta".into()),
+            4,
+            now,
+        );
+        assert_eq!(store.wpilib_version(), Some("2027.1-1.0-beta"));
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2027);
+
+        store.apply_value(
+            "DriverStation/ControlWord",
+            NtValue::Raw(vec![0; 8]),
+            5,
+            now,
+        );
+        store.apply_value(
+            "Robot/WPILibVersion",
+            NtValue::Str("2026.2.2".into()),
+            6,
+            now,
+        );
+        assert_eq!(store.wpilib_version(), Some("2026.2.2"));
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2026);
+
+        // Removing Tier 1 reveals Tier 2 2027 signal (DriverStation/ControlWord).
+        store.remove_topic("Robot/WPILibVersion");
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2027);
+
+        // Removing ControlWord reverts to 2026.
+        store.remove_topic("DriverStation/ControlWord");
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2026);
+
+        // Tier 2: DriverStation/AllianceStationID.
+        store.apply_value("/DriverStation/AllianceStationID", NtValue::Int(1), 7, now);
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2027);
+        store.remove_topic("/DriverStation/AllianceStationID");
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2026);
+
+        // Tier 2: Selectable chooser (.type).
+        store.apply_value(
+            "/Auto/Mode/.type",
+            NtValue::Str("Selectable".into()),
+            8,
+            now,
+        );
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2027);
+        store.remove_topic("/Auto/Mode/.type");
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2026);
+
+        // Tier 2: mutable / robust tunable properties.
+        assert!(store.set_topic_tunable_flags("Tunables/kP", Some(Some(true)), None));
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2027);
+        assert!(store.set_topic_tunable_flags("Tunables/kP", Some(None), None));
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2026);
+
+        assert!(store.set_topic_tunable_flags("/Tunables/kD", None, Some(Some(true))));
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2027);
+        store.remove_topic("Tunables/kD");
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2026);
+
+        // Tier 2: live server-advertised 2027 schema topics.
+        for schema in [
+            ".schema/struct:ControlWord",
+            "/.schema/struct:ChassisVelocities",
+            ".schema/struct:SwerveModuleVelocity",
+        ] {
+            store.apply_value(schema, NtValue::Str("double x".into()), 9, now);
+            assert_eq!(
+                store.wpilib_generation(),
+                WpilibGeneration::Wpilib2027,
+                "schema {schema} should trigger 2027"
+            );
+            store.remove_topic(schema);
+            assert_eq!(
+                store.wpilib_generation(),
+                WpilibGeneration::Wpilib2026,
+                "removing {schema} should revert to 2026"
+            );
+        }
+
+        // Clear resets generation to Unknown.
+        store.apply_value("Auto/.type", NtValue::Str("Selectable".into()), 10, now);
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Wpilib2027);
+        store.clear();
+        assert_eq!(store.wpilib_generation(), WpilibGeneration::Unknown);
+    }
+
+    #[test]
+    fn decode_wpilib2027_control_word_covers_lengths_modes_and_flags() {
+        assert_eq!(decode_wpilib2027_control_word(&[]), None);
+        assert_eq!(decode_wpilib2027_control_word(&[0; 7]), None);
+        assert_eq!(decode_wpilib2027_control_word(&[0; 9]), None);
+
+        let pack = |hash: u64, robot_mode: u64, enabled: bool, estop: bool, fms: bool, ds: bool| {
+            let word = (hash & 0x00FF_FFFF_FFFF_FFFF)
+                | ((robot_mode & 0x3) << 56)
+                | (u64::from(enabled) << 58)
+                | (u64::from(estop) << 59)
+                | (u64::from(fms) << 60)
+                | (u64::from(ds) << 61);
+            word.to_le_bytes()
+        };
+
+        let sample_hash = 0x0012_3456_789A_BCDE;
+        let disabled =
+            decode_wpilib2027_control_word(&pack(sample_hash, 1, false, false, true, true))
+                .expect("valid");
+        assert_eq!(disabled.op_mode_hash, sample_hash);
+        assert_eq!(disabled.robot_mode, 1);
+        assert_eq!(disabled.control.mode, "disabled");
+        assert!(disabled.control.autonomous);
+        assert!(!disabled.control.test);
+        assert!(!disabled.control.enabled);
+        assert!(!disabled.control.e_stop);
+        assert!(disabled.control.fms_attached);
+        assert!(disabled.control.ds_attached);
+
+        let unknown =
+            decode_wpilib2027_control_word(&pack(0, 0, true, false, false, false)).expect("valid");
+        assert_eq!(unknown.robot_mode, 0);
+        assert_eq!(unknown.control.mode, "unknown");
+        assert!(!unknown.control.autonomous);
+        assert!(!unknown.control.test);
+
+        let auto =
+            decode_wpilib2027_control_word(&pack(42, 1, true, false, true, true)).expect("valid");
+        assert_eq!(auto.control.mode, "auto");
+        assert!(auto.control.autonomous);
+        assert!(!auto.control.test);
+
+        let teleop =
+            decode_wpilib2027_control_word(&pack(99, 2, true, false, false, true)).expect("valid");
+        assert_eq!(teleop.control.mode, "teleop");
+        assert!(!teleop.control.autonomous);
+        assert!(!teleop.control.test);
+        assert!(!teleop.control.fms_attached);
+        assert!(teleop.control.ds_attached);
+
+        let utility =
+            decode_wpilib2027_control_word(&pack(7, 3, true, false, false, true)).expect("valid");
+        assert_eq!(utility.robot_mode, 3);
+        assert_eq!(utility.control.mode, "utility");
+        assert!(!utility.control.autonomous);
+        assert!(utility.control.test);
+
+        let estop = decode_wpilib2027_control_word(&pack(sample_hash, 2, true, true, true, true))
+            .expect("valid");
+        assert_eq!(estop.control.mode, "estop");
+        assert!(estop.control.e_stop);
+        assert!(estop.control.enabled);
+        assert_eq!(estop.op_mode_hash, sample_hash);
+    }
+
+    #[test]
+    fn discover_choosers_supports_selectable_variant() {
+        let now = Instant::now();
+        let mut store = Store::new();
+
+        // Selectable with mismatch and leading slash.
+        store.apply_value(
+            "/Tunables/Auto/.type",
+            NtValue::Str("Selectable".into()),
+            1,
+            now,
+        );
+        store.apply_value(
+            "/Tunables/Auto/options",
+            NtValue::StringArray(vec!["A".into(), "B".into()]),
+            2,
+            now,
+        );
+        store.apply_value("Tunables/Auto/default", NtValue::Str("A".into()), 3, now);
+        store.apply_value(
+            "/Tunables/Auto/selected/value",
+            NtValue::Str("A".into()),
+            4,
+            now,
+        );
+        store.apply_value(
+            "Tunables/Auto/selected/tune",
+            NtValue::Str("B".into()),
+            5,
+            now,
+        );
+
+        // Selectable missing /tune and options.
+        store.apply_value(
+            "Tunables/Mode/.type",
+            NtValue::Str("Selectable".into()),
+            6,
+            now,
+        );
+        store.apply_value(
+            "Tunables/Mode/default",
+            NtValue::Str("Arcade".into()),
+            7,
+            now,
+        );
+        store.apply_value(
+            "Tunables/Mode/selected/value",
+            NtValue::Str("Tank".into()),
+            8,
+            now,
+        );
+
+        let choosers = discover_choosers(&store);
+        assert_eq!(
+            choosers,
+            vec![
+                ChooserInfo {
+                    path: "Tunables/Auto".into(),
+                    kind: ChooserKind::Selectable,
+                    options: vec!["A".into(), "B".into()],
+                    selected: Some("B".into()),
+                    active: Some("A".into()),
+                    default: Some("A".into()),
+                    effective: Some("A".into()),
+                    mismatch: true,
+                },
+                ChooserInfo {
+                    path: "Tunables/Mode".into(),
+                    kind: ChooserKind::Selectable,
+                    options: vec![],
+                    selected: None,
+                    active: Some("Tank".into()),
+                    default: Some("Arcade".into()),
+                    effective: Some("Tank".into()),
+                    mismatch: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn topic_is_editable_and_set_topic_tunable_flags() {
+        let mut scalar = TopicData::new("Tunables/kP".into());
+        scalar.data_type = NtType::Double;
+        assert!(scalar.is_editable()); // mutable: None stays editable
+        scalar.mutable = Some(true);
+        assert!(scalar.is_editable());
+        scalar.mutable = Some(false);
+        assert!(!scalar.is_editable());
+
+        let mut array = TopicData::new("Tunables/Arr".into());
+        array.data_type = NtType::DoubleArray;
+        array.mutable = Some(true);
+        assert!(!array.is_editable()); // non-scalar is never editable
+
+        let mut store = Store::new();
+        let now = Instant::now();
+        store.apply_value("/Tunables/kI", NtValue::Double(0.1), 1, now);
+
+        assert!(store.set_topic_tunable_flags("Tunables/kI", Some(Some(false)), Some(Some(true))));
+        // Unchanged call returns false.
+        assert!(!store.set_topic_tunable_flags(
+            "/Tunables/kI",
+            Some(Some(false)),
+            Some(Some(true))
+        ));
+        assert!(!store.set_topic_tunable_flags("Tunables/kI", None, None));
+        let td = &store.topics["/Tunables/kI"];
+        assert_eq!(td.mutable, Some(false));
+        assert!(td.robust);
+        assert!(!td.is_editable());
+
+        // Some(None) deletes properties and removes from tunable tracking set.
+        assert!(store.set_topic_tunable_flags("/Tunables/kI", Some(None), None));
+        assert!(store.topics["/Tunables/kI"].mutable.is_none());
+        assert!(store.topics["/Tunables/kI"].robust);
+        assert!(store.topics["/Tunables/kI"].is_editable());
+        assert!(!store.tunable_prop_topics.is_empty());
+
+        assert!(store.set_topic_tunable_flags("/Tunables/kI", None, Some(None)));
+        assert!(!store.topics["/Tunables/kI"].robust);
+        assert!(store.tunable_prop_topics.is_empty());
+        assert!(!store.set_topic_tunable_flags("/Tunables/kI", Some(None), Some(None)));
+
+        // No-op and default-only updates on absent topics must not create ghost entries
+        // or bump topology_gen.
+        let gen_before = store.topology_gen;
+        assert!(!store.set_topic_tunable_flags("/Tunables/Ghost", None, None));
+        assert!(!store.set_topic_tunable_flags("/Tunables/Ghost", Some(None), Some(Some(false))));
+        assert!(!store.topics.contains_key("Tunables/Ghost"));
+        assert!(!store.topics.contains_key("/Tunables/Ghost"));
+        assert!(!store.tunable_prop_topics.contains("Tunables/Ghost"));
+        assert_eq!(store.topology_gen, gen_before);
+
+        // Setting flags on a missing leading-slash topic normalizes to slashless key.
+        assert!(store.set_topic_tunable_flags("/Tunables/NewParam", Some(Some(true)), None));
+        assert_eq!(store.topics["Tunables/NewParam"].mutable, Some(true));
+        assert!(store.tunable_prop_topics.contains("Tunables/NewParam"));
+    }
+
+    #[test]
+    fn field2d_accepts_pose2d_and_pose2d_array() {
+        let now = Instant::now();
+        let mut store = Store::new();
+        store.apply_value("Field/.type", NtValue::Str("Field2d".into()), 1, now);
+
+        store.apply_value(
+            "Field/Robot",
+            NtValue::Pose2d {
+                x: 2.5,
+                y: 3.5,
+                radians: std::f64::consts::FRAC_PI_4,
+            },
+            2,
+            now,
+        );
+        let p = store.field2d_pose("Field/Robot").expect("pose2d");
+        assert_eq!(p.x, 2.5);
+        assert_eq!(p.y, 3.5);
+        assert!((p.radians - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+        assert_eq!(p.source, crate::pose::PoseSource::Field2d);
+        assert!(store.topics["Field/Robot"].is_pose_source());
+
+        store.apply_value(
+            "Field/Robot",
+            NtValue::Pose2dArray(vec![(4.0, 5.0, 1.0), (9.0, 9.0, 2.0)]),
+            3,
+            now,
+        );
+        let p_arr = store.field2d_pose("Field/Robot").expect("pose2d array");
+        assert_eq!(p_arr.x, 4.0);
+        assert_eq!(p_arr.y, 5.0);
+        assert_eq!(p_arr.radians, 1.0);
+        assert_eq!(p_arr.source, crate::pose::PoseSource::Field2d);
+
+        // Empty Pose2dArray yields None.
+        store.apply_value("Field/Robot", NtValue::Pose2dArray(vec![]), 4, now);
+        assert_eq!(store.field2d_pose("Field/Robot"), None);
     }
 }

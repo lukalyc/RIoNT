@@ -277,6 +277,17 @@ pub fn fit_bounds(cols: usize, rows: usize, length: f64, width: f64) -> ((f64, f
     )
 }
 
+/// Convert a WPILib 2027+ field-centered pose (`[-L/2, L/2] × [-W/2, W/2]`,
+/// `+X` toward Blue wall, `0 rad` facing Blue) into RIONT's blue-corner
+/// canvas frame (`[0, L] × [0, W]`, `+X` toward Red wall, `0 rad` facing Red).
+pub fn wpilib2027_to_blue(x: f64, y: f64, rad: f64, length: f64, width: f64) -> (f64, f64, f64) {
+    (
+        length / 2.0 - x,
+        width / 2.0 - y,
+        rad + std::f64::consts::PI,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,5 +467,37 @@ mod tests {
             assert_eq!(m.union_bounds, want_bounds, "{name} union_bounds");
             assert_eq!(m.wall_kinds, want_kinds, "{name} wall_kinds");
         }
+    }
+
+    #[test]
+    fn wpilib2027_to_blue_maps_walls_center_and_is_involution_on_xy() {
+        let l = 16.54;
+        let w = 8.21;
+        let pi = std::f64::consts::PI;
+
+        // Blue wall: (+L/2, 0, 0) -> (0, W/2, PI)
+        let (x, y, rad) = wpilib2027_to_blue(l / 2.0, 0.0, 0.0, l, w);
+        assert!(x.abs() < 1e-9);
+        assert!((y - w / 2.0).abs() < 1e-9);
+        assert!((rad - pi).abs() < 1e-9);
+
+        // Red wall: (-L/2, 0, PI) -> (L, W/2, 2*PI)
+        let (x, y, rad) = wpilib2027_to_blue(-l / 2.0, 0.0, pi, l, w);
+        assert!((x - l).abs() < 1e-9);
+        assert!((y - w / 2.0).abs() < 1e-9);
+        assert!((rad - 2.0 * pi).abs() < 1e-9);
+
+        // Center: (0, 0, 0) -> (L/2, W/2, PI)
+        let (x, y, rad) = wpilib2027_to_blue(0.0, 0.0, 0.0, l, w);
+        assert!((x - l / 2.0).abs() < 1e-9);
+        assert!((y - w / 2.0).abs() < 1e-9);
+        assert!((rad - pi).abs() < 1e-9);
+
+        // Involution on (x, y): applying twice returns original (x, y).
+        let (x0, y0, r0) = (3.25, -1.75, 0.4);
+        let (x1, y1, r1) = wpilib2027_to_blue(x0, y0, r0, l, w);
+        let (x2, y2, _) = wpilib2027_to_blue(x1, y1, r1, l, w);
+        assert!((x2 - x0).abs() < 1e-9);
+        assert!((y2 - y0).abs() < 1e-9);
     }
 }

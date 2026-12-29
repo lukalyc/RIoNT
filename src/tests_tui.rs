@@ -453,7 +453,7 @@ fn edit_publish_returns_client_command_with_parsed_value() {
     t.type_str("0.05");
     let action = t.key(KeyCode::Enter);
     match action {
-        UiAction::Client(ClientCommand::Publish { topic, value }) => {
+        UiAction::Client(ClientCommand::Publish { topic, value, .. }) => {
             assert_eq!(topic, "SmartDashboard/kP");
             assert_eq!(value, NtValue::Double(0.05));
         }
@@ -3760,7 +3760,7 @@ fn sendable_chooser_pick_option_modal_trigger_scroll_publish_and_cancel() {
     // Enter publishes to <dir>/selected.
     let action = t.key(KeyCode::Enter);
     match action {
-        UiAction::Client(ClientCommand::Publish { topic, value }) => {
+        UiAction::Client(ClientCommand::Publish { topic, value, .. }) => {
             assert_eq!(topic, "SmartDashboard/Auto Mode/selected");
             assert_eq!(value, NtValue::Str("AutoRoutine_24".into()));
         }

@@ -791,7 +791,11 @@ impl App {
                 ),
             );
         }
-        UiAction::Client(ClientCommand::Publish { topic, value })
+        UiAction::Client(ClientCommand::Publish {
+            topic,
+            value,
+            retained: false,
+        })
     }
 
     fn handle_edit(&mut self, key: KeyEvent) -> UiAction {
