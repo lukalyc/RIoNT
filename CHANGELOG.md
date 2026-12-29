@@ -14,8 +14,8 @@ it by `scripts/release.sh` when the batch is ready to ship.
   Zero mode switching: RIONT auto-detects the WPILib generation from
   `Robot/WPILibVersion` and unambiguous live NT4 signals (falling back to
   host/port hints), renders WPILib 2027+ field poses in the center-origin frame
-  (keeping Limelight `botpose_wpiblue` in the blue-corner frame and showing
-  native coordinates in `FieldView`), supports 1-element `Pose2d[]`
+  (keeping Limelight pose topics untransformed and showing native coordinates
+  in `FieldView`), supports 1-element `Pose2d[]`
   `Field2d/Robot` trails, swerve vectors, and readouts, and tints field
   alliances from `DriverStation/AllianceStationID`.
 - **WPILib 2027 `Selectable` choosers, robust `/Tunables`, and read-only protection.**
@@ -26,16 +26,17 @@ it by `scripts/release.sh` when the batch is ready to ship.
   Topics marked `mutable: false` are protected from edits with a `read-only`
   inspector flag, dim tree tag, and warning toast.
 - **Systemcore connection presets, `:6810` port support, auto SSH restart, and 2027 structs.**
-  The Connection Picker adds `robot.local`, OS-aware USB-C (`172.26.0.1` on
-  Windows, `172.27.0.1` on macOS/Linux), and Wi-Fi AP (`172.30.0.1`) presets,
-  plus `<team>:<port>` targets (for example `9986:6810`) with `:6810` displayed
-  in the HUD for System Server. Both the Connection Picker and Remove Target
-  picker are scrollable and aligned with `g`/`G` jumps, and `SettingsView`
-  adds a quiet `robot:` row. SSH restart automatically adapts to `systemcore`
-  and `sudo systemctl restart robot` on Systemcore targets (preserving custom
-  overrides and blocking loopback sim targets). Added 11 WPILib 2027 built-in
-  struct schemas (`ControlWord`, `ChassisVelocities`, `SwerveModuleVelocity`,
-  accelerations, and samples).
+  New configs seed the Connection Picker with `robot.local`, OS-aware USB-C
+  (`172.26.0.1` on Windows, `172.27.0.1` on macOS/Linux), and Wi-Fi AP
+  (`172.30.0.1`) presets (existing `config.json` files keep their saved targets
+  untouched), plus `<team>:<port>` targets (for example `9986:6810`) with
+  `:6810` displayed in the HUD for System Server. Both the Connection Picker
+  and Remove Target picker are scrollable and aligned with `g`/`G` jumps, and
+  `SettingsView` adds a quiet `robot:` row. SSH restart automatically adapts to
+  `systemcore` and `sudo systemctl restart robot` on Systemcore targets
+  (preserving custom overrides and blocking loopback sim targets). Added 11
+  WPILib 2027 built-in struct schemas (`ControlWord`, `ChassisVelocities`,
+  `SwerveModuleVelocity`, accelerations, and samples).
 - **Dual headless CLI & updated `SKILL.md` for Systemcore and roboRIO.**
   `status` adds `control_system`, `wpilib_version`, and `/DriverStation` +
   `ControlWord` normalization (including `utility` mode, `op_mode`,

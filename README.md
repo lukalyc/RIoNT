@@ -9,7 +9,7 @@ A keyboard-first NetworkTables (NT4) dashboard for FRC (with optional additive m
 - **Topic tree** — browse live NT4 topics with folder child counts, glob-pin markers, optional hiding of internal metadata topics (`/.schema/*`, `.type`), and scroll-into-view navigation.
 - **Inspector dock (`INSPECT`) & full-value viewer (`i`)** — live metadata, dynamic WPILib struct decoding from `/.schema/struct:*` definitions (with schema-leaf and hex fallbacks), and a scrollable full-value/JSON/hex popup with clipboard copy (`y`).
 - **Watchlist** — pin topics or entire subtrees, reorder cards/groups (`J`/`K`), reveal any card in the tree (`r`), and persist your live view across sessions.
-- **Field visualization** — braille top-down field maps for `Pose2d`, `Pose3d` (with `z`), `Pose2d[]`, Limelight poses, and `.type`-gated `Field2d` (including 1-element `Pose2d[]` `Field2d/Robot`), WPILib 2026 blue-corner and 2027+ center-origin auto-detection (keeping Limelight `botpose_wpiblue` in the blue-corner frame), alliance tinting from `FMSInfo/IsRedAlliance` or `DriverStation/AllianceStationID`, WPILib `SwerveModuleState[]` / `SwerveModuleVelocity[]` wheel vectors, and composite overlay groups (`o`).
+- **Field visualization** — braille top-down field maps for `Pose2d`, `Pose3d` (with `z`), `Pose2d[]`, Limelight poses, and `.type`-gated `Field2d` (including 1-element `Pose2d[]` `Field2d/Robot`), WPILib 2026 blue-corner and 2027+ center-origin auto-detection (keeping Limelight pose topics untransformed), alliance tinting from `FMSInfo/IsRedAlliance` or `DriverStation/AllianceStationID`, WPILib `SwerveModuleState[]` / `SwerveModuleVelocity[]` wheel vectors, and composite overlay groups (`o`).
 - **Inline editing & chooser picker** — full-precision pre-fill (untouched `Enter` is a no-op), boolean shorthands (`t`/`f`, `1`/`0`, `on`/`off`, `yes`/`no`), cursor editing in every modal, scrollable option pickers for WPILib `String Chooser` (`SendableChooser`) and 2027 `Selectable` topics/folders, transparent robust `/Tunables` editing (`<path>/value` → retained `<path>/tune`), and `mutable: false` read-only protection.
 - **Command palette & presets** — fuzzy action runner (`:` / `Ctrl-P`) and numbered preset slots (`1`–`9`) with undo (`u`).
 - **Dual roboRIO & Systemcore NT4 networking** — zero-mode-switch support for roboRIO (WPILib 2026 & prior) and Systemcore (WPILib 2027+, including System Server `:6810` and `<team>:<port>` targets), auto SSH restart adaptation (`systemcore` + `sudo systemctl restart robot`), NT 4.1 negotiation with NT 4.0 fallback, active dead-link detection, reconnect stale-topic reconciliation, ANSI/control-character sanitization, and prebuilt binaries for Windows, macOS (Intel & Apple Silicon), and Linux (x86_64 & ARM64).
@@ -165,8 +165,7 @@ the footprint size comes from `config.json` (`field.robot_length_m` /
   (falling back to host/port hints) with zero mode switching. WPILib 2026 &
   prior topics use the blue-corner origin `(0, 0)`; WPILib 2027+ (Systemcore)
   renders in the center-origin `(0, 0)` frame while showing native coordinates
-  in `FieldView`. Limelight `botpose_wpiblue` always stays in the blue-corner
-  frame.
+  in `FieldView`. Limelight pose topics are left untransformed.
 - **Alliance color** follows `FMSInfo/IsRedAlliance` (roboRIO / 2026 & prior)
   or `DriverStation/AllianceStationID` (Systemcore / 2027+), falling back to
   neutral cyan if absent. Flipping the field geometry is done via user setting
@@ -195,9 +194,10 @@ riont                 # last successfully connected target, else 172.22.11.2
 Connects on TCP `5810` by default (NT4 WebSocket; or TCP `6810` for Systemcore
 System Server, shown as `:6810` in the HUD) and auto-reconnects forever. The
 last successfully connected target is remembered and reused by a bare `riont`
-launch. Retarget mid-session with `c` — the Connection Picker includes built-in
+launch. Retarget mid-session with `c` — new configs seed `saved_targets` with
 Systemcore presets (`robot.local`, OS-aware USB-C `172.26.0.1` on Windows /
-`172.27.0.1` on macOS/Linux, and Wi-Fi AP `172.30.0.1`) alongside saved targets,
+`172.27.0.1` on macOS/Linux, and Wi-Fi AP `172.30.0.1`) alongside `Simulation`
+and `roboRIO USB` (existing `config.json` files keep their saved targets untouched),
 and both the Connection Picker and Remove Target picker scroll with `g`/`G`
 jumps.
 

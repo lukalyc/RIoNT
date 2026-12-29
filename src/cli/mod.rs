@@ -136,7 +136,7 @@ pub enum Command {
         #[arg(long)]
         raw: bool,
     },
-    /// List SendableChooser topics and their selected/available options.
+    /// List SendableChooser and 2027 Selectable choosers and their active/selected options.
     Choosers {
         #[command(flatten)]
         nt: NtArgs,

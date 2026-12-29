@@ -4,7 +4,7 @@ use riont_nt4::ClientCommand;
 use riont_store::store::{ChooserKind, NtType, NtValue, Store, WpilibGeneration};
 use std::collections::HashSet;
 
-pub(crate) mod helpers;
+mod helpers;
 mod input;
 mod palette;
 mod presets;
@@ -15,9 +15,9 @@ mod watchlist;
 
 pub use settings::{SettingsRow, SETTINGS_ROWS};
 
-pub(crate) use helpers::lookup_store_topic;
 #[cfg(test)]
 pub(crate) use helpers::parse_value;
+pub(crate) use helpers::{infer_generation_from_target, is_loopback_host, lookup_store_topic};
 pub use helpers::{parse_editor_command, resolve_editor_from, resolve_target, EditorSource};
 use text_input::TextInput;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
