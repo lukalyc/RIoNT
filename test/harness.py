@@ -1421,6 +1421,202 @@ def scenario_cli(harness):
             f"rc={res.returncode} err={err} stderr={res.stderr[:240]!r}",
         )
 
+        # 2027 Systemcore fixtures & checks (published AFTER 2026 checks so
+        # earlier `cli choosers` stays isolated; closed via `pubs` in finally).
+        def _pub_2027(topic, value):
+            p = topic.publish()
+            p.set(value)
+            pubs.append(p)
+            return p
+
+        def _pub_2027_raw(name, type_str, payload):
+            p = harness.getRawTopic(name).publish(type_str)
+            p.set(payload)
+            pubs.append(p)
+            return p
+
+        control_word_2027 = struct.pack(
+            "<Q",
+            (0x1234 & 0x00FFFFFFFFFFFFFF) | (3 << 56) | (1 << 58) | (1 << 61),
+        )
+        _pub_2027(harness.getStringTopic("/Robot/WPILibVersion"), "2027.1-1.0-beta")
+        _pub_2027_raw(
+            "/DriverStation/ControlWord",
+            "struct:ControlWord",
+            control_word_2027,
+        )
+        _pub_2027(harness.getIntegerTopic("/DriverStation/AllianceStationID"), 5)
+        _pub_2027(harness.getStringTopic("/DriverStation/OpMode"), "AutoLeft")
+        _pub_2027(harness.getStringTopic("/DriverStation/GameData"), "RLR")
+        _pub_2027(harness.getStringTopic("/Tunables/CliMode/.type"), "Selectable")
+        _pub_2027(
+            harness.getStringArrayTopic("/Tunables/CliMode/options"), ["Fast", "Safe"]
+        )
+        _pub_2027(harness.getStringTopic("/Tunables/CliMode/default"), "Fast")
+        _pub_2027(harness.getStringTopic("/Tunables/CliMode/selected/value"), "Fast")
+        _pub_2027(harness.getStringTopic("/Tunables/CliMode/selected/tune"), "Safe")
+        harness.flush()
+
+        wanted_2027 = [
+            "Robot/WPILibVersion",
+            "DriverStation/ControlWord",
+            "DriverStation/AllianceStationID",
+            "DriverStation/OpMode",
+            "DriverStation/GameData",
+            "Tunables/CliMode/selected/value",
+            "Tunables/CliMode/selected/tune",
+        ]
+        last_2027_detail = ""
+
+        def _ready_2027():
+            nonlocal last_2027_detail
+            harness.flush()
+            try:
+                res_poll = _run_cli(
+                    ["get", "-t", TARGET, *wanted_2027],
+                    tmp_cwd,
+                    cli_env,
+                    timeout=5.0,
+                )
+            except subprocess.TimeoutExpired as exc:
+                last_2027_detail = (
+                    f"timeout after {exc.timeout}s waiting for 2027 riont get"
+                )
+                return False
+            if res_poll.returncode != 0:
+                last_2027_detail = (
+                    f"rc={res_poll.returncode} stderr={res_poll.stderr[:200]!r}"
+                )
+                return False
+            poll_data, poll_err = _parse_json(res_poll.stdout)
+            if poll_err or not isinstance(poll_data, dict):
+                last_2027_detail = f"bad json: {poll_err}"
+                return False
+            by_name = {
+                t.get("name"): t
+                for t in poll_data.get("topics", [])
+                if isinstance(t, dict)
+            }
+            cw = by_name.get("DriverStation/ControlWord", {})
+            ok = set(wanted_2027).issubset(by_name.keys()) and isinstance(
+                cw.get("decoded"), dict
+            )
+            if not ok:
+                last_2027_detail = (
+                    f"missing={sorted(set(wanted_2027) - set(by_name.keys()))} "
+                    f"control_word_decoded={isinstance(cw.get('decoded'), dict)}"
+                )
+            return ok
+
+        check(
+            "cli (2027): fixtures visible on NT4 server",
+            wait_until(
+                _ready_2027,
+                timeout=10.0,
+                desc="2027 CLI fixtures on server",
+            ),
+            last_2027_detail,
+        )
+
+        # status (2027 Systemcore)
+        res = _run_cli(["status", "-t", TARGET], tmp_cwd, cli_env)
+        data, err = _parse_json(res.stdout)
+        fms = (
+            data.get("fms")
+            if isinstance(data, dict) and isinstance(data.get("fms"), dict)
+            else {}
+        )
+        check(
+            "cli status (2027): systemcore metadata and Utility mode",
+            res.returncode == 0
+            and err is None
+            and isinstance(data, dict)
+            and data.get("control_system") == "systemcore"
+            and data.get("wpilib_version") == "2027.1-1.0-beta"
+            and fms.get("is_red_alliance") is False
+            and fms.get("mode") == "utility"
+            and fms.get("op_mode") == "AutoLeft"
+            and fms.get("game_data") == "RLR"
+            and fms.get("alliance_station_id") == 5,
+            f"rc={res.returncode} err={err} out={res.stdout[:360]!r} stderr={res.stderr[:240]!r}",
+        )
+
+        # choosers (2027 Selectable alongside 2026 String Chooser)
+        res = _run_cli(["choosers", "-t", TARGET], tmp_cwd, cli_env)
+        data, err = _parse_json(res.stdout)
+        choosers = data.get("choosers", []) if isinstance(data, dict) else []
+        cli_mode = next(
+            (
+                c
+                for c in choosers
+                if isinstance(c, dict) and c.get("path") == "Tunables/CliMode"
+            ),
+            None,
+        )
+        cli_auto_2027 = next(
+            (
+                c
+                for c in choosers
+                if isinstance(c, dict) and c.get("path") == "SmartDashboard/CliAuto"
+            ),
+            None,
+        )
+        check(
+            "cli choosers (2027): reports Selectable mismatch and String Chooser kind",
+            res.returncode == 0
+            and err is None
+            and cli_mode is not None
+            and cli_mode.get("kind") == "selectable"
+            and cli_mode.get("active") == "Fast"
+            and cli_mode.get("selected") == "Safe"
+            and cli_mode.get("effective") == "Fast"
+            and cli_mode.get("mismatch") is True
+            and cli_auto_2027 is not None
+            and cli_auto_2027.get("kind") == "string_chooser",
+            f"rc={res.returncode} err={err} out={res.stdout[:400]!r}",
+        )
+
+        # get ControlWord (2027 builtin struct decode)
+        res = _run_cli(
+            ["get", "-t", TARGET, "DriverStation/ControlWord"], tmp_cwd, cli_env
+        )
+        data, err = _parse_json(res.stdout)
+        topics = data.get("topics", []) if isinstance(data, dict) else []
+        cw_topic = topics[0] if len(topics) == 1 and isinstance(topics[0], dict) else {}
+        cw_decoded = (
+            cw_topic.get("decoded")
+            if isinstance(cw_topic.get("decoded"), dict)
+            else {}
+        )
+        check(
+            "cli get ControlWord: decodes struct_name=ControlWord",
+            res.returncode == 0
+            and err is None
+            and cw_topic.get("name") == "DriverStation/ControlWord"
+            and cw_decoded.get("struct_name") == "ControlWord",
+            f"rc={res.returncode} err={err} out={res.stdout[:300]!r}",
+        )
+
+        # schema (offline builtin, 2027 structs)
+        for struct_name, expected_size in (
+            ("ControlWord", 8),
+            ("ChassisVelocities", 24),
+            ("SwerveModuleVelocity", 16),
+        ):
+            res = _run_cli(
+                ["schema", "--builtin-only", struct_name], tmp_cwd, cli_env
+            )
+            data, err = _parse_json(res.stdout)
+            check(
+                f"cli schema builtin (2027): {struct_name} source=builtin byte_size={expected_size}",
+                res.returncode == 0
+                and err is None
+                and isinstance(data, dict)
+                and data.get("source") == "builtin"
+                and data.get("byte_size") == expected_size,
+                f"rc={res.returncode} err={err} out={res.stdout[:240]!r}",
+            )
+
         # riont skill lifecycle (isolated HOME + project dir, non-TTY stdin)
         res = _run_cli(["skill", "print"], skill_cwd, skill_env)
         skill_text = res.stdout.replace("\r\n", "\n")

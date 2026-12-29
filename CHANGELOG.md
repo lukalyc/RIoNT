@@ -10,6 +10,40 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ### Added
 
+- **Seamless dual roboRIO (WPILib 2026 & prior) and Systemcore (WPILib 2027+) support.**
+  Zero mode switching: RIONT auto-detects the WPILib generation from
+  `Robot/WPILibVersion` and unambiguous live NT4 signals (falling back to
+  host/port hints), renders WPILib 2027+ field poses in the center-origin frame
+  (keeping Limelight `botpose_wpiblue` in the blue-corner frame and showing
+  native coordinates in `FieldView`), supports 1-element `Pose2d[]`
+  `Field2d/Robot` trails, swerve vectors, and readouts, and tints field
+  alliances from `DriverStation/AllianceStationID`.
+- **WPILib 2027 `Selectable` choosers, robust `/Tunables`, and read-only protection.**
+  `Selectable` folders show a root-only `[chooser]` badge, treat
+  `selected/value` as active, and write `selected/tune` as `retained: true`.
+  Robust `/Tunables` entries let you edit `<path>/value` while transparently
+  publishing to `<path>/tune` as `retained: true` using `value`'s type hint.
+  Topics marked `mutable: false` are protected from edits with a `read-only`
+  inspector flag, dim tree tag, and warning toast.
+- **Systemcore connection presets, `:6810` port support, auto SSH restart, and 2027 structs.**
+  The Connection Picker adds `robot.local`, OS-aware USB-C (`172.26.0.1` on
+  Windows, `172.27.0.1` on macOS/Linux), and Wi-Fi AP (`172.30.0.1`) presets,
+  plus `<team>:<port>` targets (for example `9986:6810`) with `:6810` displayed
+  in the HUD for System Server. Both the Connection Picker and Remove Target
+  picker are scrollable and aligned with `g`/`G` jumps, and `SettingsView`
+  adds a quiet `robot:` row. SSH restart automatically adapts to `systemcore`
+  and `sudo systemctl restart robot` on Systemcore targets (preserving custom
+  overrides and blocking loopback sim targets). Added 11 WPILib 2027 built-in
+  struct schemas (`ControlWord`, `ChassisVelocities`, `SwerveModuleVelocity`,
+  accelerations, and samples).
+- **Dual headless CLI & updated `SKILL.md` for Systemcore and roboRIO.**
+  `status` adds `control_system`, `wpilib_version`, and `/DriverStation` +
+  `ControlWord` normalization (including `utility` mode, `op_mode`,
+  `alliance_station_id`, and `game_data`). `choosers` adds
+  `kind: "string_chooser" | "selectable"`; `ls`, `get`, and `watch` expose
+  `mutable`/`robust` when set; disconnect hints cover Systemcore (`:6810`,
+  Windows/Unix USB IP, Wi-Fi AP, `robot.local`); and the embedded `SKILL.md`
+  documents Systemcore vs roboRIO differences and raw coordinate origins.
 - **Built-in AI Agent Skill & installer (`riont skill`).** Print, install,
   check, or remove the embedded `SKILL.md` (`print`, `install`, `status`,
   `uninstall`) so coding agents can use the read-only headless CLI.
@@ -192,6 +226,14 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ### Fixed
 
+- **IPv6 bracket handling, picker ordering, NT4 state cleanup, and 2027 struct decoding.**
+  Fixed IPv6 bracket handling in the HUD and SSH restart host extraction
+  (`[::1]:5810` → `::1`), port-normalized MRU ordering in the Connection
+  Picker, clearing stale `mutable`/`robust` flags on `announce` across
+  reconnects, `unpublish` before redeclaring publishers whose type or retention
+  changes, 64-bit `bool:1` bitfield packing (needed for `struct:ControlWord`),
+  UTF-8 struct IDL identifiers, and fitting 5 targets in `SettingsView` at
+  `90x20`.
 - **Team-number and IPv6 target resolution.** Fixed team numbers like `105`
   and `1008` resolving with invalid leading zeros (`10.1.05.2` / `10.10.08.2`),
   expanded support to 5-digit FRC teams (`1`–`25599`), and added IPv6 host

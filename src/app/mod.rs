@@ -4,7 +4,7 @@ use riont_nt4::ClientCommand;
 use riont_store::store::{ChooserKind, NtType, NtValue, Store, WpilibGeneration};
 use std::collections::HashSet;
 
-mod helpers;
+pub(crate) mod helpers;
 mod input;
 mod palette;
 mod presets;
