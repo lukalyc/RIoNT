@@ -213,21 +213,33 @@ pub fn normalize_target_port(target: &str) -> String {
     }
 }
 
+fn parse_target_port(s: &str) -> Option<u16> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = s.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
 /// Split a host/IP target into `(host, optional_port)`, stripping brackets from IPv6 literals.
 pub fn split_target_host_port(target: &str) -> (&str, Option<u16>) {
     let target = target.trim();
     if let Some(rest) = target.strip_prefix('[') {
         if let Some((host, after)) = rest.split_once(']') {
-            let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-            (host, port)
+            if after.is_empty() {
+                (host, None)
+            } else if let Some(port_str) = after.strip_prefix(':') {
+                (host, parse_target_port(port_str))
+            } else {
+                (target, None)
+            }
         } else {
             (target, None)
         }
     } else if target.matches(':').count() > 1 {
         (target, None)
     } else if let Some((host, port_str)) = target.split_once(':') {
-        let port = port_str.parse::<u16>().ok();
-        (host, port)
+        (host, parse_target_port(port_str))
     } else {
         (target, None)
     }
@@ -786,7 +798,7 @@ async fn session_core(
         .ok();
 
     let mut topic_by_id: HashMap<u64, String> = HashMap::new();
-    let mut topic_sig: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut topic_sig: HashMap<String, TopicSig> = HashMap::new();
     let mut published_topics: HashMap<String, (u64, &'static str, bool)> = HashMap::new();
     let mut buf_values: Vec<(String, NtValue, u64)> = Vec::with_capacity(128);
     let mut overflow_latest: HashMap<String, (NtValue, u64)> = HashMap::new();
@@ -1081,18 +1093,14 @@ where
         format!("/{}", topic)
     };
     let (type_str, dt, mv) = to_msgpack(&value);
-    let (pubuid, need_declare) = match published_topics.get(&wire_topic) {
+    let (pubuid, need_declare, unpublish_uid) = match published_topics.get(&wire_topic) {
         Some(&(uid, prev_ty, prev_retained))
             if prev_ty == type_str && prev_retained == retained =>
         {
-            (uid, false)
+            (uid, false, None)
         }
-        _ => {
-            let uid = *next_pubuid;
-            *next_pubuid += 1;
-            published_topics.insert(wire_topic.clone(), (uid, type_str, retained));
-            (uid, true)
-        }
+        Some(&(old_uid, _, _)) => (*next_pubuid, true, Some(old_uid)),
+        None => (*next_pubuid, true, None),
     };
 
     let ts = if clock_synced {
@@ -1110,6 +1118,19 @@ where
     write_value(&mut bin, &Mv::Array(val_msg)).map_err(|_| "encode publish".to_string())?;
 
     if need_declare {
+        if let Some(old_uid) = unpublish_uid {
+            let unpublish = json!([{
+                "method": "unpublish",
+                "params": {
+                    "pubuid": old_uid
+                }
+            }])
+            .to_string();
+            debug_msg!(debug_log, "unpublish {} (pubuid={})", topic, old_uid);
+            sink.send(WsMessage::Text(unpublish))
+                .await
+                .map_err(|_| "write unpublish".to_string())?;
+        }
         let properties = if retained {
             json!({ "retained": true })
         } else {
@@ -1140,6 +1161,8 @@ where
         sink.send(WsMessage::Binary(bin))
             .await
             .map_err(|_| "write publish".to_string())?;
+        *next_pubuid += 1;
+        published_topics.insert(wire_topic.clone(), (pubuid, type_str, retained));
         pending.retain(|p| p.topic != wire_topic);
         pending.push(Pending {
             topic: wire_topic,
@@ -1333,10 +1356,18 @@ fn value_frame_for(val: &Mv, topic_id: Option<u64>) -> Option<NtValue> {
 // JSON control messages (zero-clone consume-by-value parsing)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TopicSig {
+    type_str: String,
+    struct_schema: Option<String>,
+    has_mutable: bool,
+    has_robust: bool,
+}
+
 fn handle_text(
     t: &str,
     topic_by_id: &mut HashMap<u64, String>,
-    topic_sig: &mut HashMap<String, (String, Option<String>)>,
+    topic_sig: &mut HashMap<String, TopicSig>,
     overflow_latest: &mut HashMap<String, (NtValue, u64)>,
     buf_values: &mut Vec<(String, NtValue, u64)>,
     updates: &UnboundedSender<NtUpdate>,
@@ -1363,6 +1394,12 @@ fn handle_text(
                     .and_then(|p| p.get("structSchema"))
                     .and_then(|v| v.as_str())
                     .map(String::from);
+                let mutable = props
+                    .and_then(|p| p.get("mutable"))
+                    .and_then(serde_json::Value::as_bool);
+                let robust = props
+                    .and_then(|p| p.get("robust"))
+                    .and_then(serde_json::Value::as_bool);
                 debug_msg!(
                     debug_log,
                     "announce id={} name={} type={}",
@@ -1370,14 +1407,23 @@ fn handle_text(
                     name,
                     type_str
                 );
-                let prev =
-                    topic_sig.insert(name.clone(), (type_str.to_string(), struct_schema.clone()));
-                let (sig_changed, had_schema) = match prev {
-                    Some((prev_type, prev_schema)) => (
-                        prev_type != type_str || prev_schema != struct_schema,
-                        prev_schema.is_some(),
+                let prev = topic_sig.insert(
+                    name.clone(),
+                    TopicSig {
+                        type_str: type_str.to_string(),
+                        struct_schema: struct_schema.clone(),
+                        has_mutable: mutable.is_some(),
+                        has_robust: robust.is_some(),
+                    },
+                );
+                let (sig_changed, had_schema, had_mutable, had_robust) = match prev {
+                    Some(prev) => (
+                        prev.type_str != type_str || prev.struct_schema != struct_schema,
+                        prev.struct_schema.is_some(),
+                        prev.has_mutable,
+                        prev.has_robust,
                     ),
-                    None => (false, false),
+                    None => (false, false, false, false),
                 };
                 if sig_changed {
                     overflow_latest.remove(&name);
@@ -1386,6 +1432,16 @@ fn handle_text(
                 let schema_update = match struct_schema {
                     Some(s) => Some(Some(s)),
                     None if had_schema => Some(None),
+                    None => None,
+                };
+                let mutable_update = match mutable {
+                    Some(b) => Some(Some(b)),
+                    None if had_mutable => Some(None),
+                    None => None,
+                };
+                let robust_update = match robust {
+                    Some(b) => Some(Some(b)),
+                    None if had_robust => Some(None),
                     None => None,
                 };
                 topic_by_id.insert(id, name.clone());
@@ -1400,14 +1456,8 @@ fn handle_text(
                         retained: props
                             .and_then(|p| p.get("retained"))
                             .and_then(|v| v.as_bool()),
-                        mutable: props
-                            .and_then(|p| p.get("mutable"))
-                            .and_then(serde_json::Value::as_bool)
-                            .map(Some),
-                        robust: props
-                            .and_then(|p| p.get("robust"))
-                            .and_then(serde_json::Value::as_bool)
-                            .map(Some),
+                        mutable: mutable_update,
+                        robust: robust_update,
                         type_str: if type_str.is_empty() {
                             None
                         } else {
@@ -1444,19 +1494,35 @@ fn handle_text(
                     Some(serde_json::Value::Null) => Some(None),
                     _ => None,
                 };
+                let mutable = match update.and_then(|u| u.get("mutable")) {
+                    Some(serde_json::Value::Bool(b)) => Some(Some(*b)),
+                    Some(serde_json::Value::Null) => Some(None),
+                    _ => None,
+                };
+                let robust = match update.and_then(|u| u.get("robust")) {
+                    Some(serde_json::Value::Bool(b)) => Some(Some(*b)),
+                    Some(serde_json::Value::Null) => Some(None),
+                    _ => None,
+                };
                 debug_msg!(debug_log, "properties name={}", name);
                 if let Some(ref schema_update) = struct_schema {
                     let schema_changed = match topic_sig.get_mut(&name) {
-                        Some((_ty, prev_schema)) => {
-                            let changed = prev_schema.as_deref() != schema_update.as_deref();
+                        Some(sig) => {
+                            let changed = sig.struct_schema.as_deref() != schema_update.as_deref();
                             if changed {
-                                *prev_schema = schema_update.clone();
+                                sig.struct_schema = schema_update.clone();
                             }
                             changed
                         }
                         None => {
                             if let Some(s) = schema_update {
-                                topic_sig.insert(name.clone(), (String::new(), Some(s.clone())));
+                                topic_sig.insert(
+                                    name.clone(),
+                                    TopicSig {
+                                        struct_schema: Some(s.clone()),
+                                        ..TopicSig::default()
+                                    },
+                                );
                                 true
                             } else {
                                 false
@@ -1466,6 +1532,29 @@ fn handle_text(
                     if schema_changed {
                         overflow_latest.remove(&name);
                         buf_values.retain(|(n, _, _)| n != &name);
+                    }
+                }
+                if mutable.is_some() || robust.is_some() {
+                    if let Some(sig) = topic_sig.get_mut(&name) {
+                        if let Some(ref m) = mutable {
+                            sig.has_mutable = m.is_some();
+                        }
+                        if let Some(ref r) = robust {
+                            sig.has_robust = r.is_some();
+                        }
+                    } else {
+                        let set_mutable = matches!(mutable, Some(Some(_)));
+                        let set_robust = matches!(robust, Some(Some(_)));
+                        if set_mutable || set_robust {
+                            topic_sig.insert(
+                                name.clone(),
+                                TopicSig {
+                                    has_mutable: set_mutable,
+                                    has_robust: set_robust,
+                                    ..TopicSig::default()
+                                },
+                            );
+                        }
                     }
                 }
                 updates
@@ -1483,16 +1572,8 @@ fn handle_text(
                             Some(serde_json::Value::Null) => Some(false),
                             _ => None,
                         },
-                        mutable: match update.and_then(|u| u.get("mutable")) {
-                            Some(serde_json::Value::Bool(b)) => Some(Some(*b)),
-                            Some(serde_json::Value::Null) => Some(None),
-                            _ => None,
-                        },
-                        robust: match update.and_then(|u| u.get("robust")) {
-                            Some(serde_json::Value::Bool(b)) => Some(Some(*b)),
-                            Some(serde_json::Value::Null) => Some(None),
-                            _ => None,
-                        },
+                        mutable,
+                        robust,
                         type_str: None,
                         struct_schema,
                     })
@@ -3062,7 +3143,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             topic_sig.get("SmartDashboard/Pose"),
-            Some(&("struct:Pose2d".to_string(), Some("float x;".to_string())))
+            Some(&TopicSig {
+                type_str: "struct:Pose2d".to_string(),
+                struct_schema: Some("float x;".to_string()),
+                ..TopicSig::default()
+            })
         );
         assert!(!overflow_latest.contains_key("SmartDashboard/Pose"));
         assert!(buf_values
@@ -3151,7 +3236,11 @@ mod tests {
         ));
         assert_eq!(
             topic_sig.get("SmartDashboard/Pose"),
-            Some(&("struct:Pose2d".to_string(), None))
+            Some(&TopicSig {
+                type_str: "struct:Pose2d".to_string(),
+                struct_schema: None,
+                ..TopicSig::default()
+            })
         );
         assert!(!overflow_latest.contains_key("SmartDashboard/Pose"));
         assert!(buf_values
@@ -3267,7 +3356,11 @@ mod tests {
         ));
         assert_eq!(
             topic_sig.get("SmartDashboard/Reann"),
-            Some(&("struct:Pose2d".to_string(), None))
+            Some(&TopicSig {
+                type_str: "struct:Pose2d".to_string(),
+                struct_schema: None,
+                ..TopicSig::default()
+            })
         );
         assert!(!overflow_latest.contains_key("SmartDashboard/Reann"));
         assert!(buf_values
@@ -3695,6 +3788,14 @@ mod tests {
         assert_eq!(split_target_host_port("[::1]:"), ("::1", None));
         assert_eq!(split_target_host_port("[::1]:bad"), ("::1", None));
         assert_eq!(split_target_host_port("[::1"), ("[::1", None));
+        assert_eq!(split_target_host_port("172.27.0.1:0"), ("172.27.0.1", None));
+        assert_eq!(
+            split_target_host_port("172.27.0.1:+5810"),
+            ("172.27.0.1", None)
+        );
+        assert_eq!(split_target_host_port("[::1]:0"), ("::1", None));
+        assert_eq!(split_target_host_port("[::1]:+5810"), ("::1", None));
+        assert_eq!(split_target_host_port("[::1]foo"), ("[::1]foo", None));
     }
 
     #[test]
@@ -3814,6 +3915,149 @@ mod tests {
                 robust: None,
                 ..
             })
+        ));
+
+        // Re-announce omitting mutable/robust after an initial announce that set them clears stale flags.
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{"mutable":false,"robust":true}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                mutable: Some(Some(false)),
+                robust: Some(Some(true)),
+                ..
+            }) if name == "System/Swap"
+        ));
+
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                mutable: Some(None),
+                robust: Some(None),
+                ..
+            }) if name == "System/Swap"
+        ));
+
+        // Repeating an announce that omits them once cleared emits None.
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                mutable: None,
+                robust: None,
+                ..
+            }) if name == "System/Swap"
+        ));
+
+        // Properties delta setting flags followed by announce with explicit null clears them too.
+        handle_text(
+            r#"[{"method":"properties","params":{"name":"/System/Swap","update":{"mutable":true,"robust":false}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                mutable: Some(Some(true)),
+                robust: Some(Some(false)),
+                ..
+            })
+        ));
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{"mutable":null,"robust":null}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                mutable: Some(None),
+                robust: Some(None),
+                ..
+            })
+        ));
+
+        // Unannounce clears tracked flags so a later announce omitting them emits None.
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":3,"type":"boolean","properties":{"mutable":true,"robust":true}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        let _ = rx.try_recv();
+        handle_text(
+            r#"[{"method":"unannounce","params":{"name":"/System/Swap","id":3}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        let _ = rx.try_recv();
+        handle_text(
+            r#"[{"method":"announce","params":{"name":"/System/Swap","id":4,"type":"boolean","properties":{}}}]"#,
+            &mut topic_by_id,
+            &mut topic_sig,
+            &mut overflow_latest,
+            &mut buf_values,
+            &tx,
+            &mut log,
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NtUpdate::TopicMeta {
+                ref name,
+                mutable: None,
+                robust: None,
+                ..
+            }) if name == "System/Swap"
         ));
     }
 
@@ -3941,19 +4185,66 @@ mod tests {
         assert_eq!(next_uid, 3, "switching retained must allocate new pubuid");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].pubuid, 2);
-        let retained_text = sink
+        let texts: Vec<serde_json::Value> = sink
             .0
             .iter()
-            .find_map(|m| match m {
-                WsMessage::Text(t) => Some(t.as_str()),
+            .filter_map(|m| match m {
+                WsMessage::Text(t) => Some(serde_json::from_str(t).unwrap()),
                 _ => None,
             })
-            .expect("retained publish declare");
-        let retained_json: serde_json::Value = serde_json::from_str(retained_text).unwrap();
-        assert_eq!(retained_json[0]["params"]["pubuid"], 2);
+            .collect();
+        assert_eq!(texts.len(), 2, "expected unpublish then publish: {texts:?}");
+        assert_eq!(texts[0][0]["method"], "unpublish");
+        assert_eq!(texts[0][0]["params"]["pubuid"], 1);
+        assert_eq!(texts[1][0]["method"], "publish");
+        assert_eq!(texts[1][0]["params"]["pubuid"], 2);
         assert_eq!(
-            retained_json[0]["params"]["properties"],
+            texts[1][0]["params"]["properties"],
             json!({"retained": true})
         );
+
+        sink.0.clear();
+        send_publish(
+            &mut sink,
+            &mut published,
+            &mut pending,
+            &mut next_uid,
+            "127.0.0.1:1",
+            &gen,
+            0,
+            &tx,
+            &mut log,
+            "SmartDashboard/Flag".into(),
+            NtValue::Boolean(false),
+            false,
+            true,
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_uid, 4,
+            "switching retained true->false must allocate new pubuid"
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].pubuid, 3);
+        let flip_back: Vec<serde_json::Value> = sink
+            .0
+            .iter()
+            .filter_map(|m| match m {
+                WsMessage::Text(t) => Some(serde_json::from_str(t).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            flip_back.len(),
+            2,
+            "expected unpublish then publish: {flip_back:?}"
+        );
+        assert_eq!(flip_back[0][0]["method"], "unpublish");
+        assert_eq!(flip_back[0][0]["params"]["pubuid"], 2);
+        assert_eq!(flip_back[1][0]["method"], "publish");
+        assert_eq!(flip_back[1][0]["params"]["pubuid"], 3);
+        assert_eq!(flip_back[1][0]["params"]["properties"], json!({}));
     }
 }

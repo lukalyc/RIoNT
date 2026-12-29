@@ -306,9 +306,7 @@ impl<'a> IdlParser<'a> {
     }
 
     fn is_ident_start(c: char) -> bool {
-        c.is_ascii_alphabetic()
-            || c == '_'
-            || (!c.is_ascii() && !c.is_whitespace() && !c.is_control())
+        c.is_alphabetic() || c == '_'
     }
 
     fn take_ident(&mut self) -> Option<String> {
@@ -320,7 +318,7 @@ impl<'a> IdlParser<'a> {
         }
         self.i += first.len_utf8();
         for c in chars {
-            if Self::is_ident_start(c) || c.is_ascii_digit() {
+            if c.is_alphanumeric() || c == '_' {
                 self.i += c.len_utf8();
             } else {
                 break;
@@ -2145,7 +2143,7 @@ mod tests {
             ]
         );
 
-        // Digit continuation works after UTF-8 start char; Unicode ws/control rejected.
+        // Digit continuation works after UTF-8 start char; Unicode ws/control/format/punct rejected.
         let numbered = parse_wpilib_schema("double θ1;enum { α=0, β=1 } uint8 ψ2")
             .expect("UTF-8 ident with digits and enum");
         assert_eq!(numbered[0].name, "θ1");
@@ -2156,6 +2154,11 @@ mod tests {
         );
         assert!(parse_wpilib_schema("double \u{00A0}x").is_none());
         assert!(parse_wpilib_schema("double \u{0085}x").is_none());
+        assert!(parse_wpilib_schema("double \u{200B}x").is_none());
+        assert!(parse_wpilib_schema("double \u{FEFF}x").is_none());
+        assert!(parse_wpilib_schema("double \u{FF1B}x").is_none());
+        assert!(parse_wpilib_schema("double x\u{200B}").is_none());
+        assert!(parse_wpilib_schema("double x\u{FF1B}").is_none());
     }
 
     #[test]

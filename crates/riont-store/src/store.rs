@@ -1213,20 +1213,30 @@ impl Store {
         mutable: Option<Option<bool>>,
         robust: Option<Option<bool>>,
     ) -> bool {
+        if mutable.is_none() && robust.is_none() {
+            return false;
+        }
         let canonical = normalize_topic_name(topic);
-        let target_key: Cow<'_, str> = if self.topics.contains_key(canonical) {
-            Cow::Borrowed(canonical)
+        let existing_key: Option<Cow<'_, str>> = if self.topics.contains_key(canonical) {
+            Some(Cow::Borrowed(canonical))
         } else if topic != canonical && self.topics.contains_key(topic) {
-            Cow::Borrowed(topic)
+            Some(Cow::Borrowed(topic))
         } else if !topic.starts_with('/') {
             let slashed = format!("/{canonical}");
             if self.topics.contains_key(&slashed) {
-                Cow::Owned(slashed)
+                Some(Cow::Owned(slashed))
             } else {
-                Cow::Borrowed(canonical)
+                None
             }
         } else {
-            Cow::Borrowed(canonical)
+            None
+        };
+        let sets_non_default =
+            matches!(mutable, Some(Some(_))) || matches!(robust, Some(Some(true)));
+        let target_key = match existing_key {
+            Some(key) => key,
+            None if sets_non_default => Cow::Borrowed(canonical),
+            None => return false,
         };
         let (changed, has_tunable) = {
             let td = self.ensure(target_key.as_ref());
@@ -1686,6 +1696,10 @@ pub struct ControlWord2027State {
 }
 
 /// Decode a WPILib 2027 8-byte little-endian `ControlWord` struct payload.
+///
+/// WPILib 2027 renamed Test mode to Utility (`robot_mode == 3`): `control.test`
+/// is set to `robot_mode == 3` for compatibility with [`FmsControlState`],
+/// while `control.mode` reports `"utility"`.
 pub fn decode_wpilib2027_control_word(bytes: &[u8]) -> Option<ControlWord2027State> {
     let raw: [u8; 8] = bytes.try_into().ok()?;
     let word = u64::from_le_bytes(raw);
@@ -2917,6 +2931,16 @@ mod tests {
         assert!(!store.topics["/Tunables/kI"].robust);
         assert!(store.tunable_prop_topics.is_empty());
         assert!(!store.set_topic_tunable_flags("/Tunables/kI", Some(None), Some(None)));
+
+        // No-op and default-only updates on absent topics must not create ghost entries
+        // or bump topology_gen.
+        let gen_before = store.topology_gen;
+        assert!(!store.set_topic_tunable_flags("/Tunables/Ghost", None, None));
+        assert!(!store.set_topic_tunable_flags("/Tunables/Ghost", Some(None), Some(Some(false))));
+        assert!(!store.topics.contains_key("Tunables/Ghost"));
+        assert!(!store.topics.contains_key("/Tunables/Ghost"));
+        assert!(!store.tunable_prop_topics.contains("Tunables/Ghost"));
+        assert_eq!(store.topology_gen, gen_before);
 
         // Setting flags on a missing leading-slash topic normalizes to slashless key.
         assert!(store.set_topic_tunable_flags("/Tunables/NewParam", Some(Some(true)), None));
