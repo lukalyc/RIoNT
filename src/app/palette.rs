@@ -247,7 +247,7 @@ impl App {
                     self.toast(ToastKind::Warn, "cannot SSH restart simulation target");
                     return UiAction::None;
                 }
-                let (user, restart, _) = self.effective_ssh_restart();
+                let (user, _, restart, _) = self.effective_ssh_restart();
                 self.toast(
                     ToastKind::Info,
                     format!("restart: ssh {}@{}...", user, host),

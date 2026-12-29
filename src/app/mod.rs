@@ -696,7 +696,7 @@ impl App {
         }
     }
 
-    pub(crate) fn effective_ssh_restart(&self) -> (String, String, bool) {
+    pub(crate) fn effective_ssh_restart(&self) -> (String, bool, String, bool) {
         let is_2027 = self.effective_generation() == WpilibGeneration::Wpilib2027;
         let raw_user = self.config.system.ssh_user.trim();
         let (user, user_adapted) = if is_2027
@@ -724,7 +724,7 @@ impl App {
             (raw_cmd.to_string(), false)
         };
 
-        (user, cmd, user_adapted || cmd_adapted)
+        (user, user_adapted, cmd, cmd_adapted)
     }
 
     fn refresh_fms_red(&mut self) {

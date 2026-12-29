@@ -110,8 +110,9 @@ pub fn infer_generation_from_target(target: &str) -> riont_store::store::WpilibG
     use riont_store::store::WpilibGeneration;
     let (host, port) = riont_nt4::split_target_host_port(target);
     let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
     if matches!(
-        host.as_str(),
+        host,
         "172.26.0.1" | "172.27.0.1" | "172.30.0.1" | "robot.local"
     ) || (host.starts_with("systemcore") && host.ends_with(".local"))
         || port == Some(6810)
@@ -128,7 +129,16 @@ pub fn infer_generation_from_target(target: &str) -> riont_store::store::WpilibG
 
 /// Return `true` if `host` (without port or IPv6 brackets) refers to loopback.
 pub fn is_loopback_host(host: &str) -> bool {
-    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    host.eq_ignore_ascii_case("localhost")
 }
 
 /// Where the resolved external editor command came from.
@@ -499,8 +509,10 @@ mod tests {
             ("172.27.0.1:5810", WpilibGeneration::Wpilib2027),
             ("172.30.0.1:5810", WpilibGeneration::Wpilib2027),
             ("robot.local", WpilibGeneration::Wpilib2027),
+            ("robot.local.", WpilibGeneration::Wpilib2027),
             ("ROBOT.LOCAL:5810", WpilibGeneration::Wpilib2027),
             ("systemcore.local:5810", WpilibGeneration::Wpilib2027),
+            ("systemcore.local.:5810", WpilibGeneration::Wpilib2027),
             ("Systemcore-9986.LOCAL:5810", WpilibGeneration::Wpilib2027),
             ("10.99.86.2:6810", WpilibGeneration::Wpilib2027),
             ("[::1]:6810", WpilibGeneration::Wpilib2027),
@@ -508,6 +520,7 @@ mod tests {
             ("172.22.11.2", WpilibGeneration::Wpilib2026),
             ("172.22.11.2:5810", WpilibGeneration::Wpilib2026),
             ("roborio-9986-frc.local", WpilibGeneration::Wpilib2026),
+            ("roborio-1234-frc.local.:5810", WpilibGeneration::Wpilib2026),
             ("ROBORIO-118-FRC.LOCAL:5810", WpilibGeneration::Wpilib2026),
             ("127.0.0.1:5810", WpilibGeneration::Unknown),
             ("10.99.86.2:5810", WpilibGeneration::Unknown),
@@ -528,12 +541,16 @@ mod tests {
         use super::is_loopback_host;
 
         assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.2"));
         assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("0:0:0:0:0:0:0:1"));
+        assert!(is_loopback_host("::ffff:127.0.0.1"));
         assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("localhost."));
         assert!(is_loopback_host("LocalHost"));
         assert!(is_loopback_host("LOCALHOST"));
 
-        assert!(!is_loopback_host("127.0.0.2"));
+        assert!(!is_loopback_host("::ffff:10.99.86.2"));
         assert!(!is_loopback_host("[::1]"));
         assert!(!is_loopback_host("10.99.86.2"));
         assert!(!is_loopback_host("robot.local"));

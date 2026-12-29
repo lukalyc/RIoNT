@@ -1056,6 +1056,15 @@ impl App {
         Some((kind, active, pending, default))
     }
 
+    fn is_selectable_type_dir(&self, dir_norm: &str) -> bool {
+        if dir_norm.is_empty() {
+            return false;
+        }
+        lookup_store_topic(&self.store, &format!("{dir_norm}/.type")).is_some_and(
+            |(_, td)| matches!(td.current.as_ref(), Some(NtValue::Str(s)) if s == "Selectable"),
+        )
+    }
+
     pub(crate) fn robust_tunable_info(&self, path_or_dir: &str) -> Option<(String, String, bool)> {
         if self.chooser_for_path(path_or_dir).is_some()
             || self.is_chooser_dir(path_or_dir)
@@ -1066,6 +1075,16 @@ impl App {
         let norm = path_or_dir.strip_prefix('/').unwrap_or(path_or_dir);
         if norm.is_empty() {
             return None;
+        }
+        if let Some((parent, _)) = norm.rsplit_once('/') {
+            if self.is_selectable_type_dir(parent) {
+                return None;
+            }
+            if let Some((grandparent, _)) = parent.rsplit_once('/') {
+                if self.is_selectable_type_dir(grandparent) {
+                    return None;
+                }
+            }
         }
         let base = norm
             .strip_suffix("/value")
@@ -1079,10 +1098,16 @@ impl App {
             return None;
         }
         let canonical_base = value_key.strip_suffix("/value").unwrap_or(base);
-        let tune_topic = lookup_store_topic(&self.store, &format!("{base}/tune"))
-            .map(|(k, _)| k.clone())
-            .unwrap_or_else(|| format!("{canonical_base}/tune"));
-        Some((value_key.clone(), tune_topic, value_td.is_editable()))
+        let (tune_topic, tune_editable) =
+            match lookup_store_topic(&self.store, &format!("{base}/tune")) {
+                Some((k, td)) => (k.clone(), td.mutable != Some(false)),
+                None => (format!("{canonical_base}/tune"), true),
+            };
+        Some((
+            value_key.clone(),
+            tune_topic,
+            value_td.is_editable() && tune_editable,
+        ))
     }
 
     pub(crate) fn is_topic_effectively_editable(&self, path: &str) -> bool {
@@ -1334,18 +1359,50 @@ impl App {
                             }
                             _ => {
                                 let addr = resolve_target(&input);
-                                let name = if input.parse::<u32>().is_ok() {
-                                    format!("Team {}", input)
+                                let team_num = if !input.is_empty()
+                                    && input.bytes().all(|b| b.is_ascii_digit())
+                                {
+                                    input
+                                        .parse::<u32>()
+                                        .ok()
+                                        .filter(|&t| (1..25600).contains(&t))
+                                } else if let Some((lhs, rhs)) = input.split_once(':') {
+                                    if !rhs.contains(':')
+                                        && !lhs.is_empty()
+                                        && lhs.bytes().all(|b| b.is_ascii_digit())
+                                        && !rhs.is_empty()
+                                        && rhs.bytes().all(|b| b.is_ascii_digit())
+                                    {
+                                        match (lhs.parse::<u32>(), rhs.parse::<u16>()) {
+                                            (Ok(team), Ok(port))
+                                                if (1..25600).contains(&team) && port != 0 =>
+                                            {
+                                                Some(team)
+                                            }
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
                                 } else {
-                                    let host = riont_nt4::split_target_host_port(&addr).0;
-                                    format!("Host {}", host)
+                                    None
+                                };
+                                let name = match team_num {
+                                    Some(team) => format!("Team {}", team),
+                                    None => {
+                                        let host = riont_nt4::split_target_host_port(&addr).0;
+                                        format!("Host {}", host)
+                                    }
                                 };
                                 (name, addr)
                             }
                         };
                         let addr = resolve_target(&addr);
-                        // Replace an existing entry for the same address.
-                        self.config.saved_targets.retain(|t| t.ip != addr);
+                        // Replace an existing entry for the same normalized address.
+                        let norm_addr = riont_nt4::normalize_target_port(&addr);
+                        self.config
+                            .saved_targets
+                            .retain(|t| riont_nt4::normalize_target_port(&t.ip) != norm_addr);
                         self.config.saved_targets.push(SavedTarget {
                             name: name.clone(),
                             ip: addr,

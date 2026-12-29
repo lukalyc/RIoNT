@@ -1047,7 +1047,7 @@ pub(super) fn draw_pick_target(f: &mut Frame, app: &mut App) {
 
     if footer_area.height > 0 {
         let footer = ellipsize_right(
-            "[Enter] Remove   [j/k] Select   [Esc]",
+            "[Enter] Remove   [j/k] Select   [g/G] Jump   [Esc]",
             footer_area.width as usize,
         );
         f.render_widget(
@@ -1632,10 +1632,11 @@ pub(super) fn draw_settings_view(f: &mut Frame, app: &mut App) {
             dim(ellipsize_right(&slot_summary, presets_budget), th),
         ]));
 
-        let (ssh_user, restart_cmd, auto_adapted) = app.effective_ssh_restart();
-        let auto_suffix = if auto_adapted { " (auto)" } else { "" };
+        let (ssh_user, user_adapted, restart_cmd, cmd_adapted) = app.effective_ssh_restart();
+        let user_suffix = if user_adapted { " (auto)" } else { "" };
+        let cmd_suffix = if cmd_adapted { " (auto)" } else { "" };
         let sys_detail = format!(
-            "  ssh_user={}{auto_suffix}  restart_cmd={}{auto_suffix}",
+            "  ssh_user={}{user_suffix}  restart_cmd={}{cmd_suffix}",
             sanitize_inline(&ssh_user),
             sanitize_inline(&restart_cmd)
         );
@@ -2369,8 +2370,8 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
                         None => ("none".to_string(), Style::default().fg(th.muted), false),
                     },
                     SettingsRow::SshUser => {
-                        let (user, _, auto_adapted) = app.effective_ssh_restart();
-                        let text = if auto_adapted {
+                        let (user, user_adapted, _, _) = app.effective_ssh_restart();
+                        let text = if user_adapted {
                             format!("{} (auto)", sanitize_inline(&user))
                         } else {
                             sanitize_inline(&user).into_owned()
@@ -2378,8 +2379,8 @@ pub(super) fn draw_settings_table(f: &mut Frame, app: &mut App) {
                         (text, Style::default(), false)
                     }
                     SettingsRow::RestartCmd => {
-                        let (_, cmd, auto_adapted) = app.effective_ssh_restart();
-                        let text = if auto_adapted {
+                        let (_, _, cmd, cmd_adapted) = app.effective_ssh_restart();
+                        let text = if cmd_adapted {
                             format!("{} (auto)", sanitize_inline(&cmd))
                         } else {
                             sanitize_inline(&cmd).into_owned()

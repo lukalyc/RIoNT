@@ -6755,6 +6755,44 @@ fn selectable_chooser_two_level_trigger_and_retained_publish() {
         other => panic!("expected retained Publish to selected/tune, got {other:?}"),
     }
     assert_eq!(t.app.mode, Mode::Normal);
+
+    // Matching Selectable (selected/tune == selected/value) and 2026 String Chooser selected leaf
+    // must not show a redundant Active: line in INSPECT.
+    t.feed(vec![
+        (
+            "SmartDashboard/Auto/selected/tune",
+            NtValue::Str("Left".into()),
+        ),
+        (
+            "SmartDashboard/Mode/.type",
+            NtValue::Str("String Chooser".into()),
+        ),
+        (
+            "SmartDashboard/Mode/options",
+            NtValue::StringArray(vec!["A".into(), "B".into()]),
+        ),
+        ("SmartDashboard/Mode/selected", NtValue::Str("A".into())),
+        ("SmartDashboard/Mode/active", NtValue::Str("A".into())),
+    ]);
+    for topic in [
+        "SmartDashboard/Auto/selected/tune",
+        "SmartDashboard/Mode/selected",
+    ] {
+        t.jump(topic);
+        let inspect = t.text();
+        assert!(
+            inspect.contains("Chooser: press e to pick option"),
+            "{topic}: {inspect}"
+        );
+        assert!(
+            !inspect.contains("Active:"),
+            "redundant Active: on {topic}:\n{inspect}"
+        );
+        assert!(
+            !inspect.contains("Pending:"),
+            "redundant Pending: on {topic}:\n{inspect}"
+        );
+    }
 }
 
 #[test]
@@ -6849,6 +6887,26 @@ fn robust_tunable_edits_tune_with_value_type_hint_and_mutable_false_blocks() {
         rw_fgs.iter().all(|&fg| fg == t.app.theme.ok),
         "expected green tag for editable robust value: {rw_fgs:?}"
     );
+
+    // Explicit mutable: Some(false) on <base>/tune blocks editing as read-only.
+    t.feed(vec![
+        ("Drive/kI/value", NtValue::Double(0.1)),
+        ("Drive/kI/tune", NtValue::Double(0.1)),
+    ]);
+    t.app
+        .store
+        .set_topic_tunable_flags("Drive/kI/value", Some(Some(true)), Some(Some(true)));
+    t.app
+        .store
+        .set_topic_tunable_flags("Drive/kI/tune", Some(Some(false)), Some(Some(false)));
+    for topic in ["Drive/kI/value", "Drive/kI/tune"] {
+        t.jump(topic);
+        t.key(KeyCode::Char('e'));
+        assert_eq!(t.app.mode, Mode::Normal, "{topic} should stay read-only");
+        let toast = t.app.toasts.last().expect("read-only tune toast");
+        assert_eq!(toast.kind, ToastKind::Warn, "{topic}: {toast:?}");
+        assert_eq!(toast.msg, "topic is read-only", "{topic}: {toast:?}");
+    }
 }
 
 #[test]
@@ -7038,10 +7096,11 @@ fn ssh_restart_auto_selects_systemcore_preserves_override_blocks_loopback_and_ha
         "Robot/WPILibVersion",
         NtValue::Str("2027.1-1.0-beta".into()),
     )]);
-    let (user, cmd, auto_selected) = t.app.effective_ssh_restart();
+    let (user, user_adapted, cmd, cmd_adapted) = t.app.effective_ssh_restart();
     assert_eq!(user, SYSTEMCORE_SSH_USER);
+    assert!(user_adapted);
     assert_eq!(cmd, SYSTEMCORE_RESTART_CMD);
-    assert!(auto_selected);
+    assert!(cmd_adapted);
     assert_eq!(
         run_restart(&mut t),
         UiAction::RestartRobotCode {
@@ -7051,13 +7110,48 @@ fn ssh_restart_auto_selects_systemcore_preserves_override_blocks_loopback_and_ha
         }
     );
 
-    // Custom override is preserved verbatim even on 2027.
+    // One custom + one default on 2027: only the adapted default receives (auto) in Settings views.
     t.app.config.system.ssh_user = "pitops".into();
-    t.app.config.system.restart_cmd = "systemctl restart mybot".into();
-    let (user, cmd, auto_selected) = t.app.effective_ssh_restart();
+    let (user, user_adapted, cmd, cmd_adapted) = t.app.effective_ssh_restart();
     assert_eq!(user, "pitops");
+    assert!(!user_adapted);
+    assert_eq!(cmd, SYSTEMCORE_RESTART_CMD);
+    assert!(cmd_adapted);
+
+    t.app.mode = Mode::SettingsView;
+    let sv_text = t.text();
+    assert!(sv_text.contains("ssh_user=pitops  "), "{sv_text}");
+    assert!(!sv_text.contains("pitops (auto)"), "{sv_text}");
+    assert!(
+        sv_text.contains(&format!("restart_cmd={SYSTEMCORE_RESTART_CMD} (auto)")),
+        "{sv_text}"
+    );
+
+    t.app.mode = Mode::SettingsTable;
+    let st_lines = t.render();
+    let ssh_row = st_lines
+        .iter()
+        .find(|l| l.contains("SSH User"))
+        .unwrap_or_else(|| panic!("SSH User row missing:\n{}", st_lines.join("\n")));
+    assert!(ssh_row.contains("pitops"), "{ssh_row}");
+    assert!(!ssh_row.contains("(auto)"), "{ssh_row}");
+    let cmd_row = st_lines
+        .iter()
+        .find(|l| l.contains("Restart Command"))
+        .unwrap_or_else(|| panic!("Restart Command row missing:\n{}", st_lines.join("\n")));
+    assert!(
+        cmd_row.contains(&format!("{SYSTEMCORE_RESTART_CMD} (auto)")),
+        "{cmd_row}"
+    );
+    t.app.mode = Mode::Normal;
+
+    // Custom override for both fields is preserved verbatim even on 2027.
+    t.app.config.system.restart_cmd = "systemctl restart mybot".into();
+    let (user, user_adapted, cmd, cmd_adapted) = t.app.effective_ssh_restart();
+    assert_eq!(user, "pitops");
+    assert!(!user_adapted);
     assert_eq!(cmd, "systemctl restart mybot");
-    assert!(!auto_selected);
+    assert!(!cmd_adapted);
     assert_eq!(
         run_restart(&mut t),
         UiAction::RestartRobotCode {
@@ -7075,18 +7169,23 @@ fn ssh_restart_auto_selects_systemcore_preserves_override_blocks_loopback_and_ha
         assert_eq!(run_restart(&mut lb), UiAction::None, "{loopback}");
         let toast = lb.app.toasts.last().expect("loopback toast");
         assert_eq!(toast.kind, ToastKind::Warn, "{loopback}: {toast:?}");
+        assert_eq!(
+            toast.msg, "cannot SSH restart simulation target",
+            "{loopback}: {toast:?}"
+        );
     }
 
     // IPv6 host strips brackets and port instead of splitting at the first ':'.
     let mut v6 = Tui::new();
     v6.app.target = "[fe80::1]:5810".into();
     v6.app.set_connected("[fe80::1]:5810".into());
+    let (v6_user, _, v6_cmd, _) = v6.app.effective_ssh_restart();
     assert_eq!(
         run_restart(&mut v6),
         UiAction::RestartRobotCode {
             host: "fe80::1".into(),
-            user: v6.app.effective_ssh_restart().0,
-            cmd: v6.app.effective_ssh_restart().1,
+            user: v6_user,
+            cmd: v6_cmd,
         }
     );
 }

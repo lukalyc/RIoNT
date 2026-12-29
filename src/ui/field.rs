@@ -852,6 +852,11 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &mut App) {
             app.effective_generation() == riont_store::store::WpilibGeneration::Wpilib2027;
         let mut lines: Vec<Line> = Vec::with_capacity(shown + usize::from(overflow > 0));
         for m in members.iter().take(shown) {
+            let native_2027 = is_2027
+                && match &m.reading {
+                    Some(r) => !matches!(r.source, riont_store::pose::PoseSource::Limelight),
+                    None => !is_limelight_topic(&m.topic),
+                };
             let (readout, readout_is_dim) = if m.is_pose_array {
                 match app
                     .store
@@ -861,7 +866,7 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &mut App) {
                 {
                     Some(riont_store::store::NtValue::Pose2dArray(poses)) if poses.len() == 1 => {
                         let (x, y, rad) = poses[0];
-                        let dx = if !is_2027 && app.config.field.alliance == "red" {
+                        let dx = if !native_2027 && app.config.field.alliance == "red" {
                             length - x
                         } else {
                             x
@@ -888,8 +893,6 @@ pub(super) fn draw_field_view(f: &mut Frame, app: &mut App) {
             } else {
                 match &m.reading {
                     Some(r) => {
-                        let native_2027 = is_2027
-                            && !matches!(r.source, riont_store::pose::PoseSource::Limelight);
                         let dx = if !native_2027 && app.config.field.alliance == "red" {
                             length - r.x
                         } else {

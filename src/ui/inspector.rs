@@ -134,7 +134,9 @@ pub(super) fn draw_inspector(f: &mut Frame, app: &mut App, area: Rect, now: std:
                     riont_store::store::ChooserKind::Selectable => leaf == "tune",
                 };
                 if is_pending_leaf {
-                    if let Some(a) = active.as_deref() {
+                    if let Some(a) = active.as_deref().filter(|_| {
+                        kind == riont_store::store::ChooserKind::Selectable && pending.is_some()
+                    }) {
                         let clean = sanitize_inline(a);
                         lines.push(Line::from(vec![
                             dim("Active:  ", th),
@@ -319,7 +321,8 @@ fn push_robust_tunable_lines(
                     Style::default().fg(th.amber),
                 ),
             ]));
-        } else if is_editable {
+        }
+        if is_editable {
             lines.push(Line::from(dim("Tunable: press e to edit", th)));
         }
     } else if norm(path) == norm(value_topic) {
@@ -331,7 +334,8 @@ fn push_robust_tunable_lines(
                     Style::default().fg(th.amber),
                 ),
             ]));
-        } else if is_editable {
+        }
+        if is_editable {
             lines.push(Line::from(dim("Tunable: press e to edit", th)));
         }
     } else {

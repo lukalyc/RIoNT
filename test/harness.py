@@ -709,8 +709,9 @@ def scenario_ssh_restart(tui):
     tui.send(":")
     tui.send("restart")
     tui.send("\r")
-    check("ssh dispatch surfaced [ERROR] (no sshd here)", wait_until(
-        lambda: "[ERROR]" in tui.text(), timeout=10), tui.text()[-400:])
+    check("ssh restart refuses loopback simulation target with [WARN]", wait_until(
+        lambda: "[WARN]" in tui.text() and "simulation" in tui.text().lower(), timeout=10),
+        tui.text()[-400:])
 
 
 def scenario_field(tui):
