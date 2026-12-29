@@ -8,6 +8,8 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-29
+
 ### Added
 
 - **Seamless dual roboRIO (WPILib 2026 & prior) and Systemcore (WPILib 2027+) support.**

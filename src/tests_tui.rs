@@ -1968,7 +1968,8 @@ fn p_focuses_preset_bar_jk_navigates_and_reveals_hovered_name() {
     assert_eq!(t.app.preset_cursor, 1);
 
     let l0 = t.render().remove(0);
-    assert!(l0.contains("[1:brin"), "{l0}");
+    // 120 cols truncates active [1:bringup] to [1:bri…] with 6-char versions like v0.10.0.
+    assert!(l0.contains("[1:bri"), "{l0}");
     assert!(l0.contains("[2:swerve]"), "{l0}");
 
     t.key(KeyCode::Char('j'));
