@@ -8,6 +8,13 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ## [Unreleased]
 
+### Changed
+
+- **Restructured `README.md` for faster navigation.** Added a clickable top
+  navigation bar, CI/version/license/Agent Skills/platforms/stars badges, a top-of-page Quick
+  Start with one-command RIONT and AI Agent Skill installs, an architecture
+  diagram, a project layout overview, and a health scorecard.
+
 ## [0.10.0] - 2026-12-29
 
 ### Added

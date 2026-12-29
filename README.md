@@ -1,25 +1,42 @@
-# RIoNT — Robot Inspection Over Network Tables
+<div align="center">
 
-A keyboard-first NetworkTables (NT4) dashboard for FRC (with optional additive mouse support). Rust + ratatui. Pronounced "RINT"
+<!-- readme-gen:start:hero -->
+<img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&customColorList=0,1&height=200&text=RIoNT&fontSize=64&fontAlignY=35&desc=Robot%20Inspection%20Over%20Network%20Tables%20%E2%80%94%20Fast%20NT4%20TUI%20%26%20CLI%20for%20FRC&descAlignY=58&fontColor=ffffff" alt="RIoNT — Robot Inspection Over Network Tables" width="100%" />
+<!-- readme-gen:end:hero -->
+
+<!-- readme-gen:start:badges -->
+
+[![CI](https://img.shields.io/github/actions/workflow/status/lukalyc/RIoNT/ci.yml?branch=master&style=flat-square&label=CI)](https://github.com/lukalyc/RIoNT/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/lukalyc/RIoNT?style=flat-square&label=version&color=3B82F6)](https://github.com/lukalyc/RIoNT/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/lukalyc/RIoNT?style=flat-square)](#license)
+[![Agent Skills](https://img.shields.io/badge/Agent_Skills-compatible-1b1b19?style=flat-square)](#install-the-ai-agent-skill)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20x86__64%2FARM64-4B5563?style=flat-square)](#quick-start)
+[![Stars](https://img.shields.io/github/stars/lukalyc/RIoNT?style=flat-square)](https://github.com/lukalyc/RIoNT/stargazers)
+
+<!-- readme-gen:end:badges -->
+
+<!-- readme-gen:start:tech-stack -->
+<img src="https://skillicons.dev/icons?i=rust,py&theme=dark" alt="Built with Rust and Python" />
+<!-- readme-gen:end:tech-stack -->
+
+**[Install](#quick-start)** · **[AI Agent Skill](#install-the-ai-agent-skill)** · **[Usage](#usage)** · **[Keymap](#keymap)** · **[Field View](#field-visualization)** · **[Settings](#settings--persistence)** · **[Headless CLI](#headless-cli)** · **[Architecture](#architecture)** · **[Releases](https://github.com/lukalyc/RIoNT/releases/latest)** · **[Changelog](CHANGELOG.md)** · **[License](#license)**
+
+</div>
+
+<!-- readme-gen:start:hook -->
+RIONT (pronounced "RINT") is a keyboard-first NetworkTables (NT4/NT4.1) terminal dashboard and read-only headless CLI for FRC, built in Rust with `ratatui` (with optional additive mouse support). It connects to both **roboRIO (WPILib 2026 & prior)** and **Systemcore (WPILib 2027+)** with zero mode switching, giving pit crews instant topic inspection and AI coding agents structured JSON telemetry.
 
 ![RIONT connected to a robot](docs/screenshot-main.png)
 
-## Features
+<img src="https://capsule-render.vercel.app/api?type=rect&color=gradient&customColorList=0,1&height=2" alt="" width="100%" />
+<!-- readme-gen:end:hook -->
 
-- **Topic tree** — browse live NT4 topics with folder child counts, glob-pin markers, optional hiding of internal metadata topics (`/.schema/*`, `.type`), and scroll-into-view navigation.
-- **Inspector dock (`INSPECT`) & full-value viewer (`i`)** — live metadata, dynamic WPILib struct decoding from `/.schema/struct:*` definitions (with schema-leaf and hex fallbacks), and a scrollable full-value/JSON/hex popup with clipboard copy (`y`).
-- **Watchlist** — pin topics or entire subtrees, reorder cards/groups (`J`/`K`), reveal any card in the tree (`r`), and persist your live view across sessions.
-- **Field visualization** — braille top-down field maps for `Pose2d`, `Pose3d` (with `z`), `Pose2d[]`, Limelight poses, and `.type`-gated `Field2d` (including 1-element `Pose2d[]` `Field2d/Robot`), WPILib 2026 blue-corner and 2027+ center-origin auto-detection (keeping Limelight pose topics untransformed), alliance tinting from `FMSInfo/IsRedAlliance` or `DriverStation/AllianceStationID`, WPILib `SwerveModuleState[]` / `SwerveModuleVelocity[]` wheel vectors, and composite overlay groups (`o`).
-- **Inline editing & chooser picker** — full-precision pre-fill (untouched `Enter` is a no-op), boolean shorthands (`t`/`f`, `1`/`0`, `on`/`off`, `yes`/`no`), cursor editing in every modal, scrollable option pickers for WPILib `String Chooser` (`SendableChooser`) and 2027 `Selectable` topics/folders, transparent robust `/Tunables` editing (`<path>/value` → retained `<path>/tune`), and `mutable: false` read-only protection.
-- **Command palette & presets** — fuzzy action runner (`:` / `Ctrl-P`) and numbered preset slots (`1`–`9`) with undo (`u`).
-- **Dual roboRIO & Systemcore NT4 networking** — zero-mode-switch support for roboRIO (WPILib 2026 & prior) and Systemcore (WPILib 2027+, including System Server `:6810` and `<team>:<port>` targets), auto SSH restart adaptation (`systemcore` + `sudo systemctl restart robot`), NT 4.1 negotiation with NT 4.0 fallback, active dead-link detection, reconnect stale-topic reconciliation, ANSI/control-character sanitization, and prebuilt binaries for Windows, macOS (Intel & Apple Silicon), and Linux (x86_64 & ARM64).
-- **Configurable UI & additive mouse** — in-app Settings Table (`,`) for pane splits, theme, mouse, field, navigation, and system settings; 16 built-in themes (dark, colorblind-safe, retro/neon, and light) with full-surface backgrounds/cards/HUD/selection and live-preview picker (`Theme: Select Theme`); `#RRGGBB` color overrides in `config.json`; and opt-out mouse support (`ui.mouse: false`).
+<!-- readme-gen:start:quick-start -->
+## Quick Start
 
-## Installation
+Install the binary, connect to your robot or sim, and optionally wire up the built-in AI Agent Skill — no Rust toolchain required.
 
-No Rust toolchain is needed to run RIONT.
-
-### Quick install (recommended)
+### 1. Install RIONT
 
 **Windows (PowerShell):**
 
@@ -42,7 +59,8 @@ riont --version
 riont
 ```
 
-### Manual install (from GitHub Releases)
+<details>
+<summary>Manual install from GitHub Releases (Windows, macOS, Linux x86_64 &amp; ARM64)</summary>
 
 Download the matching archive from [GitHub Releases](https://github.com/lukalyc/RIoNT/releases/latest):
 
@@ -73,11 +91,138 @@ Download the matching archive from [GitHub Releases](https://github.com/lukalyc/
   ```
   `install.sh` auto-detects `aarch64`/`arm64` (prebuilt ARM64 binaries begin after `v0.9.2`). For either Linux archive, if `~/.local/bin` is not already on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` (or your shell profile), then open a **new** terminal and run `riont`.
 
-### Update, uninstall & source builds
+</details>
+
+<details>
+<summary>Update, uninstall &amp; build from source</summary>
 
 - **Update:** re-run the quick install command above.
 - **Uninstall:** delete `%LOCALAPPDATA%\riont\bin\riont.exe` (Windows) or `~/.local/bin/riont` (macOS/Linux).
 - **From source (requires Rust):** `cargo install --git https://github.com/lukalyc/RIoNT.git` (or see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
+</details>
+
+### 2. Connect to a robot or simulation
+
+```sh
+riont 9986            # roboRIO team number -> 10.99.86.2 (TCP 5810)
+riont robot.local     # Systemcore mDNS hostname
+riont 172.22.11.2     # roboRIO USB tether
+riont 127.0.0.1       # robot simulation
+```
+
+See [Usage](#usage) for Systemcore USB-C, Wi-Fi AP, and `:6810` System Server targets.
+
+### Install the AI Agent Skill
+
+RIONT embeds [`skills/riont/SKILL.md`](skills/riont/SKILL.md), teaching AI coding agents how to use the read-only headless CLI across both roboRIO (WPILib 2026 & prior) and Systemcore (WPILib 2027+), including `Telemetry`/`Tunables`/`DriverStation`/`Selectable` conventions and raw coordinate origins:
+
+```sh
+riont skill install                                # interactive: current dir, global, or custom
+riont skill install --project -y                   # install into current directory
+riont skill install --global --agent claude -y     # agents|claude|codex|cursor|gemini|antigravity|all
+riont skill install --dir <path> --dry-run         # preview custom-directory install
+riont skill print                                  # print embedded SKILL.md
+riont skill status                                 # check installed / outdated / modified state
+riont skill uninstall                              # cleanly remove installed skill
+```
+
+Interactive `riont skill install` walks through choosing the current directory (warning and asking for confirmation if `.agents` does not exist), global agent directories, or a custom directory path. RIONT tracks file integrity (`installed` / `outdated` / `modified`) and refuses to overwrite local edits unless `--force` is passed.
+<!-- readme-gen:end:quick-start -->
+
+<!-- readme-gen:start:features -->
+## Features
+
+Built for fast topic inspection in the pit and structured telemetry in scripts.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Topic Tree & Inspector**<br />
+Live NT4 tree with folder counts, glob-pin markers, optional hiding of internal topics (`/.schema/*`, `.type`), `INSPECT` dock, dynamic `/.schema/struct:*` decoding, and `i` full-value/JSON/hex modal with `y` copy.
+
+</td>
+<td width="50%" valign="top">
+
+**Watchlist & Presets**<br />
+Pin topics or subtrees, reorder (`J`/`K`), reveal in tree (`r`), persist `last_view`, and switch numbered workspace slots (`1`–`9`) with undo (`u`).
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**Field Visualization & Swerve**<br />
+Braille maps for `Pose2d`, `Pose3d` (with `z`), `Pose2d[]`, Limelight, `.type`-gated `Field2d` (incl. 1-element `Pose2d[]`), swerve vectors, overlays (`o`), and alliance tinting.
+
+</td>
+<td width="50%" valign="top">
+
+**Dual roboRIO & Systemcore**<br />
+Zero-mode-switch support for WPILib 2026 & prior and 2027+ (`:6810`, `<team>:<port>`, `Telemetry`/`Tunables`/`DriverStation`/`Selectable`, 11 built-in 2027 schemas, auto SSH restart).
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**Inline Editing & Choosers**<br />
+Full-precision pre-fill (untouched `Enter` is a no-op), boolean shorthands, cursor editing in modals, `String Chooser` & `Selectable` pickers, robust `/Tunables` edits, and `mutable: false` read-only guards.
+
+</td>
+<td width="50%" valign="top">
+
+**Headless CLI & Agent Skill**<br />
+Strictly read-only JSON/NDJSON CLI (`status`, `tree`, `ls`, `get`, `watch`, `choosers`, `schema`) plus embedded `SKILL.md` (`riont skill`) for AI coding agents.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**Settings Table & 16 Themes**<br />
+Interactive Settings Table (`,`), live-preview Theme Picker (`Theme: Select Theme`), 16 built-in themes (dark, colorblind-safe, retro/neon, light) with OSC 11/111 sync, `#RRGGBB` overrides, and opt-out mouse (`ui.mouse: false`).
+
+</td>
+<td width="50%" valign="top">
+
+**Resilient NT4.1 Networking**<br />
+NT 4.1 negotiation with NT 4.0 fallback, active dead-link detection, reconnect stale-topic reconciliation, ANSI/control-character sanitization, and 5 prebuilt platform archives.
+
+</td>
+</tr>
+</table>
+<!-- readme-gen:end:features -->
+
+## Usage
+
+```sh
+riont 9986            # roboRIO team number -> 10.99.86.2 (TCP 5810)
+riont 9986:6810       # Systemcore team target on System Server port (TCP 6810)
+riont 172.22.11.2     # roboRIO USB tether (TCP 5810)
+riont robot.local     # Systemcore mDNS hostname (TCP 5810; :6810 for System Server)
+riont 172.26.0.1      # Systemcore USB-C on Windows (172.27.0.1 on macOS/Linux)
+riont 172.30.0.1      # Systemcore Wi-Fi AP
+riont 127.0.0.1:5810  # explicit host:port (e.g. robot simulation)
+riont                 # last successfully connected target, else 172.22.11.2
+```
+
+Connects on TCP `5810` by default (NT4 WebSocket; or TCP `6810` for Systemcore
+System Server, shown as `:6810` in the HUD) and auto-reconnects forever. The
+last successfully connected target is remembered and reused by a bare `riont`
+launch. Retarget mid-session with `c` — new configs seed `saved_targets` with
+Systemcore presets (`robot.local`, OS-aware USB-C `172.26.0.1` on Windows /
+`172.27.0.1` on macOS/Linux, and Wi-Fi AP `172.30.0.1`) alongside `Simulation`
+and `roboRIO USB` (existing `config.json` files keep their saved targets untouched),
+and both the Connection Picker and Remove Target picker scroll with `g`/`G`
+jumps.
+
+On WPILib 2027+ (Systemcore), RIONT automatically handles `Telemetry`,
+`Tunables` (editing `<path>/value` writes `<path>/tune` as `retained: true`
+using `value`'s type hint), `DriverStation` / `ControlWord`, and `Selectable`
+choosers (root-only `[chooser]` badge; `selected/value` active, `selected/tune`
+retained write) with no mode flag required.
 
 ## Keymap
 
@@ -122,7 +267,7 @@ Command palette (`:`) — a fuzzy action runner over every command:
 
 ![RIONT command palette](docs/screenshot-palette.png)
 
-## Field visualization
+## Field Visualization
 
 A pinned topic whose value is a robot pose renders as a braille top-down
 field with a live robot marker and a pose trail. The robot is drawn as a
@@ -178,36 +323,7 @@ the footprint size comes from `config.json` (`field.robot_length_m` /
   URL providing `field-size`); dimension mismatches are rejected unless
   `--force` is passed.
 
-## Usage
-
-```
-riont 9986            # roboRIO team number -> 10.99.86.2 (TCP 5810)
-riont 9986:6810       # Systemcore team target on System Server port (TCP 6810)
-riont 172.22.11.2     # roboRIO USB tether (TCP 5810)
-riont robot.local     # Systemcore mDNS hostname (TCP 5810; :6810 for System Server)
-riont 172.26.0.1      # Systemcore USB-C on Windows (172.27.0.1 on macOS/Linux)
-riont 172.30.0.1      # Systemcore Wi-Fi AP
-riont 127.0.0.1:5810  # explicit host:port (e.g. robot simulation)
-riont                 # last successfully connected target, else 172.22.11.2
-```
-
-Connects on TCP `5810` by default (NT4 WebSocket; or TCP `6810` for Systemcore
-System Server, shown as `:6810` in the HUD) and auto-reconnects forever. The
-last successfully connected target is remembered and reused by a bare `riont`
-launch. Retarget mid-session with `c` — new configs seed `saved_targets` with
-Systemcore presets (`robot.local`, OS-aware USB-C `172.26.0.1` on Windows /
-`172.27.0.1` on macOS/Linux, and Wi-Fi AP `172.30.0.1`) alongside `Simulation`
-and `roboRIO USB` (existing `config.json` files keep their saved targets untouched),
-and both the Connection Picker and Remove Target picker scroll with `g`/`G`
-jumps.
-
-On WPILib 2027+ (Systemcore), RIONT automatically handles `Telemetry`,
-`Tunables` (editing `<path>/value` writes `<path>/tune` as `retained: true`
-using `value`'s type hint), `DriverStation` / `ControlWord`, and `Selectable`
-choosers (root-only `[chooser]` badge; `selected/value` active, `selected/tune`
-retained write) with no mode flag required.
-
-## Settings & persistence
+## Settings & Persistence
 
 Everything lives in `~/.config/riont/config.json` (override the path with
 the `RIONT_CONFIG` environment variable):
@@ -277,7 +393,7 @@ range):
   selection, hold `Shift` (or `Option` on macOS) to copy text — or set
   `"mouse": false` to disable mouse capture completely.
 
-### Palette & Settings view
+### Palette & Settings View
 
 Recent command palette (`:` / `Ctrl-P`) additions include:
 
@@ -291,9 +407,9 @@ Recent command palette (`:` / `Ctrl-P`) additions include:
 
 `Settings: View Settings` opens a scrollable popup (`j`/`k` scroll, `g`/`G` jump, `e` open Settings Table, `Esc`/`q`/`Enter`/`Ctrl-C` close) showing the config file path, active link state alongside the latest disconnect diagnostic (with age), a quiet `robot:` row showing the detected control system / WPILib generation, resolved UI summary (`theme`, `split`, `mouse`, and color override counts), and active external editor setting (or `none`).
 
-## Headless CLI & AI Agent Skill
+## Headless CLI
 
-RIONT also includes a strictly read-only headless CLI (v1) for scripts and AI
+RIONT includes a strictly read-only headless CLI (v1) for scripts and AI
 agents covering both roboRIO (WPILib 2026 & prior) and Systemcore (WPILib
 2027+). Subcommands emit compact single-line JSON (NDJSON for `watch`; pass
 `--pretty` on snapshot commands for indented JSON), work without a TTY, and
@@ -302,14 +418,14 @@ written to the current directory, and running them alongside an open `riont`
 TUI is safe.
 
 ```sh
-riont status -t 127.0.0.1         # control_system, wpilib_version, FMSInfo / DriverStation + ControlWord
-riont status -t 9986:6810         # Systemcore System Server on TCP 6810
-riont tree --depth 2 -t 9986      # topic hierarchy (optional prefix)
-riont ls 'Swerve/*' --type double # glob / --search / --type filter (exposes mutable/robust when set)
-riont get 'Telemetry/*'           # current values (decoded structs, explicit NaN/Infinity; mutable/robust)
+riont status -t 127.0.0.1               # control_system, wpilib_version, FMSInfo / DriverStation + ControlWord
+riont status -t 9986:6810               # Systemcore System Server on TCP 6810
+riont tree --depth 2 -t 9986            # topic hierarchy (optional prefix)
+riont ls 'Swerve/*' --type double       # glob / --search / --type filter (exposes mutable/robust when set)
+riont get 'Telemetry/*'                 # current values (decoded structs, explicit NaN/Infinity; mutable/robust)
 riont watch 'DriverStation/*' --count 5 # NDJSON stream (default --duration 5s; mutable/robust)
-riont choosers -t 172.22.11.2     # SendableChooser and Selectable states (kind: string_chooser | selectable)
-riont schema --builtin-only       # built-in WPILib 2026/2027 struct schemas (omit flag for live)
+riont choosers -t 172.22.11.2           # SendableChooser and Selectable states (kind: string_chooser | selectable)
+riont schema --builtin-only             # built-in WPILib 2026/2027 struct schemas (omit flag for live)
 ```
 
 - **Target selection (`-t` / `--target`):** accepts a sim IP or host:port
@@ -330,53 +446,103 @@ riont schema --builtin-only       # built-in WPILib 2026/2027 struct schemas (om
 - **Raw coordinate origins:** headless `get` and `watch` return raw pose
   coordinates directly from NetworkTables without transforming them — WPILib
   2026 & prior topics use the blue-corner origin `(0, 0)`, WPILib 2027+ topics
-  use center-origin `(0, 0)`, and Limelight `botpose_wpiblue` stays in the
-  blue-corner frame.
+  use center-origin `(0, 0)`, and Limelight pose topics stay untransformed.
 - **Exit codes:** `0` ok, `1` local I/O error, `2` usage or read-only error
   (mutating verbs such as `set`, `put`, `publish`, `write`, `delete`, and
   `unset` are rejected), `3` connection or timeout failure, `4` topic or
   schema not found.
 
-### AI Agent Skill (`riont skill`)
+To teach coding agents these commands and conventions automatically, see [Install the AI Agent Skill](#install-the-ai-agent-skill).
 
-RIONT embeds a `SKILL.md` guide teaching AI coding agents how to use the
-read-only headless CLI across both roboRIO (WPILib 2026 & prior) and Systemcore
-(WPILib 2027+), including `Telemetry`/`Tunables`/`DriverStation`/`Selectable`
-conventions and raw coordinate origins:
+<!-- readme-gen:start:architecture -->
+## Architecture
 
-```sh
-riont skill install                                # interactive: current dir, global, or custom
-riont skill install --project -y                   # install into current directory
-riont skill install --global --agent claude -y     # agents|claude|codex|cursor|gemini|antigravity|all
-riont skill install --dir <path> --dry-run         # preview custom-directory install
-riont skill print                                  # print embedded SKILL.md
-riont skill status                                 # check installed / outdated / modified state
-riont skill uninstall                              # cleanly remove installed skill
+RIONT is organized as a Rust Cargo workspace with clear boundaries between networking, state/decoding, field geometry, and the TUI/CLI binary.
+
+```mermaid
+graph LR
+  TUI["riont (src/)<br/>TUI &amp; headless CLI"] --> NT4["riont-nt4<br/>NT4/NT4.1 client"]
+  TUI --> STORE["riont-store<br/>topics, structs &amp; choosers"]
+  TUI --> FIELD["riont-field<br/>field maps &amp; geometry"]
+  NT4 --> STORE
+  FIELD --> STORE
+  TUI -.->|embeds| SKILL["skills/riont/SKILL.md<br/>embedded via include_str!"]
 ```
 
-Interactive `riont skill install` walks through choosing the current
-directory (warning and asking for confirmation if `.agents` does not exist),
-global agent directories, or a custom directory path. RIONT tracks file integrity
-(`installed` / `outdated` / `modified`) and refuses to overwrite local edits
-unless `--force` is passed.
+| Component | Path | Responsibility |
+| --- | --- | --- |
+| `riont` | `src/` | Interactive `ratatui` TUI (`app/`, `ui/`), config/themes, reconnect stale-topic reconciliation, and read-only headless CLI (`cli/`). |
+| `riont-nt4` | `crates/riont-nt4/` | NT4/NT4.1 WebSocket client, reconnect loop, clock sync, active dead-link probing, and publish retransmission. |
+| `riont-store` | `crates/riont-store/` | Topic store, dynamic `/.schema/struct:*` registry, WPILib 2026/2027 structs, and choosers. |
+| `riont-field` | `crates/riont-field/` | Embedded season field maps, wall classification, fit bounds, forced-pose parsing, and 2027→blue coordinate-origin transform. |
+| Agent Skill | `skills/riont/SKILL.md` | Embedded agent guide installed, checked, and removed by `riont skill`. |
+| E2E Harness | `test/harness.py` | Real binary contract tests against an `ntcore` NT4 server via `pyntcore` and `pyte`. |
+<!-- readme-gen:end:architecture -->
 
-## Development & releases
+<!-- readme-gen:start:tree -->
+## Project Layout
 
-- **Tests:** `cargo test --workspace` (in-process) and
-  `python test/harness.py` (end-to-end contract harness).
-- **Changelog:** user-visible changes add a bullet under `## [Unreleased]`
-  in `CHANGELOG.md` in the same commit. Versions move only at release time.
-- **Cutting a release:** `scripts/release.sh <patch|minor|major> "summary"`,
-  then `git push --follow-tags` — CI builds and attaches Windows, Linux
-  (x86_64 & ARM64), and macOS (Intel & Apple Silicon) binaries to the GitHub
-  release.
+Core workspace directories and entry points:
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for building from source, the code
-layout, the NT4 protocol notes and the full testing/release walkthrough.
+```text
+.
+├── src/                  # Main binary crate (TUI, config, terminal theming, CLI)
+│   ├── app/              # Input, palette, presets, search, settings, watchlist
+│   ├── cli/              # Read-only headless CLI & riont skill installer
+│   └── ui/               # Ratatui views, field widget, inspector, themes, sanitizer
+├── crates/
+│   ├── riont-nt4/        # NT4/NT4.1 WebSocket client
+│   ├── riont-store/      # Topic store, struct decoder, choosers
+│   └── riont-field/      # Field maps, wall classification & 2027→blue transform
+├── fields/               # Embedded season field JSONs (2024, 2025, 2026)
+├── skills/riont/SKILL.md # Embedded AI Agent Skill guide
+├── scripts/              # Installers, packaging, release, field & screenshot tools
+├── test/                 # End-to-end ntcore contract harness & probes
+├── docs/                 # README screenshots
+├── Cargo.toml            # Workspace manifest
+├── CHANGELOG.md          # Release history & [Unreleased] notes
+├── CONTRIBUTING.md       # Build, test, protocol & release guide
+├── ROADMAP.md            # Mission, non-goals & roadmap
+└── LICENSE               # MIT license
+```
+<!-- readme-gen:end:tree -->
 
-## Contributing
+## Scope & Limits
 
-Contributions are welcome — bug reports with screenshots (the HUD version
-identifies your exact release) and focused PRs. Read
-[CONTRIBUTING.md](CONTRIBUTING.md) first; `ROADMAP.md` records what RIONT
-is, what it deliberately is not, and what's worth building next.
+RIONT owns fast NetworkTables navigation and topic inspection — see [ROADMAP.md](ROADMAP.md) for the full mission and non-goals:
+
+- No graphs, plots, sparklines, data recording, or log replay (use AdvantageScope).
+- No driver/pit layout designer or alerting/threshold watches (use Elastic).
+- **No robot control beyond lightweight value writes** — full actuation and command frameworks stay in robot code.
+- Headless CLI v1 is strictly read-only (writes happen in the interactive TUI or robot code).
+- Team-agnostic — no team-specific logic.
+
+<!-- readme-gen:start:health -->
+## Project Health
+
+Repository automation and documentation status (boolean checks, not coverage metrics):
+
+| Signal | Status | Bar |
+| --- | --- | --- |
+| CI (`.github/workflows/ci.yml` + `release.yml`, 3 OSes + 5 release targets) | Present | `██████████ 100%` |
+| Tests (`cargo test --workspace` + `test/harness.py` E2E) | Present | `██████████ 100%` |
+| Lint (`cargo fmt --check` + `cargo clippy --workspace --all-targets -- -D warnings`) | Present | `██████████ 100%` |
+| Docs (`README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `ROADMAP.md`, `skills/riont/SKILL.md`) | Present | `██████████ 100%` |
+| License (`MIT`) | Present | `██████████ 100%` |
+<!-- readme-gen:end:health -->
+
+## Development & Contributing
+
+- **Tests:** `cargo test --workspace` (in-process) and `python test/harness.py` (end-to-end contract harness).
+- **Changelog:** user-visible changes add a bullet under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) in the same commit. Versions move only at release time.
+- **Cutting a release:** `scripts/release.sh <patch|minor|major> "summary"`, then `git push --follow-tags` — CI builds and attaches Windows, Linux (x86_64 & ARM64), and macOS (Intel & Apple Silicon) binaries to the GitHub release.
+
+Contributions are welcome — bug reports with screenshots (the HUD version identifies your exact release) and focused PRs. See [CONTRIBUTING.md](CONTRIBUTING.md) for building from source, protocol notes, and the testing/release walkthrough, and [ROADMAP.md](ROADMAP.md) for what RIONT is and is deliberately not.
+
+## License
+
+MIT. Copyright (c) 2026 Luke Yamokoski. See [LICENSE](LICENSE).
+
+<!-- readme-gen:start:footer -->
+<img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&customColorList=0,1&height=100&section=footer" alt="" width="100%" />
+<!-- readme-gen:end:footer -->
