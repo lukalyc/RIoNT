@@ -8,6 +8,14 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ## [Unreleased]
 
+### Added
+
+- **Interactive `Success:` completion summaries for `riont skill install` and `uninstall`.**
+  When run in a terminal (`stderr` is a TTY), `riont skill install` and
+  `uninstall` now print human-readable `Success:` (and `Dry run:` / `Skipped:` /
+  `Refused:` / `Error:`) lines showing each target and installed path after the
+  JSON output, while keeping `stdout` pure JSON and non-TTY runs quiet.
+
 ### Changed
 
 - **Restructured `README.md` for faster navigation.** Added a clickable top

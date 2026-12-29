@@ -207,6 +207,7 @@ struct EnvContext {
     cwd: Option<PathBuf>,
     home: Result<PathBuf, String>,
     is_tty: bool,
+    stderr_is_tty: bool,
 }
 
 impl EnvContext {
@@ -215,6 +216,7 @@ impl EnvContext {
             cwd: std::env::current_dir().ok(),
             home: resolve_home_dir(),
             is_tty: io::stdin().is_terminal(),
+            stderr_is_tty: io::stderr().is_terminal(),
         }
     }
 }
@@ -279,7 +281,7 @@ pub fn run(cmd: SkillCommand) -> i32 {
             let mut reader = stdin.lock();
             let mut stderr = io::stderr().lock();
             let outcome = execute_install(&opts, &env, &mut reader, &mut stderr);
-            finish_action(outcome)
+            finish_action(outcome, env.stderr_is_tty, &mut stderr)
         }
         SkillCommand::Uninstall {
             project,
@@ -304,26 +306,95 @@ pub fn run(cmd: SkillCommand) -> i32 {
             let mut reader = stdin.lock();
             let mut stderr = io::stderr().lock();
             let outcome = execute_uninstall(&opts, &env, &mut reader, &mut stderr);
-            finish_action(outcome)
+            finish_action(outcome, env.stderr_is_tty, &mut stderr)
         }
     }
 }
 
-fn finish_action(outcome: ActionOutcome) -> i32 {
+fn finish_action(outcome: ActionOutcome, show_summary: bool, stderr: &mut impl Write) -> i32 {
+    let mut stdout = io::stdout().lock();
+    finish_action_with(outcome, show_summary, &mut stdout, stderr)
+}
+
+fn finish_action_with(
+    outcome: ActionOutcome,
+    show_summary: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
     if let Some(payload) = outcome.payload {
-        let mut stdout = io::stdout().lock();
-        if let Err(err) = write_json_line(&mut stdout, &payload, false) {
-            write_error_json(
-                "io_error",
-                None,
-                None,
-                &format!("failed to write command output: {err}"),
-                None,
-            );
-            return 1;
+        match write_json_line(stdout, &payload, false) {
+            Ok(true) => {
+                if show_summary {
+                    let _ = write_action_summary(&payload, stderr);
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                write_error_json(
+                    "io_error",
+                    None,
+                    None,
+                    &format!("failed to write command output: {err}"),
+                    None,
+                );
+                return 1;
+            }
         }
     }
     outcome.exit_code
+}
+
+fn write_action_summary(payload: &Value, writer: &mut impl Write) -> io::Result<()> {
+    let Some(results) = payload.get("results").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    if results.is_empty() {
+        return Ok(());
+    }
+    for entry in results {
+        let action = entry.get("action").and_then(Value::as_str).unwrap_or("");
+        let label = entry.get("label").and_then(Value::as_str).unwrap_or("");
+        let path = entry.get("path").and_then(Value::as_str).unwrap_or("");
+        let msg = entry
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+
+        let (prefix, show_msg) = match action {
+            "installed" => ("Success: Installed RIONT agent skill", false),
+            "upgraded" => ("Success: Upgraded RIONT agent skill", false),
+            "overwritten" => ("Success: Overwrote RIONT agent skill", false),
+            "replaced_symlink" => (
+                "Success: Replaced symlink and installed RIONT agent skill",
+                false,
+            ),
+            "up_to_date" => ("Success: RIONT agent skill already up to date", false),
+            "removed" | "removed_forced" => ("Success: Removed RIONT agent skill", false),
+            "removed_symlink" => ("Success: Removed RIONT agent skill symlink", false),
+            "would_install" => ("Dry run: Would install RIONT agent skill", true),
+            "would_upgrade" => ("Dry run: Would upgrade RIONT agent skill", true),
+            "would_overwrite" => ("Dry run: Would overwrite RIONT agent skill", true),
+            "would_replace_symlink" => {
+                ("Dry run: Would replace symlink for RIONT agent skill", true)
+            }
+            "would_remove" => ("Dry run: Would remove RIONT agent skill", true),
+            "not_installed" => ("Not installed", false),
+            "skipped" => ("Skipped", true),
+            "refused" => ("Refused", true),
+            "error" => ("Error", true),
+            other => (other, true),
+        };
+
+        if show_msg {
+            if let Some(m) = msg {
+                writeln!(writer, "{prefix} ({label}): {path} — {m}")?;
+                continue;
+            }
+        }
+        writeln!(writer, "{prefix} ({label}): {path}")?;
+    }
+    writer.flush()
 }
 
 fn run_print(out: &mut impl Write) -> i32 {
@@ -2206,6 +2277,7 @@ mod tests {
             cwd: Some(cwd.to_path_buf()),
             home: Ok(home.to_path_buf()),
             is_tty,
+            stderr_is_tty: is_tty,
         }
     }
 
@@ -2941,5 +3013,270 @@ mod tests {
         assert!(payload["results"].as_array().unwrap().is_empty());
         assert!(claude_path.exists());
         assert!(codex_path.exists());
+    }
+
+    struct FailingWriter {
+        kind: io::ErrorKind,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.kind, "simulated write failure"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(self.kind, "simulated flush failure"))
+        }
+    }
+
+    #[test]
+    fn finish_action_with_prints_summary_on_tty_and_keeps_stdout_pure_json() {
+        let tmp = TempDir::new("summary-tty");
+        let cwd = tmp.path().join("proj");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let env = env_with(&cwd, &home, true);
+
+        // Single-target install
+        let mut single_opts = default_opts();
+        single_opts.agents = vec![SkillAgentArg::Antigravity];
+        let outcome = execute_install(&single_opts, &env, &mut Cursor::new(b""), &mut Vec::new());
+        let antigravity_path = home.join(".gemini/config/skills/riont/SKILL.md");
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_action_with(outcome, true, &mut stdout, &mut stderr);
+        assert_eq!(code, EXIT_OK);
+
+        let parsed: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(parsed["results"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["results"][0]["action"], "installed");
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            format!(
+                "Success: Installed RIONT agent skill (Antigravity): {}\n",
+                antigravity_path.display()
+            )
+        );
+
+        // Multi-target install (fresh Generic (.agents) + fresh Antigravity after removing it)
+        fs::remove_file(&antigravity_path).unwrap();
+        let mut multi_opts = default_opts();
+        multi_opts.agents = vec![SkillAgentArg::Antigravity, SkillAgentArg::Agents];
+        let outcome = execute_install(&multi_opts, &env, &mut Cursor::new(b""), &mut Vec::new());
+        let agents_path = home.join(".agents/skills/riont/SKILL.md");
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_action_with(outcome, true, &mut stdout, &mut stderr);
+        assert_eq!(code, EXIT_OK);
+
+        let parsed: Value = serde_json::from_slice(&stdout).unwrap();
+        let results = parsed["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["action"], "installed");
+        assert_eq!(results[1]["action"], "installed");
+        let stderr_text = String::from_utf8(stderr).unwrap();
+        assert!(stderr_text.contains(&format!(
+            "Success: Installed RIONT agent skill (Antigravity): {}\n",
+            antigravity_path.display()
+        )));
+        assert!(stderr_text.contains(&format!(
+            "Success: Installed RIONT agent skill (Generic (.agents)): {}\n",
+            agents_path.display()
+        )));
+    }
+
+    #[test]
+    fn finish_action_with_suppresses_summary_when_not_tty() {
+        let tmp = TempDir::new("summary-non-tty");
+        let cwd = tmp.path().join("proj");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let env = env_with(&cwd, &home, false);
+
+        let mut opts = default_opts();
+        opts.agents = vec![SkillAgentArg::Antigravity];
+        let outcome = execute_install(&opts, &env, &mut Cursor::new(b""), &mut Vec::new());
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = finish_action_with(outcome, false, &mut stdout, &mut stderr);
+        assert_eq!(code, EXIT_OK);
+
+        let parsed: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(parsed["results"][0]["action"], "installed");
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn finish_action_with_ignores_stderr_errors_and_skips_summary_on_stdout_broken_pipe() {
+        let payload = json!({
+            "command": "install",
+            "results": [{
+                "action": "installed",
+                "label": "Antigravity",
+                "path": "/tmp/skill/SKILL.md",
+                "message": null,
+            }]
+        });
+
+        let mut stdout = Vec::new();
+        let mut failing_stderr = FailingWriter {
+            kind: io::ErrorKind::BrokenPipe,
+        };
+        let code = finish_action_with(
+            ActionOutcome {
+                exit_code: EXIT_OK,
+                payload: Some(payload.clone()),
+            },
+            true,
+            &mut stdout,
+            &mut failing_stderr,
+        );
+        assert_eq!(code, EXIT_OK);
+        let parsed: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(parsed["results"][0]["action"], "installed");
+
+        let mut broken_stdout = FailingWriter {
+            kind: io::ErrorKind::BrokenPipe,
+        };
+        let mut stderr = Vec::new();
+        let code = finish_action_with(
+            ActionOutcome {
+                exit_code: EXIT_USAGE,
+                payload: Some(payload),
+            },
+            true,
+            &mut broken_stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, EXIT_USAGE);
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn write_action_summary_formats_all_actions_and_handles_empty() {
+        // Empty and missing/cancelled results emit nothing.
+        for payload in [
+            json!({ "command": "install", "cancelled": true, "results": [] }),
+            json!({ "command": "install" }),
+        ] {
+            let mut buf = Vec::new();
+            write_action_summary(&payload, &mut buf).unwrap();
+            assert!(buf.is_empty());
+        }
+
+        let cases = [
+            (
+                "upgraded",
+                Some("ignored note"),
+                "Success: Upgraded RIONT agent skill (L): /p",
+            ),
+            (
+                "overwritten",
+                Some("ignored note"),
+                "Success: Overwrote RIONT agent skill (L): /p",
+            ),
+            (
+                "replaced_symlink",
+                Some("ignored note"),
+                "Success: Replaced symlink and installed RIONT agent skill (L): /p",
+            ),
+            (
+                "up_to_date",
+                Some("ignored note"),
+                "Success: RIONT agent skill already up to date (L): /p",
+            ),
+            (
+                "removed",
+                Some("ignored note"),
+                "Success: Removed RIONT agent skill (L): /p",
+            ),
+            (
+                "removed_forced",
+                Some("ignored note"),
+                "Success: Removed RIONT agent skill (L): /p",
+            ),
+            (
+                "removed_symlink",
+                Some("ignored note"),
+                "Success: Removed RIONT agent skill symlink (L): /p",
+            ),
+            (
+                "would_install",
+                None,
+                "Dry run: Would install RIONT agent skill (L): /p",
+            ),
+            (
+                "would_install",
+                Some("no .agents directory"),
+                "Dry run: Would install RIONT agent skill (L): /p — no .agents directory",
+            ),
+            (
+                "would_upgrade",
+                Some("real run requires --yes or --force"),
+                "Dry run: Would upgrade RIONT agent skill (L): /p — real run requires --yes or --force",
+            ),
+            (
+                "would_overwrite",
+                Some("real run requires --force"),
+                "Dry run: Would overwrite RIONT agent skill (L): /p — real run requires --force",
+            ),
+            (
+                "would_replace_symlink",
+                Some("real run requires --force"),
+                "Dry run: Would replace symlink for RIONT agent skill (L): /p — real run requires --force",
+            ),
+            (
+                "would_remove",
+                Some("real run requires --force"),
+                "Dry run: Would remove RIONT agent skill (L): /p — real run requires --force",
+            ),
+            (
+                "not_installed",
+                Some("ignored note"),
+                "Not installed (L): /p",
+            ),
+            ("skipped", None, "Skipped (L): /p"),
+            ("skipped", Some(""), "Skipped (L): /p"),
+            (
+                "skipped",
+                Some("user declined upgrade"),
+                "Skipped (L): /p — user declined upgrade",
+            ),
+            (
+                "refused",
+                Some("destination is a symlink"),
+                "Refused (L): /p — destination is a symlink",
+            ),
+            (
+                "error",
+                Some("permission denied"),
+                "Error (L): /p — permission denied",
+            ),
+            ("custom_action", None, "custom_action (L): /p"),
+            (
+                "custom_action",
+                Some("extra detail"),
+                "custom_action (L): /p — extra detail",
+            ),
+        ];
+
+        for (action, msg, expected) in cases {
+            let payload = json!({
+                "results": [{
+                    "action": action,
+                    "label": "L",
+                    "path": "/p",
+                    "message": msg,
+                }]
+            });
+            let mut buf = Vec::new();
+            write_action_summary(&payload, &mut buf).unwrap();
+            assert_eq!(String::from_utf8(buf).unwrap(), format!("{expected}\n"));
+        }
     }
 }
