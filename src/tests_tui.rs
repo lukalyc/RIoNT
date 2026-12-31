@@ -5121,16 +5121,22 @@ fn theme_picker_wrap_clamp_overrides_and_responsive_sizes() {
     let wlines = wide.render();
     let wov = wide.app.layout.overlay_rect.expect("wide overlay rect");
     assert_overlay_borders_intact(&wlines, wov, 120);
-    let dracula_line = wlines
-        .iter()
-        .find(|l| l.contains("Dracula"))
-        .expect("Dracula row");
-    let monokai_line = wlines
-        .iter()
-        .find(|l| l.contains("Monokai"))
-        .expect("Monokai row");
-    assert!(!dracula_line.contains('…'), "{dracula_line}");
-    assert!(!monokai_line.contains('…'), "{monokai_line}");
+    assert_eq!(wov.width, 44);
+    for label in ["Dracula", "Monokai", "Cyberpunk"] {
+        let row = wlines
+            .iter()
+            .find(|l| l.contains(label))
+            .unwrap_or_else(|| panic!("{label} row missing"));
+        assert!(!row.contains('…'), "{row}");
+        let (_, after_label) = row.split_once(label).expect("label in row");
+        let (between, _) = after_label
+            .split_once('●')
+            .expect("swatch dot after theme label");
+        assert!(
+            !between.is_empty() && between.chars().all(char::is_whitespace),
+            "expected only whitespace between {label:?} and swatch preview, got {between:?} in {row:?}"
+        );
+    }
 
     // Up and wheel-up clamp at 0 without bumping theme_gen.
     let gen0 = t.app.theme_gen;

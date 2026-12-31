@@ -9,89 +9,72 @@ use std::borrow::Cow;
 pub struct ThemePreset {
     pub id: &'static str,
     pub label: &'static str,
-    pub description: &'static str,
 }
 
 pub const THEME_PRESETS: &[ThemePreset] = &[
     ThemePreset {
         id: "default",
         label: "Default",
-        description: "Classic RIONT on native terminal bg",
     },
     ThemePreset {
         id: "colorblind",
         label: "Colorblind",
-        description: "Okabe-Ito colorblind-safe palette",
     },
     ThemePreset {
         id: "gruvbox",
         label: "Gruvbox",
-        description: "Warm charcoal, gold, and terracotta",
     },
     ThemePreset {
         id: "nord",
         label: "Nord",
-        description: "Arctic polar slate and frost blue",
     },
     ThemePreset {
         id: "dracula",
         label: "Dracula",
-        description: "Midnight plum, neon pink, and mint",
     },
     ThemePreset {
         id: "catppuccin",
         label: "Catppuccin Mocha",
-        description: "Espresso indigo and warm pastels",
     },
     ThemePreset {
         id: "catppuccin-latte",
         label: "Catppuccin Latte",
-        description: "Crisp light cream for bright pits",
     },
     ThemePreset {
         id: "tokyo-night",
         label: "Tokyo Night",
-        description: "Deep navy skyline and electric blue",
     },
     ThemePreset {
         id: "monokai",
         label: "Monokai",
-        description: "Olive charcoal, lime, and magenta",
     },
     ThemePreset {
         id: "solarized",
         label: "Solarized Dark",
-        description: "Deep ocean teal and amber accents",
     },
     ThemePreset {
         id: "solarized-light",
         label: "Solarized Light",
-        description: "Warm parchment sand and crisp ink",
     },
     ThemePreset {
         id: "rose-pine",
         label: "Rose Pine",
-        description: "Velvet aubergine, rose gold, pine",
     },
     ThemePreset {
         id: "cyberpunk",
         label: "Cyberpunk",
-        description: "Electric magenta on deep violet",
     },
     ThemePreset {
         id: "matrix",
         label: "Matrix",
-        description: "Phosphor green CRT terminal glow",
     },
     ThemePreset {
         id: "amber-crt",
         label: "Amber CRT",
-        description: "Retro warm amber phosphor glow",
     },
     ThemePreset {
         id: "high-contrast",
         label: "High Contrast",
-        description: "Pure ink black, ultra-bright pit",
     },
 ];
 
@@ -919,11 +902,9 @@ mod tests {
         let mut resolved = Vec::new();
         for preset in THEME_PRESETS {
             assert!(
-                preset.description.chars().count() <= 36,
-                "preset '{}' description too long ({} chars): {:?}",
-                preset.id,
-                preset.description.chars().count(),
-                preset.description
+                !preset.label.is_empty(),
+                "preset '{}' label must not be empty",
+                preset.id
             );
             let by_id = Theme::by_id(preset.id).expect("preset must resolve via by_id");
             assert_eq!(by_id.name, preset.id);

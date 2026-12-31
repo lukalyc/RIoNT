@@ -8,6 +8,13 @@ it by `scripts/release.sh` when the batch is ready to ship.
 
 ## [Unreleased]
 
+### Changed
+
+- **Cleaner `[THEME]` picker without descriptions.** Removed the per-theme
+  description column between each theme name and its color swatch preview, and
+  tightened the picker modal width so names and swatches sit closer together
+  with less empty space. Fuzzy filtering now matches theme names and IDs.
+
 ## [0.10.1] - 2026-12-29
 
 ### Added

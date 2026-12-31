@@ -1769,7 +1769,7 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
         app.layout.overlay_rect = None;
         return;
     }
-    let w = root.width.saturating_sub(4).clamp(50, 74).min(root.width);
+    let w = root.width.saturating_sub(4).clamp(36, 44).min(root.width);
     let desired_h = (crate::ui::theme::THEME_PRESETS.len() as u16).saturating_add(5);
     let max_h = root.height.saturating_sub(4).max(8).min(root.height);
     let h = desired_h.min(max_h).max(8).min(root.height);
@@ -1891,7 +1891,6 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
                 let preset_theme = crate::ui::theme::Theme::by_id(preset.id)
                     .unwrap_or_else(crate::ui::theme::Theme::default_palette);
                 let swatches = preset_theme.swatches();
-                let clean_desc = sanitize_inline(preset.description);
                 let swatch_block_w = if list_w >= 20 {
                     9
                 } else if list_w >= 16 {
@@ -1900,19 +1899,14 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
                     0
                 };
                 let avail = list_w.saturating_sub(4 + swatch_block_w);
-                let label_col_w = 17.min(avail);
-                let label_text = ellipsize_right(&clean_label, label_col_w);
-                let label_len = label_text.chars().count();
-                let label_pad = " ".repeat(label_col_w.saturating_sub(label_len));
-                let desc_area_w = avail.saturating_sub(label_col_w);
-                let (desc_text, desc_pad) = if desc_area_w >= 4 {
-                    let desc_max = desc_area_w - 1;
-                    let d = ellipsize_right(&clean_desc, desc_max);
-                    let dlen = d.chars().count();
-                    (format!(" {}", d), " ".repeat(desc_max.saturating_sub(dlen)))
+                let label_max = if swatch_block_w > 0 {
+                    avail.saturating_sub(1)
                 } else {
-                    (String::new(), " ".repeat(desc_area_w))
+                    avail
                 };
+                let label_text = ellipsize_right(&clean_label, label_max);
+                let label_len = label_text.chars().count();
+                let label_pad = " ".repeat(avail.saturating_sub(label_len));
 
                 let mut spans = Vec::new();
                 if is_selected {
@@ -1922,11 +1916,10 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
                     } else {
                         spans.push(rev_themed("  ", th));
                     }
-                    spans.push(Span::styled(
-                        format!("{}{}", label_text, label_pad),
-                        th.selection_bold_style(),
-                    ));
-                    spans.push(rev_themed(format!("{}{}", desc_text, desc_pad), th));
+                    spans.push(Span::styled(label_text, th.selection_bold_style()));
+                    if !label_pad.is_empty() {
+                        spans.push(rev_themed(label_pad, th));
+                    }
                 } else {
                     spans.push(plain("  "));
                     if is_saved {
@@ -1938,12 +1931,6 @@ pub(super) fn draw_theme_picker(f: &mut Frame, app: &mut App) {
                         spans.push(plain("  "));
                     }
                     spans.push(plain(format!("{}{}", label_text, label_pad)));
-                    if !desc_text.is_empty() {
-                        spans.push(dim(desc_text, th));
-                    }
-                    if !desc_pad.is_empty() {
-                        spans.push(plain(desc_pad));
-                    }
                 }
                 if swatch_block_w > 0 {
                     let pill_bg = Style::default().bg(preset_theme.bg);
