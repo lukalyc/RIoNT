@@ -172,7 +172,7 @@ impl App {
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
-                let best = [p.label, p.id, p.description]
+                let best = [p.label, p.id]
                     .into_iter()
                     .filter_map(|field| self.matcher.fuzzy_match(field, q))
                     .max()?;
